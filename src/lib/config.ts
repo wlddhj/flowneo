@@ -7,7 +7,12 @@ export interface Config {
   archive: { strategy: 'auto' | 'manual' | 'prompt' }
   lint: { routerLimit: number }
   schema: { strictness: 'strict' | 'loose' }
-  stages: { skipDesign: boolean; skipReview: boolean }
+  stages: {
+    skipDesign: boolean
+    skipReview: boolean
+    /** 重任务在 01 收尾时自动组织讨论。用户始终可以单独发起或跳过。 */
+    multiAgentDiscussion: boolean
+  }
 }
 
 export const DEFAULT_CONFIG: Config = {
@@ -15,7 +20,7 @@ export const DEFAULT_CONFIG: Config = {
   archive: { strategy: 'prompt' },
   lint: { routerLimit: 1500 },
   schema: { strictness: 'loose' },
-  stages: { skipDesign: false, skipReview: false },
+  stages: { skipDesign: false, skipReview: false, multiAgentDiscussion: false },
 }
 
 export function readConfig(cwd: string): Config {
@@ -28,7 +33,12 @@ export function readConfig(cwd: string): Config {
       archive: { ...DEFAULT_CONFIG.archive, ...raw.archive },
       lint: { ...DEFAULT_CONFIG.lint, ...raw.lint },
       schema: { ...DEFAULT_CONFIG.schema, ...raw.schema },
-      stages: { ...DEFAULT_CONFIG.stages, ...raw.stages },
+      stages: {
+        ...DEFAULT_CONFIG.stages,
+        ...raw.stages,
+        // 多代理会产生额外开销，旧配置和非布尔值均不开启。
+        multiAgentDiscussion: raw.stages?.multiAgentDiscussion === true,
+      },
     }
   } catch {
     return structuredClone(DEFAULT_CONFIG)

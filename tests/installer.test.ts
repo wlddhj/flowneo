@@ -2,6 +2,8 @@ import { describe, expect, it, beforeEach, afterEach } from 'vitest'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { readConfig } from '../src/lib/config.ts'
 import {
   copySkills,
   copyHooks,
@@ -217,6 +219,37 @@ describe('ensureFlowNeoConfig', () => {
 })
 
 describe('init 端到端', () => {
+  it('真实插件安装后两端 Router 均能找到讨论技能，升级与卸载保留用户配置和其他技能', () => {
+    const root = fileURLToPath(new URL('../', import.meta.url))
+    const opts = { target: 'all', scope: 'project' } as const
+    const discussion = 'flowneo-multi-agent-discussion'
+    const config = join(cwd, '.flow-neo/config/plugin.config.json')
+    init(opts, cwd, root)
+    expect(JSON.parse(readFileSync(config, 'utf8')).stages.multiAgentDiscussion).toBe(false)
+    const legacy = '{ "stages": { "skipDesign": true }, "custom": 1 }\n'
+    writeFileSync(config, legacy)
+    init(opts, cwd, root)
+    expect(readFileSync(config, 'utf8')).toBe(legacy)
+    expect(readConfig(cwd).stages).toEqual({ skipDesign: true, skipReview: false, multiAgentDiscussion: false })
+    for (const router of ['AGENTS.md', '.claude/skills/_router/router.md']) {
+      expect(readFileSync(join(cwd, router), 'utf8')).toContain(discussion)
+    }
+    for (const platform of ['.codex', '.claude']) {
+      const skills = join(cwd, platform, 'skills')
+      const entry = readFileSync(join(skills, discussion, 'SKILL.md'), 'utf8')
+      expect(entry).toContain(`name: ${discussion}\n`)
+      expect(readFileSync(join(skills, '01-need-explore/SKILL.md'), 'utf8')).toContain(discussion)
+      mkdirSync(join(skills, 'multi-agent-discussion'))
+      writeFileSync(join(skills, 'multi-agent-discussion/SKILL.md'), 'user skill')
+    }
+    remove(opts, cwd)
+    for (const platform of ['.codex', '.claude']) {
+      const skills = join(cwd, platform, 'skills')
+      expect(existsSync(join(skills, discussion))).toBe(false)
+      expect(readFileSync(join(skills, 'multi-agent-discussion/SKILL.md'), 'utf8')).toBe('user skill')
+    }
+    expect(readFileSync(config, 'utf8')).toBe(legacy)
+  })
   it('claude 端：skills + hooks + settings + .flow-neo/config', () => {
     const done = init({ target: 'claude', scope: 'project' }, cwd, pluginRoot)
     expect(existsSync(join(cwd, '.claude/skills/_router/SKILL.md'))).toBe(true)

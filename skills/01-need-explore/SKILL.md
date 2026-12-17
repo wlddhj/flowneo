@@ -1,6 +1,6 @@
 ---
 name: flowneo-need-explore
-description: FlowNeo 阶段一·需求探索与任务创建。当判为重任务且尚无对应任务目录时使用。创建 .flow-neo/tasks/<slug>/ 任务、绑定会话、澄清需求，产出 01-need-explore.md 并推进到阶段 2。
+description: FlowNeo 阶段一·需求探索与任务创建。新建重任务时使用，绑定会话、澄清需求，按需组织多 Agent 讨论，产出 01-need-explore.md。独立讨论不建任务。
 ---
 
 # 阶段一：需求探索（含任务创建）
@@ -21,9 +21,11 @@ NO REQUIREMENT LEFT AMBIGUOUS — CLARIFY OR MARK ASSUMPTION BEFORE PROCEEDING
 3. 逐项明确：需求边界与不做事项、运行环境与兼容要求、验收标准
 4. 存在模糊点时一次性列出全部疑问向用户确认（禁止拆成多轮）；无法确认的给出假设并显式标注
 5. **设计档位判定**：按判定信号选档——涉及数据表/对外接口/跨模块依赖 → `全量`；纯逻辑/算法/UI 交互/重构/脚本 → `精简`；判定理由一句话。用户显式指定档位时以用户为准并注明「用户指定」
-6. 按下方模板写入 `.flow-neo/tasks/<slug>/01-need-explore.md`
-7. 更新本任务 status.md：stage: 2，artifacts 追加 01-need-explore.md
-8. 用 Skill 工具调用 flowneo-design-plan 进入阶段二
+6. 按需**组织多 Agent 讨论**。用户明确要求多 Agent 讨论，或项目 `.flow-neo/config/plugin.config.json` 中 `stages.multiAgentDiscussion` 为布尔值 `true` 时，把上述目标、边界与验收标准交给 `flowneo-multi-agent-discussion`。用户要求跳过时不调用。已有同一任务、同一议题的讨论摘要就沿用，除非用户要求重议。
+   - 由主 Agent 在本任务 01 末尾加可选章节「## 多 Agent 讨论」，记录实际参与者、通信方式、逐轮变化与依据、建议和未决问题。能力不足时按实际情况记录。未触发不写此节。
+   - 未决问题留给设计阶段裁决。若跳过设计，影响需求边界或验收的分歧须在进入编码前交给用户裁决。讨论不扩大原任务范围。
+7. 按下方模板写入 `.flow-neo/tasks/<slug>/01-need-explore.md`
+8. 更新本任务 status.md，artifacts 追加 01-need-explore.md。若 `stages.skipDesign=true`，设 stage 为 3 并调用 flowneo-task-execute，否则设为 2 并调用 flowneo-design-plan。
 
 ## 01-need-explore.md 模板
 
@@ -54,4 +56,4 @@ NO REQUIREMENT LEFT AMBIGUOUS — CLARIFY OR MARK ASSUMPTION BEFORE PROCEEDING
 
 ## 完成条件
 
-status.md 已更新至 stage: 2；边界与验收标准已经用户确认或标注假设。
+status.md 已按配置推进至阶段 2 或 3，边界与验收标准已经用户确认或标注假设。

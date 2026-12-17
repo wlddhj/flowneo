@@ -12,6 +12,7 @@ const FLOWNEO_SKILL_DIRS = [
   '03-task-execute',
   '04-code-review',
   '05-git-archive',
+  'flowneo-multi-agent-discussion',
 ]
 
 /** FlowNeo hooks 事件清单（settings.json 注销时遍历） */

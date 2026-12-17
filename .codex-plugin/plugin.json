@@ -1,7 +1,7 @@
 {
   "name": "flowneo",
-  "description": "FlowNeo — 轻量工程工作流：精简 Router 持续注入 + 五阶段闭环 + 四阶结构化设计 + 多任务并行",
-  "version": "0.7.3",
+  "description": "FlowNeo 轻量工程工作流，支持五阶段交付、结构化设计、多任务并行与多 Agent 讨论",
+  "version": "0.8.0",
   "author": {
     "name": "huangjian"
   },
@@ -13,7 +13,8 @@
     "skills",
     "router",
     "engineering",
-    "multi-task"
+    "multi-task",
+    "multi-agent"
   ],
   "skills": "./skills/",
   "hooks": {}

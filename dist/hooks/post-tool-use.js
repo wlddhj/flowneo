@@ -44,7 +44,7 @@ var DEFAULT_CONFIG = {
   archive: { strategy: "prompt" },
   lint: { routerLimit: 1500 },
   schema: { strictness: "loose" },
-  stages: { skipDesign: false, skipReview: false }
+  stages: { skipDesign: false, skipReview: false, multiAgentDiscussion: false }
 };
 function readConfig(cwd) {
   const file = join(cwd, ".flow-neo/config/plugin.config.json");
@@ -56,7 +56,12 @@ function readConfig(cwd) {
       archive: { ...DEFAULT_CONFIG.archive, ...raw.archive },
       lint: { ...DEFAULT_CONFIG.lint, ...raw.lint },
       schema: { ...DEFAULT_CONFIG.schema, ...raw.schema },
-      stages: { ...DEFAULT_CONFIG.stages, ...raw.stages }
+      stages: {
+        ...DEFAULT_CONFIG.stages,
+        ...raw.stages,
+        // 多代理会产生额外开销，旧配置和非布尔值均不开启。
+        multiAgentDiscussion: raw.stages?.multiAgentDiscussion === true
+      }
     };
   } catch {
     return structuredClone(DEFAULT_CONFIG);

@@ -72,6 +72,25 @@ describe('buildSessionContext', () => {
 })
 
 describe('buildTurnReminder', () => {
+  it('多 Agent 自动讨论只提醒新重任务和需求探索，进入后续阶段不再提示', () => {
+    const skill = 'flowneo-multi-agent-discussion'
+    expect(buildTurnReminder(dir, null)).not.toContain(skill)
+    put('.flow-neo/config/plugin.config.json', JSON.stringify({ stages: { multiAgentDiscussion: true } }))
+    expect(buildTurnReminder(dir, null)).toContain(skill)
+    put('.flow-neo/sessions/s1.md', 'task: a\n')
+    setupTask('a', '1')
+    expect(buildTurnReminder(dir, 's1')).toContain(skill)
+    for (const stage of ['2', '3', '4', '5']) {
+      setupTask('a', stage)
+      expect(buildTurnReminder(dir, 's1')).not.toContain(skill)
+    }
+  })
+  it('关闭每轮提醒时也不注入自动讨论提示', () => {
+    put('.flow-neo/config/plugin.config.json', JSON.stringify({
+      reminders: { perTurn: false }, stages: { multiAgentDiscussion: true },
+    }))
+    expect(safeTurnReminder(dir, null)).toBe('')
+  })
   it('有绑定：本任务阶段纪律 + 其他任务列表', () => {
     setupTask('a', '2')
     setupTask('b', '4')

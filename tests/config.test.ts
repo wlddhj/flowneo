@@ -23,6 +23,16 @@ describe('readConfig', () => {
     expect(c.reminders.perTurn).toBe(false)
     expect(c.archive.strategy).toBe('prompt')
     expect(c.lint.routerLimit).toBe(1500)
+    expect(c.stages.multiAgentDiscussion).toBe(false)
+  })
+  it.each([undefined, false, 'true', 'false', 1, null, true])('只有布尔 true 自动开启多 Agent 讨论（%j）', (value) => {
+    mkdirSync(join(dir, '.flow-neo/config'), { recursive: true })
+    writeFileSync(join(dir, '.flow-neo/config/plugin.config.json'), JSON.stringify({
+      stages: { skipDesign: true, multiAgentDiscussion: value },
+    }))
+    expect(readConfig(dir).stages).toEqual({
+      skipDesign: true, skipReview: false, multiAgentDiscussion: value === true,
+    })
   })
   it('返回值修改不污染 DEFAULT_CONFIG', () => {
     const c = readConfig(dir)
