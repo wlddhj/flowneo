@@ -330,8 +330,10 @@ console.log(JSON.stringify({type:'result', subtype:'success', is_error:false, to
 if (process.argv.includes('--append-system-prompt')) process.exitCode = 7
 `)
   chmodSync(cli, 0o755)
+  const home = join(temp, 'bench-home')
+  mkdirSync(home)
   const bench = (...args) => run(tools, process.execPath, [join(installed, 'dist/bench.js'), ...args], {
-    env: { ...env, PATH: mock, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
+    env: { ...env, HOME: home, USERPROFILE: home, PATH: mock, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
     timeout: 120_000,
   })
   assert.throws(() => bench('--report', '--stamp', '..'), /--stamp/)
@@ -339,13 +341,15 @@ if (process.argv.includes('--append-system-prompt')) process.exitCode = 7
   assert.throws(() => bench('--run', '--task', 'fix-offbyone'), /未知或重复参数/)
   assert.throws(() => bench('--run', '--workers', '0'), /正整数/)
   const stamp = ['--stamp', 'offline']
-  const batch = join(installed, 'benchmarks/runs/offline')
+  const batch = join(home, '.flowneo/benchmarks/runs/offline')
   const result = arm => join(batch, 'fix-offbyone', arm + '-1/result.json')
   assert.throws(() => bench('--run', ...stamp, '--model', 'mock', '--tasks', 'fix-offbyone',
     '--arms', 'baseline,verbal', '--runs', '1', '--workers', '2'), e => {
     if (e.status !== 1 || !e.stdout.includes('ok 1 / 共 2')) throw e
+    assert.ok(e.stdout.includes(batch))
     return true
   })
+  assert.ok(existsSync(join(batch, 'fix-offbyone/baseline-1/workspace/.git')))
   assert.equal(json(result('baseline')).hiddenHits, 3)
   const failed = read(result('verbal'))
   assert.equal(JSON.parse(failed).status, 'error')
@@ -353,6 +357,8 @@ if (process.argv.includes('--append-system-prompt')) process.exitCode = 7
   assert.match(bench('--rescore', ...stamp), /重算 1 格，保留失败记录 1 格/)
   assert.equal(read(result('verbal')), failed)
   bench('--report', ...stamp)
+  assert.ok(existsSync(join(installed, 'benchmarks/results/offline-bench.md')))
+  assert.ok(!existsSync(join(installed, 'benchmarks/runs')))
   const summary = json(join(batch, 'summary.json'))
   assert.equal(summary.ok, 1)
   assert.equal(summary.error, 1)

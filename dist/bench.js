@@ -2,7 +2,7 @@
 
 // benchmarks/src/bench.ts
 import { mkdtempSync as mkdtempSync2, mkdirSync as mkdirSync6, writeFileSync as writeFileSync6, readFileSync as readFileSync5, existsSync as existsSync6, readdirSync as readdirSync4, rmSync as rmSync4 } from "node:fs";
-import { tmpdir as tmpdir2 } from "node:os";
+import { homedir, tmpdir as tmpdir2 } from "node:os";
 import { join as join8 } from "node:path";
 
 // package.json
@@ -2142,7 +2142,7 @@ function writeReport(stamp, results, runsDir, outDir) {
 }
 
 // benchmarks/src/bench.ts
-var RUNS_DIR = join8(repoRoot, "benchmarks", "runs");
+var RUNS_DIR = join8(homedir(), ".flowneo", "benchmarks", "runs");
 var RESULTS_DIR = join8(repoRoot, "benchmarks", "results");
 function arg(name, fallback) {
   const i = process.argv.indexOf(`--${name}`);
@@ -2294,7 +2294,8 @@ async function main() {
       fail("--runs \u548C --workers \u5FC5\u987B\u4E3A\u6B63\u6574\u6570");
     }
     if (!Number.isFinite(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647) fail("--timeout-min \u8D85\u51FA\u6709\u6548\u8303\u56F4");
-    if (existsSync6(join8(RUNS_DIR, stamp))) {
+    const batchDir = join8(RUNS_DIR, stamp);
+    if (existsSync6(batchDir)) {
       eachCellDir(stamp, (task, dir) => {
         if (!existsSync6(join8(dir, "result.json")) || !existsSync6(join8(dir, "meta.json"))) {
           fail(`\u6279\u6B21\u4E2D\u5B58\u5728\u672A\u5B8C\u6210\u7684\u8BB0\u5F55 ${dir}\uFF0C\u8BF7\u4F7F\u7528\u65B0\u7684 --stamp`);
@@ -2309,12 +2310,13 @@ async function main() {
       });
     }
     selftest();
+    mkdirSync6(batchDir, { recursive: true, mode: 448 });
     const cells = [];
     for (const taskId of taskIds) for (const armId of armIds) for (let i = 1; i <= runs; i++) cells.push({ taskId, armId, runIdx: i });
-    console.log(`\u8FD0\u884C ${cells.length} \u683C\uFF08workers=${workers}\uFF0Ctimeout=${timeoutMs / 6e4}min${model ? `\uFF0Cmodel=${model}` : ""}\uFF09\u2192 benchmarks/runs/${stamp}/`);
+    console.log(`\u8FD0\u884C ${cells.length} \u683C\uFF08workers=${workers}\uFF0Ctimeout=${timeoutMs / 6e4}min${model ? `\uFF0Cmodel=${model}` : ""}\uFF09\u2192 ${batchDir}`);
     let done2 = 0;
     await runPool(cells, workers, async ({ taskId, armId, runIdx }) => {
-      const cellDir = join8(RUNS_DIR, stamp, taskId, `${armId}-${runIdx}`);
+      const cellDir = join8(batchDir, taskId, `${armId}-${runIdx}`);
       if (existsSync6(join8(cellDir, "result.json"))) {
         done2++;
         return console.log(`[\u8DF3\u8FC7\u5DF2\u5B58\u5728] ${taskId}/${armId}-${runIdx}`);
@@ -2325,7 +2327,7 @@ async function main() {
       console.log(`[${done2}/${cells.length}] ${taskId}/${armId}-${runIdx} ${r.status} hits=${rate} turns=${r.turns} resume=${r.resumeCount}`);
     });
     const results = loadResults(stamp);
-    const out = writeReport(stamp, results, join8(RUNS_DIR, stamp), RESULTS_DIR);
+    const out = writeReport(stamp, results, batchDir, RESULTS_DIR);
     console.log(`\u5B8C\u6210\uFF1Aok ${results.filter((r) => r.status === "ok").length} / \u5171 ${results.length}\uFF0C\u62A5\u544A\uFF1A${out}`);
     if (results.some((r) => r.status !== "ok")) process.exitCode = 1;
     return;

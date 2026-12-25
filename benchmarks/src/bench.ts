@@ -1,5 +1,5 @@
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { version } from '../../package.json'
 import { ARMS, repoRoot } from './arms.ts'
@@ -11,7 +11,7 @@ import { runCell, runPool, rescoreCell, taskRevision } from './runner.ts'
 import { writeReport } from './report.ts'
 import type { CellResult } from './types.ts'
 
-const RUNS_DIR = join(repoRoot, 'benchmarks', 'runs')
+const RUNS_DIR = join(homedir(), '.flowneo', 'benchmarks', 'runs')
 const RESULTS_DIR = join(repoRoot, 'benchmarks', 'results')
 
 function arg(name: string, fallback: string): string
@@ -179,7 +179,8 @@ async function main(): Promise<void> {
       fail('--runs 和 --workers 必须为正整数')
     }
     if (!Number.isFinite(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) fail('--timeout-min 超出有效范围')
-    if (existsSync(join(RUNS_DIR, stamp))) {
+    const batchDir = join(RUNS_DIR, stamp)
+    if (existsSync(batchDir)) {
       eachCellDir(stamp, (task, dir) => {
         if (!existsSync(join(dir, 'result.json')) || !existsSync(join(dir, 'meta.json'))) {
           fail(`批次中存在未完成的记录 ${dir}，请使用新的 --stamp`)
@@ -194,12 +195,13 @@ async function main(): Promise<void> {
       })
     }
     selftest()
+    mkdirSync(batchDir, { recursive: true, mode: 0o700 })
     const cells: Array<{ taskId: string; armId: string; runIdx: number }> = []
     for (const taskId of taskIds) for (const armId of armIds) for (let i = 1; i <= runs; i++) cells.push({ taskId, armId, runIdx: i })
-    console.log(`运行 ${cells.length} 格（workers=${workers}，timeout=${timeoutMs / 60000}min${model ? `，model=${model}` : ''}）→ benchmarks/runs/${stamp}/`)
+    console.log(`运行 ${cells.length} 格（workers=${workers}，timeout=${timeoutMs / 60000}min${model ? `，model=${model}` : ''}）→ ${batchDir}`)
     let done = 0
     await runPool(cells, workers, async ({ taskId, armId, runIdx }) => {
-      const cellDir = join(RUNS_DIR, stamp, taskId, `${armId}-${runIdx}`)
+      const cellDir = join(batchDir, taskId, `${armId}-${runIdx}`)
       if (existsSync(join(cellDir, 'result.json'))) {
         done++
         return console.log(`[跳过已存在] ${taskId}/${armId}-${runIdx}`)
@@ -210,7 +212,7 @@ async function main(): Promise<void> {
       console.log(`[${done}/${cells.length}] ${taskId}/${armId}-${runIdx} ${r.status} hits=${rate} turns=${r.turns} resume=${r.resumeCount}`)
     })
     const results = loadResults(stamp)
-    const out = writeReport(stamp, results, join(RUNS_DIR, stamp), RESULTS_DIR)
+    const out = writeReport(stamp, results, batchDir, RESULTS_DIR)
     console.log(`完成：ok ${results.filter((r) => r.status === 'ok').length} / 共 ${results.length}，报告：${out}`)
     if (results.some((r) => r.status !== 'ok')) process.exitCode = 1
     return

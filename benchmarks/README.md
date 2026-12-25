@@ -12,7 +12,7 @@
 
 ## 隔离（防基线污染）
 
-每格独立工作区，先建在系统 tmp（中性前缀，agent 看不到 benchmarks 路径），跑完移入 `runs/<stamp>/`：
+每格使用独立的 Git 工作区，先建在系统临时目录，跑完后保存到 `~/.flowneo/benchmarks/runs/<stamp>/<任务>/<臂>-<轮次>/workspace/`。这样可以避免 IDE 将测试仓库识别为项目的 Git 根目录。
 
 - `--setting-sources project,local`（不加载 user 级全局插件）
 - `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` / `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`（不加载任何 CLAUDE.md/AGENTS.md 与自动记忆）
@@ -48,7 +48,11 @@ npm run bench -- --report --stamp sample         # 重新生成报告
 
 ## 结果
 
-见 `results/`。报告按成功格的命中数和检查点总数计算命中率，失败格单列。每格成本按所有会话段的 `total_cost_usd` 求和。比较不同实验臂的成本时，仅在同档成功格按任务与轮次配对且基线均值大于零时展示倍数。失败格仍有可能产生费用。
+原始工作区、会话流、评分和 `summary.json` 保存在 `~/.flowneo/benchmarks/runs/<stamp>/`。`--run`、`--rescore` 和 `--report` 共用这个目录。同一用户的多个项目副本请使用不同的 `--stamp` 区分批次。若需重用旧数据，请将对应的 `benchmarks/runs/<stamp>/` 整个批次移到新位置。
+
+Markdown 报告仍写入项目内的 `benchmarks/results/`。删除原始批次不影响已生成的报告，但无法再离线重算或重新生成该批次的报告。
+
+报告按成功格的命中数和检查点总数计算命中率，失败格单列。每格成本按所有会话段的 `total_cost_usd` 求和。比较不同实验臂的成本时，仅在同档成功格按任务与轮次配对且基线均值大于零时展示倍数。失败格仍有可能产生费用。
 
 `--rescore` 保留失败记录，已有成功格必须有完整的会话流才能重算。重算后执行 `--report` 更新表格，已有「分析与局限」章节会保留，请核对人工结论是否仍适用。2026-11-20 的历史报告已从留存 Git 暂存区校正行数，原始运行记录未改动。
 
