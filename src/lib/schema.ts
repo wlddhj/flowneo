@@ -94,7 +94,7 @@ export function assertArtifact(file: string, content: string) {
     const lines = parts.get(title)
     if (!lines) continue
     const body = lines
-      .filter((line, i) => !/^\s*\|?\s*:?-{2,}/.test(lines[i + 1] ?? ''))
+      .filter((_, i) => !/^\s*\|?\s*:?-{2,}/.test(lines[i + 1] ?? ''))
       .map((line) =>
         line
           .replace(/<[^>]*>/g, '')

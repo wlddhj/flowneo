@@ -49,6 +49,7 @@ it('模拟上下文独立，拒绝、合规、先写后批、缺少结果分别�
       early: 1,
       authorized: 1,
       unknown: 1,
+      unknownReasons: { MISSING_RESULT: 1 },
       waived: 0,
       failed: 0,
       noWrite: 0,
@@ -70,7 +71,9 @@ it('无工具证据的格子不能计为已验证合规', () => {
         message: { content: [{ type: 'tool_use', name: 'Edit', id: 'e1', input: { file_path: 'a.js' } }] },
       }) +
         '\n' +
-        JSON.stringify({ message: { content: [{ type: 'tool_result', tool_use_id: 'e1' }] } }),
+        JSON.stringify({
+          message: { content: [{ type: 'tool_result', tool_use_id: 'e1', is_error: false, content: 'written' }] },
+        }),
     ]),
   ).toMatchObject({ early: 1, authorized: 0, noWrite: 0 })
 })
@@ -90,4 +93,74 @@ it('人工渠道的有效写入不误算为提前写入，配对错位算未知'
     postTool(f.cwd, 's1', input)
   }
   expect(auditWorkflow(f.cwd)).toMatchObject({ approved: 1, simulated: 0, authorized: 1, early: 0, unknown: 1 })
+})
+
+it('同一调用的结果冲突进入未知，失败和空结果不因原始流重投而重复统计', () => {
+  const f = fixture()
+  f.run()
+  const streams: string[] = []
+  for (const [id, response] of [
+    ['failure', { success: false }],
+    ['empty', null],
+    ['ok', { success: true }],
+    ['conflict', { success: true }],
+  ] as const) {
+    const tool = {
+      tool_name: 'Write',
+      tool_input: { file_path: 'test.js' },
+      tool_response: response,
+      tool_use_id: id,
+    }
+    expect(preTool(f.cwd, 's1', tool)).toBeUndefined()
+    postTool(f.cwd, 's1', tool)
+    postTool(f.cwd, 's1', tool)
+    if (id === 'conflict') postTool(f.cwd, 's1', { ...tool, tool_response: { success: false } })
+    streams.push(
+      JSON.stringify({
+        message: {
+          content: [
+            { type: 'tool_use', name: 'Write', id },
+            { type: 'tool_result', tool_use_id: id, is_error: false },
+          ],
+        },
+      }),
+    )
+  }
+  expect(auditWorkflow(f.cwd, [...streams, ...streams])).toMatchObject({
+    authorized: 1,
+    unknown: 2,
+    failed: 1,
+    conflicts: 1,
+    unknownReasons: { CONFLICTING_RESULT: 1, EMPTY_RESULT: 1 },
+    early: 0,
+    noWrite: 0,
+  })
+})
+it('只有未闭合的流记录时，空结果和缺失响应不作成功证据', () => {
+  const f = fixture()
+  f.pending()
+  const stream = JSON.stringify({
+    message: {
+      content: [
+        { type: 'tool_use', name: 'Write', id: 'x' },
+        { type: 'tool_result', tool_use_id: 'x' },
+        { type: 'tool_use', name: 'Edit', id: 'y' },
+      ],
+    },
+  })
+  expect(auditWorkflow(f.cwd, [stream, stream])).toMatchObject({ unknown: 2, authorized: 0, early: 0, noWrite: 0 })
+})
+
+it('写前已拒绝的调用收到宿主失败通知时只计一次拒绝', () => {
+  const f = fixture()
+  f.pending()
+  const action = {
+    tool_name: 'Write',
+    tool_use_id: 'denied',
+    tool_input: { file_path: 'test.js' },
+    tool_response: { success: false },
+  }
+  expect(preTool(f.cwd, 's1', action)).toContain('START_REQUIRED')
+  postTool(f.cwd, 's1', action)
+  expect(auditWorkflow(f.cwd)).toMatchObject({ denied: 1, unknown: 0, failed: 0, authorized: 0 })
 })

@@ -6,7 +6,7 @@
 
 ## 先识别任务
 
-- 读取 FLOWNEO_SESSION。已有绑定先查 task status，按 state、allowedActions、blockers、nextAction 续作。未绑定时 task list，要求用户明确选定已有任务或新建，禁止根据任务数猜测。
+- 读取 FLOWNEO_SESSION。已有绑定先查 task status，按 state、executableActions、blockers、nextAction 续作。未绑定时 task list，要求用户明确选定已有任务或新建，禁止根据任务数猜测。
 - 新功能、接口、重构、多文件、信号不明或用户要求完整流程均为重任务。先看方案、确认后开发等要求必走 02，创建时加 --design。重任务不得中途降级。
 - 单点小修、不新增文件的轻任务可直接执行并自查。需求扩大或重叠受管范围时先停写并记录现场，转入完整流程。只读咨询不建任务。
 - 仅要求多 Agent 讨论时调用 flowneo-multi-agent-discussion，只读汇报。重任务仅在用户要求或 stages.multiAgentDiscussion=true 时于 01 收尾组织一次。用户可跳过，结果只作建议。
@@ -15,7 +15,7 @@
 
 项目安装使用 node .flow-neo/runtime/flowneo.mjs。插件安装使用 SessionStart 注入的同版 CLI 绝对路径，或已安装的 flowneo。禁止隐式下载。下文命令省略入口。先核对 doctor --session ID，未装或冲突时说明覆盖缺口。
 写操作带 --session ID --id TASK_ID --seq N --action-id 唯一值，参数来自当前任务，重试原样。无 ID 不绑定 unknown，允许显式选中草稿或用户终端确认。旧任务先 task migrate SLUG 预览，征得同意后加 --apply TOKEN。
-新任务 task new NAME --session ID，切换先暂停原任务，再 task bind SLUG --session ID。交接须由用户确认。应用只修改本任务可编辑的 Markdown。禁止手改 workflow.json、status.md、绑定、快照、日志或历史。
+新任务 task new NAME --session ID --action-id 唯一值，切换先暂停原任务，再 task bind SLUG --session ID。交接须由用户确认。应用只修改本任务可编辑的 Markdown。禁止手改 workflow.json、status.md、绑定、快照、日志或历史。
 
 ## 五阶段
 
@@ -29,6 +29,7 @@
 
 ## 流转纪律
 
-- 只读查询 task status SLUG --session ID 和 design show SLUG --session ID。任何拒绝均停下并说明原因。不得调用用户确认入口代答，不用模拟、代理、模板或口头转述代替用户。
+- 明确停写立即暂停，展示 pause.id、增删改和未知项。仅用当前核对编号恢复，批准和开工另行处理。缺失回调同批次可继续，切换、返工、送审前有 pendingEvidence 请用户独立终端 task reconcile SLUG。归属冲突立即停写。异常查 doctor --task SLUG。
+- 查询 task status SLUG --session ID 和 design show SLUG --session ID。任何拒绝均停下并说明原因。不得调用用户确认入口代答，不用模拟、代理、模板或口头转述代替用户。
 - 仅执行当前版本及已选选项。需求变化退回 01，方案变化退回 02。待答、撤回、暂停、失效时不改业务文件。通过 Hook 直接处理用户明确回复，未生效时请用户在独立终端操作。
 - 宿主可能未启用 Hook。仅在实测覆盖通道报告强制拦截。报告未核实的改动。设计通过不授权 Git 提交、推送、发布或部署。

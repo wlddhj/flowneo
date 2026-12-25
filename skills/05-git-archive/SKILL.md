@@ -6,8 +6,8 @@ description: FlowNeo 阶段五交付与可恢复归档。核对经历的阶段�
 # 阶段五：交付归档
 
 1. 读取 task status SLUG --session ID。delivering 时根据实际经过的阶段填写 05-archive-summary.md。列出设计或审查豁免、未覆盖的宿主能力和验证限制。
-2. 按 Router 执行 task finish SLUG。archived 即交付并归档，retained 表示留存。archive_pending 时展示结果并请用户单独回复「归档 编号」或「保留 编号」。没有回答就停等。
-3. 稍后归档由用户在独立终端执行 archive move SLUG。中断时用 archive recover SLUG。历史和绑定由程序维护，不执行手工移动或删除。
+2. 核对当前批次的 03 和 04 或免审记录。05 末尾使用唯一的清单，changed 取 changes.cumulative。返工后重新核实本轮差异、累计清单和未知项，禁止复用旧 05。按 Router 执行 task finish SLUG。archived 即交付并归档，retained 表示留存。archive_pending 时展示结果并请用户单独回复「归档 编号」或「保留 编号」。没有回答就停等。
+3. 稍后归档由用户在独立终端执行 archive move SLUG。中断时用 archive recover SLUG。已交付任务遇到历史重复阻塞，提示用户在独立终端执行 task reconcile SLUG，仅核对封存证据，再单独选择归档。历史和绑定由程序维护，不执行手工移动或删除。
 4. Git 提交、推送、发布及部署须有用户的单独授权。
 
 ## 05-archive-summary.md 模板
@@ -20,6 +20,10 @@ description: FlowNeo 阶段五交付与可恢复归档。核对经历的阶段�
 ## 遗留问题与迭代建议
 ## 工件索引
 - 本任务 01~05 全部工件路径
+
+~~~flowneo
+{"runId":"替换为当前执行批次","changed":["src/export.ts"]}
+~~~
 
 ## 完成条件
 

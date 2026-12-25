@@ -1,8 +1,8 @@
 import { it, expect } from 'vitest'
-import { symlinkSync, mkdirSync } from 'node:fs'
+import { symlinkSync, mkdirSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { postTool, preTool, verifyGuard } from '../src/lib/guard.ts'
-import { hash, put } from '../src/lib/workflow-store.ts'
+import { hash, put, read } from '../src/lib/workflow-store.ts'
 import { doc, fixture, manifest, temp } from './flow-fixture.ts'
 
 const write = (file_path = 'src/lib.ts', tool_use_id = 'call') => ({
@@ -52,6 +52,8 @@ it('一次性校验补丁、移动两端、链接、未知工具与写后结果'
   mkdirSync(join(f.cwd, 'src'))
   symlinkSync(temp(), join(f.cwd, 'src/escape'), 'dir')
   expect(pre(write('src/escape/file'))).toMatch('OUT_OF_SCOPE')
+  expect(pre(write('src/a', 'unreadable'))).toContain('OUT_OF_SCOPE')
+  unlinkSync(join(f.cwd, 'src/escape'))
   const op = write('src/a', 'file')
   expect(pre(op)).toBeUndefined()
   expect(postTool(f.cwd, 's1', op)).toBeUndefined()
@@ -110,4 +112,23 @@ it('带中文和空格的任务创建命令不会被误判为业务写入，部�
   expect(f.current().holds).toEqual([])
   expect(preTool(f.cwd, 's1', shell(cmd + ' && touch out'))).toBeTruthy()
   expect(preTool(f.cwd, 's1', shell(cmd.replace('数据 处理', '$(touch out)')))).toBeTruthy()
+})
+
+it.each([
+  ['Exit code: 0\nWall time: 0.1 seconds\nOutput:\nSuccess. Updated the following files:\nA test.js\n', 'success'],
+  [
+    'Exit code: 0\nWall time: 0.1 seconds\nOutput:\nSuccess. Updated the following files:\nA different.js\n',
+    'unknown',
+  ],
+  ['Exit code: 1\nOutput:\nerror', 'failure'],
+  ['Exit code: 0', 'unknown'],
+  ['Success. Updated the following files:\nA test.js', 'unknown'],
+])('Codex 补丁只在明确成功且路径相符时登记 %s', (response, expected) => {
+  const f = fixture()
+  f.run()
+  const data = { ...patch('Add File: test.js'), tool_use_id: 'fixture', tool_response: response }
+  expect(preTool(f.cwd, 's1', data)).toBeUndefined()
+  postTool(f.cwd, 's1', data)
+  const saved = JSON.parse(read(f.cwd, f.root + '/observations/' + hash('fixture') + '.post.json')!)
+  expect(saved.event).toBe(expected)
 })

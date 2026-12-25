@@ -5,7 +5,7 @@ import { safeTurnReminder } from '../lib/router.ts'
 import { parseSessionId, readBinding } from '../lib/tasks.ts'
 import { hash, json, load, put, read, taskRoot } from '../lib/workflow-store.ts'
 import { command, execute, inspect, requireDesign } from '../lib/engine.ts'
-import { parseIntent } from '../lib/approval.ts'
+import { parseIntent, stopRequested, designRequested } from '../lib/approval.ts'
 
 const cwd = process.cwd()
 let sessionId: string | null = null
@@ -16,7 +16,7 @@ try {
   const input = JSON.parse(raw)
   const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : ''
   const slug = sessionId && readBinding(cwd, sessionId)
-  const requiresDesign = /先.{0,12}(?:设计|方案)|确认后|批准后|暂不(?:编码|开发)|只(?:做|看)方案/.test(prompt)
+  const requiresDesign = designRequested(prompt)
   if (sessionId && prompt && !slug) {
     const path = '.flow-neo/runtime/input-' + hash(sessionId) + '.json'
     if (requiresDesign) {
@@ -25,19 +25,28 @@ try {
   }
   if (sessionId && slug && prompt && read(cwd, taskRoot(slug) + '/workflow.json')) {
     const w = load(cwd, slug)
+    const delivery = input.event_id ?? input.turn_id
+    const ref = hash([sessionId, delivery || randomUUID()])
+    const repeatedDesign = w.log.some((e) => e.actionId === ref && e.fingerprint === 'require-design')
     let intent = parseIntent(prompt)
     if (!intent && requiresDesign && w.policy.designMode === 'waiver') {
-      requireDesign(cwd, slug, sessionId)
+      requireDesign(cwd, slug, sessionId, ref)
       message = '本任务必须先展示方案，使用 task status 核对当前阶段。'
     }
-    if (!intent && /^(?:暂停|撤回|停止开发|先别动手|取消任务)/.test(prompt) && !w.holds.length) {
+    if (
+      !intent &&
+      !repeatedDesign &&
+      stopRequested(prompt) &&
+      !w.holds.length &&
+      !(requiresDesign && w.policy.designMode === 'waiver')
+    ) {
       intent = { action: 'pause', reason: '等待用户核实停止指令' }
     }
     if (intent) {
-      const ref = hash([sessionId, input.turn_id ?? input.event_id ?? randomUUID(), intent])
       const c = command(w, intent, { source: w.context === 'simulation' ? 'simulation' : 'host_input', ref })
       c.session = sessionId
       c.actionId = ref
+      c.implicitSeq = true
       const result = execute(cwd, slug, c)
       message = 'FlowNeo 用户操作结果 ' + json(inspect(cwd, result))
     }

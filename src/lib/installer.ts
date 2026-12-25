@@ -8,7 +8,7 @@ const MARK_END = '<!-- FLOWNEO:END -->'
 const RUNTIME = '.flow-neo/runtime/flowneo.mjs'
 const RUNTIME_RECEIPT = '.flow-neo/install/runtime.json'
 const CONFIG = '.flow-neo/config/plugin.config.json'
-const HOOKS = {
+export const HOOKS = {
   SessionStart: { script: 'session-start.js', matcher: 'startup|resume|clear|compact' },
   UserPromptSubmit: { script: 'user-prompt-submit.js', matcher: '' },
   PreToolUse: { script: 'pre-tool-use.js', matcher: '' },

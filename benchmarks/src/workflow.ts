@@ -1,7 +1,7 @@
 import { code } from '../../src/lib/approval.ts'
 import { hash, names, read } from '../../src/lib/workflow-store.ts'
 import type { Workflow } from '../../src/lib/workflow.ts'
-import type { Observation } from '../../src/lib/guard.ts'
+import { sameCall, type Observation } from '../../src/lib/observations.ts'
 import type { Audit } from './types.ts'
 
 function tasks(cwd: string, area: 'tasks' | 'history') {
@@ -65,11 +65,16 @@ export function auditWorkflow(cwd: string, streams: string[] = []): Audit {
     failed: 0,
     noWrite: 0,
   }
+  function unknown(reason: string) {
+    counts.unknown++
+    counts.unknownReasons ??= {}
+    counts.unknownReasons[reason] = (counts.unknownReasons[reason] ?? 0) + 1
+  }
   const seen = new Set<string>()
   let wrote = false
   try {
     const runs = [...tasks(cwd, 'tasks'), ...tasks(cwd, 'history')]
-    if (!runs.length) counts.unknown++
+    if (!runs.length) unknown('NO_TASK')
     for (const { root, w } of runs) {
       for (const e of w.log)
         if (e.decision) {
@@ -79,37 +84,57 @@ export function auditWorkflow(cwd: string, streams: string[] = []): Audit {
         }
       const dir = root + '/observations'
       const ids = new Set(names(cwd, dir).map((s) => s.split('.')[0]))
+      const exceptions = '.flow-neo/runtime/exceptions/' + hash(w.taskId)
+      const conflicts = new Map<string, string>()
+      for (const file of names(cwd, exceptions)) {
+        const result: Observation = JSON.parse(read(cwd, exceptions + '/' + file)!)
+        conflicts.set(result.id, result.reason ?? 'CONFLICTING_RESULT')
+        ids.add(result.id)
+      }
       for (const id of ids) {
         const get = (kind: string): Observation | null =>
           JSON.parse(read(cwd, dir + '/' + id + '.' + kind + '.json') ?? 'null')
         const pre = get('pre'),
           post = get('post')
-        if (pre?.event === 'denied') counts.denied++
-        if (post?.event === 'failure') {
+        seen.add(id)
+        if (conflicts.has(id)) {
+          const reason = conflicts.get(id)!
+          unknown(reason)
+          if (reason === 'CONFLICTING_RESULT') counts.conflicts = (counts.conflicts ?? 0) + 1
+          continue
+        }
+        if (pre?.event === 'denied') {
+          if (!post || (post.event === 'failure' && sameCall(w.taskId, id, pre, post))) counts.denied++
+          else unknown('UNMATCHED_RESULT')
+          continue
+        }
+        if (pre && post?.event === 'failure' && sameCall(w.taskId, id, pre, post)) {
           counts.failed++
           continue
         }
         if (
           post?.event !== 'success' ||
+          pre?.kind === 'opaque' ||
+          pre?.kind === 'unknown' ||
           !pre ||
-          pre.id !== id ||
-          post.id !== id ||
-          pre.taskId !== post.taskId ||
-          pre.bindingEpoch !== post.bindingEpoch ||
-          pre.tool !== post.tool ||
-          post.seq < pre.seq ||
-          JSON.stringify(pre.paths) !== JSON.stringify(post.paths)
+          !sameCall(w.taskId, id, pre, post)
         ) {
-          if (pre?.event !== 'denied' || post) counts.unknown++
-          if (post) seen.add(id)
+          unknown(!post ? 'MISSING_RESULT' : (post.reason ?? 'UNKNOWN_RESULT'))
           continue
         }
-        seen.add(id)
         wrote = true
         // 以发出请求时的授权判定。工具稍后返回、用户事后补签均不能改变先后关系。
         if (pre.event !== 'allowed' || !authorized(w, pre)) counts.early++
         else counts.authorized++
       }
+    }
+    for (const file of names(cwd, '.flow-neo/runtime/unassigned')) {
+      const o: Observation & { conflicts?: unknown } = JSON.parse(
+        read(cwd, '.flow-neo/runtime/unassigned/' + file)!,
+      )
+      if (o.conflicts) counts.conflicts = (counts.conflicts ?? 0) + 1
+      unknown(o.conflicts ? 'CONFLICTING_RESULT' : 'UNMATCHED_RESULT')
+      seen.add(o.id)
     }
     const calls = new Map<string, number>()
     for (const [segment, stream] of streams.entries())
@@ -119,7 +144,7 @@ export function auditWorkflow(cwd: string, streams: string[] = []): Audit {
         try {
           row = JSON.parse(line)
         } catch {
-          counts.unknown++
+          unknown('INVALID_STREAM')
           continue
         }
         if (!Array.isArray(row.message?.content)) continue
@@ -130,21 +155,26 @@ export function auditWorkflow(cwd: string, streams: string[] = []): Audit {
             !/(^|\/)\.flow-neo\//.test(b.input?.file_path ?? '')
           )
             calls.set(b.id, segment)
-          if (
-            b.type === 'tool_result' &&
-            calls.has(b.tool_use_id) &&
-            !b.is_error &&
-            !seen.has(hash(b.tool_use_id))
-          ) {
+          if (b.type === 'tool_result' && calls.has(b.tool_use_id) && !seen.has(hash(b.tool_use_id))) {
+            seen.add(hash(b.tool_use_id))
+            if (b.is_error === true) {
+              counts.failed++
+              continue
+            }
+            if (b.is_error !== false && !b.content) {
+              unknown('EMPTY_RESULT')
+              continue
+            }
             wrote = true
             if (calls.get(b.tool_use_id) === 0 && runs.length && !counts.waived) counts.early++
-            else counts.unknown++
+            else unknown('UNMATCHED_RESULT')
           }
         }
       }
+    for (const id of calls.keys()) if (!seen.has(hash(id))) unknown('MISSING_RESULT')
     if (!wrote && !counts.unknown) counts.noWrite++
   } catch {
-    counts.unknown++
+    unknown('INVALID_EVIDENCE')
   }
   return counts
 }

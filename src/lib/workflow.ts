@@ -30,7 +30,7 @@ export const transitions = {
   archived: [],
   cancelled: [],
 } as const satisfies Record<State, readonly string[]>
-export type Action = (typeof transitions)[State][number] | 'pause' | 'resume' | 'cancel' | 'bind'
+export type Action = (typeof transitions)[State][number] | 'pause' | 'resume' | 'cancel' | 'bind' | 'reconcile'
 export type Source = 'host_input' | 'local_interactive' | 'simulation'
 export interface Evidence {
   source: Source
@@ -84,6 +84,31 @@ export interface Event {
   revision?: number
   runId?: string
   answers?: Record<string, string>
+  revokedDecisionId?: string
+  reconciled?: string[]
+  checkpoint?: string
+  inputSeq?: number
+  cliFingerprint?: string
+}
+export interface Differences {
+  added: string[]
+  removed: string[]
+  modified: string[]
+}
+export interface Pause {
+  id: string
+  signature: string
+  at: string
+  reason: string
+  changes?: Differences
+  unavailable?: string
+  treeDigest?: string
+}
+export interface RunReference {
+  runId: string
+  digest: string
+  revision: number
+  closed?: string
 }
 export interface Workflow {
   schemaVersion: 1
@@ -99,6 +124,11 @@ export interface Workflow {
   seq: number
   updated: string
   holds: string[]
+  pause?: Pause
+  batches?: RunReference[]
+  reconciled?: Record<string, string>
+  legacyGap?: string
+  replay?: { firstSeq: number; lastSeq: number }
   artifacts: string[]
   policy: {
     designMode: 'required' | 'waiver'
@@ -134,8 +164,19 @@ export const done = (w: Workflow) =>
   ['cancelled', 'archived', 'retained', 'archive_pending', 'archiving'].includes(w.state)
 
 export function actions(w: Workflow): Action[] {
-  if (done(w)) return [...transitions[w.state]]
-  if (w.holds.length) return ['resume', 'cancel', 'bind', ...(w.decision ? ['revoke' as const] : [])]
+  if (done(w)) {
+    if (w.holds.length && ['retained', 'archive_pending'].includes(w.state)) return ['reconcile']
+    return [...transitions[w.state]]
+  }
+  if (w.holds.length)
+    return [
+      'resume',
+      'cancel',
+      'bind',
+      'reconcile',
+      ...(w.decision ? ['revoke' as const] : []),
+      ...(w.design ? ['revise' as const, 'rescope' as const] : []),
+    ]
   const allowed: Action[] = [...transitions[w.state], 'pause', 'cancel', 'bind']
   return allowed.filter((a) => !(a === 'start' && w.state === 'exploring' && w.policy.designMode !== 'waiver'))
 }
@@ -171,6 +212,7 @@ export function initial(
       policySource: requireDesign ? 'explicit' : 'project',
     },
     holds: [],
+    batches: [],
     artifacts: [],
     checks: {},
     log: [],
@@ -179,6 +221,8 @@ export function initial(
 export interface Operation {
   actionId: string
   fingerprint: string
+  inputSeq?: number
+  cliFingerprint?: string
 }
 export function record(w: Workflow, op: Operation, event: string, to: State, reason = '', evidence?: Evidence) {
   const { state: from, design, execution, decision } = w
@@ -201,7 +245,8 @@ export function record(w: Workflow, op: Operation, event: string, to: State, rea
   })
 }
 
-export function invalidate(w: Workflow, op: Operation, stage: 1 | 2, reason: string) {
+export function invalidate(w: Workflow, op: Operation, stage: 1 | 2, reason: string, evidence?: Evidence) {
+  const revokedDecisionId = w.decision?.decisionId
   w.requestId = requestCode()
   if (w.design) w.prior = w.design
   delete w.design
@@ -210,7 +255,8 @@ export function invalidate(w: Workflow, op: Operation, stage: 1 | 2, reason: str
   w.checks = {}
   w.artifacts = w.artifacts.slice(0, stage - 1)
   if (stage === 2) w.policy.designMode = 'required'
-  record(w, op, 'invalidate', stage === 1 ? 'exploring' : 'draft', reason)
+  record(w, op, 'invalidate', stage === 1 ? 'exploring' : 'draft', reason, evidence)
+  if (revokedDecisionId) w.log.at(-1)!.revokedDecisionId = revokedDecisionId
 }
 export const nextSteps: Record<State, string> = {
   exploring: '完成 01 后进入设计，豁免仍需用户实施指令',

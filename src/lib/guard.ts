@@ -1,11 +1,26 @@
+import { version } from '../../package.json'
 import { join } from 'node:path'
 import { existsSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
+import { register, locate, receive, unassigned, alreadyUnassigned } from './observations.ts'
+export type { Observation } from './observations.ts'
 import { contains, files, overlaps, projectPath } from './design.ts'
 import { conflict, refresh, writable } from './engine.ts'
 import { readBinding } from './tasks.ts'
-import { done, record, requireFlow, stageOf, type Workflow } from './workflow.ts'
-import { hash, json, load, matches, names, put, read, save, taskLock, taskRoot } from './workflow-store.ts'
+import { done, requireFlow, stageOf, type Workflow } from './workflow.ts'
+import {
+  projectLock,
+  hash,
+  json,
+  load,
+  matches,
+  names,
+  put,
+  read,
+  save,
+  taskLock,
+  taskRoot,
+} from './workflow-store.ts'
 import { checkedConfig } from './config.ts'
 
 export interface ToolInput {
@@ -16,22 +31,8 @@ export interface ToolInput {
   turn_id?: string
   cwd?: string
 }
-type Operation = { kind: 'read' | 'write' | 'opaque' | 'unknown'; paths: string[] }
-export interface Observation {
-  id: string
-  taskId: string
-  revision: number
-  requestId?: string
-  runId?: string
-  seq: number
-  bindingEpoch: number
-  tool: string
-  event: 'denied' | 'allowed' | 'success' | 'unknown' | 'failure'
-  kind: Operation['kind']
-  at: string
-  paths: string[]
-  reason?: string
-}
+export type Operation = { kind: 'read' | 'write' | 'opaque' | 'unknown'; paths: string[] }
+
 const readTools = new Set([
   'Read',
   'Glob',
@@ -59,7 +60,10 @@ function safeCommand(command: string) {
     return (
       /^(?:task|design|review|archive|doctor)(?: [\p{L}\p{N}_.:/-]+)*$/u.test(rest) &&
       !rest.includes(' --verify-tool ') &&
-      !/^(?:task (?:start|cancel|resume)|design (?:approve|answer|revoke)|archive (?:move|keep))\b/.test(rest)
+      !rest.includes(' --repair-summary') &&
+      !/^(?:task (?:start|cancel|resume|reconcile)|design (?:approve|answer|revoke)|archive (?:move|keep))\b/.test(
+        rest,
+      )
     )
   }
   return (
@@ -96,27 +100,105 @@ export function classify(cwd: string, input: ToolInput): Operation {
 export function guardPath(sid: string) {
   return '.flow-neo/runtime/guard-' + hash(sid) + '.json'
 }
-export function observeHost(cwd: string, sid: string, entry: string) {
-  const path = guardPath(sid)
-  const raw = read(cwd, path)
-  const old = raw && JSON.parse(raw)
-  const conflict = !!old && (old.entry !== entry || old.protocol !== 1 || old.conflict === true)
-  put(cwd, path, json({ ...(old || {}), protocol: 1, entry, conflict, lastPreToolUse: new Date().toISOString() }))
+interface GuardInfo {
+  protocol: number
+  entry: string
+  version?: string
+  conflict: boolean
+  lastPreToolUse: string
+  probe?: string
+  expires?: number
+  lastDeniedProbe?: string
+  probeTime?: number
+  reset?: { id: string; expires: number; entries: string[]; version?: string }
 }
-export function verifyGuard(cwd: string, sid: string, tool: string) {
-  const path = guardPath(sid)
-  const raw = read(cwd, path)
-  requireFlow(raw, 'GUARD_UNAVAILABLE')
-  const detail = JSON.parse(raw)
-  requireFlow(
-    !existsSync(join(cwd, '.flow-neo/runtime/probe-' + hash(sid))) &&
-      (writeTools.has(tool) || tool === 'apply_patch') &&
-      !detail.conflict &&
-      detail.lastDeniedProbe === tool &&
-      Date.now() - detail.probeTime < 120000,
-    'GUARD_UNAVAILABLE 缺少拒绝探测',
+function guardInfo(cwd: string, sid: string): GuardInfo | undefined {
+  const raw = read(cwd, guardPath(sid))
+  return raw === undefined ? undefined : JSON.parse(raw)
+}
+export function observeHost(cwd: string, sid: string, entry: string) {
+  const old = guardInfo(cwd, sid)
+  const conflict =
+    !!old &&
+    (old.entry !== entry || old.protocol !== 1 || old.conflict || (!!old.version && old.version !== version))
+  if (old?.reset && !old.reset.entries.includes(entry)) old.reset.entries.push(entry)
+  put(
+    cwd,
+    guardPath(sid),
+    json({
+      ...old,
+      protocol: 1,
+      entry,
+      version,
+      conflict,
+      lastPreToolUse: new Date().toISOString(),
+      ...(conflict || old?.version !== version ? { probe: undefined, expires: undefined } : {}),
+      ...(old?.version !== version
+        ? {
+            lastDeniedProbe: undefined,
+            probeTime: undefined,
+            reset: old?.reset?.version === version ? old.reset : undefined,
+          }
+        : {}),
+    }),
   )
-  put(cwd, path, json({ ...detail, probe: tool, expires: Date.now() + 3600_000 }))
+}
+export function resetProbe(cwd: string, sid: string) {
+  return projectLock(cwd, () => {
+    const current = guardInfo(cwd, sid)
+    requireFlow(current?.conflict, 'GUARD_UNAVAILABLE 无待处理入口冲突')
+    const reset = { id: randomUUID(), expires: Date.now() + 120000, entries: [], version }
+    put(
+      cwd,
+      guardPath(sid),
+      json({
+        ...current,
+        reset,
+        probe: undefined,
+        expires: undefined,
+        probeTime: undefined,
+        lastDeniedProbe: undefined,
+      }),
+    )
+    return reset.id
+  })
+}
+export function verifyGuard(cwd: string, sid: string, tool: string, confirmedReset?: string) {
+  projectLock(cwd, () => {
+    const detail = guardInfo(cwd, sid)
+    const reset = detail?.reset
+    requireFlow(
+      detail &&
+        detail.protocol === 1 &&
+        detail.version === version &&
+        (!detail.conflict ||
+          (reset &&
+            confirmedReset === reset.id &&
+            reset.expires > Date.now() &&
+            reset.entries.length === 1 &&
+            reset.entries[0] === detail.entry)) &&
+        !existsSync(join(cwd, '.flow-neo/runtime/probe-' + hash(sid))) &&
+        (writeTools.has(tool) || tool === 'apply_patch') &&
+        detail.lastDeniedProbe === tool &&
+        detail.probeTime &&
+        detail.probeTime <= Date.now() &&
+        Date.now() - detail.probeTime < 120000,
+      'GUARD_UNAVAILABLE 缺少单一入口的有效拒绝探测',
+    )
+    put(
+      cwd,
+      guardPath(sid),
+      json({
+        ...detail,
+        conflict: false,
+        reset: undefined,
+        probe: tool,
+        expires: Date.now() + 3600000,
+        lastDeniedProbe: undefined,
+        probeTime: undefined,
+      }),
+    )
+  })
 }
 
 function check(cwd: string, w: Workflow, sid: string, op: Operation, tool: string) {
@@ -144,42 +226,14 @@ function check(cwd: string, w: Workflow, sid: string, op: Operation, tool: strin
     'OUT_OF_SCOPE 补丁含范围外文件',
   )
 }
-function observation(
-  cwd: string,
-  w: Workflow,
-  input: ToolInput,
-  op: Operation,
-  event: Observation['event'],
-  reason?: string,
-) {
-  const o: Observation = {
-    id: hash(input.tool_use_id || randomUUID()),
-    taskId: w.taskId,
-    revision: w.revision,
-    requestId: w.design?.requestId,
-    runId: w.execution?.runId,
-    seq: w.seq,
-    bindingEpoch: w.bindingEpoch,
-    tool: input.tool_name ?? '?',
-    event,
-    at: new Date().toISOString(),
-    kind: op.kind,
-    paths: op.paths,
-    reason,
-  }
-  const root = taskRoot(w.slug) + '/observations/' + o.id
-  const suffix = event === 'allowed' || event === 'denied' ? '.pre.json' : '.post.json'
-  const path = root + suffix
-  if (!read(cwd, path)) put(cwd, path, json(o))
-  return o
-}
 function unbound(cwd: string, sid: string | null, op: Operation) {
   for (const slug of names(cwd, '.flow-neo/tasks')) {
     let w
     try {
       w = load(cwd, slug)
-    } catch {
-      continue
+    } catch (e) {
+      if (String(e).includes('MIGRATION_REQUIRED')) continue
+      throw e
     }
     if (done(w)) continue
     if (
@@ -201,7 +255,8 @@ export function preTool(cwd: string, sid: string | null, input: ToolInput, entry
   try {
     if (!existsSync(join(cwd, '.flow-neo'))) return
     const slug = sid && readBinding(cwd, sid)
-    if (sid && (slug || existsSync(join(cwd, '.flow-neo/runtime')))) observeHost(cwd, sid, entry)
+    if (sid && (slug || existsSync(join(cwd, '.flow-neo/runtime'))))
+      projectLock(cwd, () => observeHost(cwd, sid, entry))
     let op: Operation
     try {
       op = classify(cwd, input)
@@ -212,10 +267,12 @@ export function preTool(cwd: string, sid: string | null, input: ToolInput, entry
     if (op.kind === 'read') return
     if (sid && op.paths.length === 1 && op.paths[0] === '.flow-neo/runtime/probe-' + hash(sid)) {
       const path = guardPath(sid)
-      put(
-        cwd,
-        path,
-        json({ ...JSON.parse(read(cwd, path) ?? '{}'), lastDeniedProbe: input.tool_name, probeTime: Date.now() }),
+      projectLock(cwd, () =>
+        put(
+          cwd,
+          path,
+          json({ ...JSON.parse(read(cwd, path) ?? '{}'), lastDeniedProbe: input.tool_name, probeTime: Date.now() }),
+        ),
       )
       return 'FLOWNEO_PROBE 已拒绝探测写入'
     }
@@ -223,77 +280,72 @@ export function preTool(cwd: string, sid: string | null, input: ToolInput, entry
       unbound(cwd, sid, op)
       return
     }
-    return taskLock(cwd, slug, () => {
-      const w = load(cwd, slug)
-      refresh(cwd, w)
-      if (
-        input.tool_use_id &&
-        read(cwd, taskRoot(slug) + '/observations/' + hash(input.tool_use_id) + '.post.json')
-      ) {
-        return 'DUPLICATE_TOOL_CALL 已完成的工具调用不能重用'
-      }
-      let reason: string | undefined
-      try {
-        check(cwd, w, sid, op, input.tool_name ?? '')
-      } catch (e) {
-        reason = String(e)
-      }
-      if (!op.paths.every((p) => p.startsWith(taskRoot(slug) + '/')) || !op.paths.length) {
-        observation(cwd, w, input, op, reason ? 'denied' : 'allowed', reason)
-      }
-      return reason
-    })
+    return projectLock(cwd, () =>
+      taskLock(cwd, slug, () => {
+        const w = load(cwd, slug)
+        if (done(w)) return 'PAUSED ' + w.state
+        refresh(cwd, w)
+        let reason: string | undefined
+        try {
+          check(cwd, w, sid, op, input.tool_name ?? '')
+          if (
+            w.policy.guard === 'required' &&
+            op.kind === 'write' &&
+            !input.tool_use_id &&
+            !op.paths.every((p) => p.startsWith(taskRoot(slug) + '/'))
+          )
+            throw Error('GUARD_UNAVAILABLE 缺少调用编号')
+        } catch (e) {
+          reason = String(e)
+        }
+        if (!op.paths.length || !op.paths.every((p) => p.startsWith(taskRoot(slug) + '/')))
+          return register(cwd, w, sid, input, op, reason)
+        return reason
+      }),
+    )
   } catch (error) {
     return 'FlowNeo ' + String(error)
   }
 }
 
 export function postTool(cwd: string, sid: string | null, input: ToolInput) {
-  const slug = sid && readBinding(cwd, sid)
-  if (!sid || !slug || !read(cwd, taskRoot(slug) + '/workflow.json')) return
+  if (!sid || !existsSync(join(cwd, '.flow-neo'))) return
   const op = classify(cwd, input)
   if (op.kind === 'read') return
-  return taskLock(cwd, slug, () => {
-    const w = load(cwd, slug)
-    refresh(cwd, w)
-    const current = taskRoot(slug) + '/' + files[stageOf(w) - 1]
-    if (op.paths.length && op.paths.every((p) => p === current) && !['pending', 'approved'].includes(w.state))
+  return projectLock(cwd, () => {
+    const id = hash(input.tool_use_id || randomUUID())
+    // 首次没有归属的调用不能因为当前绑定变化而获得新的归属。
+    if (input.tool_use_id && alreadyUnassigned(cwd, sid, id)) {
+      unassigned(cwd, sid, input, op)
       return
-    const raw =
-      input.tool_use_id && read(cwd, taskRoot(slug) + '/observations/' + hash(input.tool_use_id) + '.pre.json')
-    const pre: Observation | undefined = raw ? JSON.parse(raw) : undefined
-    const response = input.tool_response
-    const failed =
-      response &&
-      typeof response === 'object' &&
-      (('is_error' in response && response.is_error) || ('success' in response && response.success === false))
-    const paired =
-      pre &&
-      pre.taskId === w.taskId &&
-      pre.bindingEpoch === w.bindingEpoch &&
-      pre.tool === input.tool_name &&
-      pre.kind === op.kind &&
-      hash(pre.paths) === hash(op.paths)
-    const ok = paired && pre.event === 'allowed' && pre.runId === w.execution?.runId
-    const event = failed
-      ? 'failure'
-      : paired && op.kind === 'write' && response !== undefined
-        ? 'success'
-        : 'unknown'
-    const o = observation(cwd, w, input, op, event)
-    if (failed) return
-    if (!ok || w.state !== 'implementing' || w.holds.length) {
-      if (!w.holds.includes('unverified-write')) {
-        w.holds.push('unverified-write')
-        record(w, { actionId: o.id, fingerprint: 'unverified' }, 'hold', w.state, '写入与授权不符，请核对差异')
-        save(cwd, w)
+    }
+    const found = input.tool_use_id ? locate(cwd, sid, id) : undefined
+    const slug = found?.owner.slug ?? readBinding(cwd, sid)
+    if (!slug) {
+      if (op.kind === 'write' && names(cwd, '.flow-neo/tasks').length) unassigned(cwd, sid, input, op)
+      return
+    }
+    const root = found?.root ?? taskRoot(slug)
+    if (read(cwd, root + '/workflow.json') === undefined) return
+    return taskLock(cwd, slug, () => {
+      const w = load(cwd, slug, root)
+      if (found) requireFlow(found.owner.taskId === w.taskId, 'RECOVERY_REQUIRED 原任务不存在')
+      if (!found) {
+        const current = taskRoot(slug) + '/' + files[stageOf(w) - 1]
+        if (op.paths.length && op.paths.every((p) => p === current) && !['pending', 'approved'].includes(w.state))
+          return
+        if (!overlaps(w.design?.scope ?? [], op.paths) || !matches(cwd, w, sid) || done(w)) {
+          unassigned(cwd, sid, input, op)
+          return 'FlowNeo 缺少唯一归属，已单独记录。'
+        }
       }
-      return 'FlowNeo 写入证据异常，已暂停。请核对差异后决定是否恢复。'
-    }
-    if (event === 'success' && w.execution && !w.execution.firstObservedWrite) {
-      w.execution.firstObservedWrite = o.id
-      save(cwd, w)
-    }
-    if (event === 'unknown') return 'FlowNeo 无法确认该工具的全部文件写入，请核对差异。'
+      const before = hash(w)
+      const result = receive(cwd, root, w, sid, input, op, id)
+      if (!done(w) && hash(w) !== before) {
+        save(cwd, w)
+        if (w.holds.length) refresh(cwd, w)
+      }
+      return result
+    })
   })
 }

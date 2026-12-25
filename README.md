@@ -75,7 +75,7 @@ codex plugin marketplace upgrade flowneo-marketplace
 codex plugin list --marketplace flowneo-marketplace
 ```
 
-在 `flowneo@flowneo-marketplace` 这一行确认状态为 `installed, enabled`，版本号与目标版本一致。比如升级到 v0.9.0 后，`VERSION` 应显示 `0.9.0`。更新命令跟随市场配置的 Git 分支或标签，未固定版本时会获取最新提交。
+在 `flowneo@flowneo-marketplace` 这一行确认状态为 `installed, enabled`，版本号与目标版本一致。比如升级到 v0.9.1 后，`VERSION` 应显示 `0.9.1`。更新命令跟随市场配置的 Git 分支或标签，未固定版本时会获取最新提交。
 
 更新后新建 Codex 会话。若桌面客户端仍显示旧版，请完全退出后重新打开。在 `/hooks` 中核对 FlowNeo 的 Hook 定义，确认来源和命令后再信任。
 
@@ -135,10 +135,30 @@ $flowneo-multi-agent-discussion 管理员切换租户后，登录续期应该保
 | `批准 8F02B331AC` | 所有问题均已回答后批准，等待开工 |
 | `按推荐批准并开工 8F02B331AC` | 仅补齐允许采用推荐值的未答项，批准并检查开工条件 |
 | `开工 8F02B331AC` | 针对已批准的方案或符合条件的免设计任务开工 |
+| `暂停 8F02B331AC` | 保存断点并发出独立核对编号，也可直接说“先别改代码” |
+| `恢复 21F4EDD9BA` | 仅解除这个编号对应的暂停原因，保留原阶段与其他限制 |
 | `撤回 8F02B331AC` | 停止后续受控写入，保留现场 |
 | `归档 8F02B331AC` 或 `保留 8F02B331AC` | 仅在交付完成后处理归档选择 |
 
 未答、含糊回复和工具失败都会保留断点。01 或 02 除换行以外的变更会使旧批准失效。发现提前写入时先核对文件差异，确认保留现场后再恢复。已发出的外部操作可能仍在运行。
+
+### 暂停、核对和重新开工
+
+在已接入用户输入 Hook 的会话里，说“请暂停开发”“先别改代码”或“先给我看调整后的完整方案，确认后再开发”，会先停止受控写入。普通讨论、引用和条件句不产生批准。免设计任务明确要求看方案时会回到设计。意图不清时先停手澄清，可用精确指令确认。
+
+1. 运行 `flowneo task status SLUG --session SID`。`pause.id` 是本次恢复编号，`approvalRequestId` 是设计请求编号。核对 `pause.changes` 的新增、修改、删除及 `pendingEvidence`。现场、批次、绑定或待处理项改变后，原恢复编号失效。
+2. 文件工具缺少结果或返回空值时，同批次可以继续。送审、返工、交接、切换或交付前，由用户在独立终端执行 `flowneo task reconcile SLUG`，根据提示核对文件与证据。发生归属冲突时，受影响的任务立即停写。核对会保留原始未知项，不能代替批准、恢复或归档。
+3. 只在核对后回复“恢复 核对编号”。恢复到 `pending` 仍须批准，恢复到 `approved` 仍须开工。需要改方案时可直接退回设计。`allowedActions` 列出阶段规则，`executableActions` 根据当前阻塞筛选，`nextAction` 指出优先处理项。
+
+### 修订与交付
+
+`changes.batch` 显示本轮净变化，`changes.cumulative` 显示现范围内相对首次纳入时的累计净变化。初始已有内容作为起点。`retired` 列出已移出范围的遗留路径，`uncertain` 提醒核对中间无法确定的变化。文件差异本身不能确定作者。
+
+03 的 `tasks` 必须恰好覆盖设计任务，每个编号一次。03 和 05 的 `changed` 都使用累计清单。04 记录当次 `runId`。05 末尾添加唯一的清单，返工后必须重新核对并换用新批次。程序会关联 03、04 或免审记录，封存交付依据。
+
+~~~flowneo
+{"runId":"替换为当前执行批次","changed":["src/export.ts"]}
+~~~
 
 ### 任务命令与恢复
 
@@ -160,12 +180,16 @@ flowneo design diff order-export --revision 1
 
 - `task list` 查看任务。没有会话 ID 时可显式选中任务查看或准备草稿，匿名工具不继承执行权。需要自动执行前用 `task bind SLUG --session SID` 明确绑定。交接需要用户确认。
 - `task pause SLUG --session SID` 暂停并保留断点。用户可用 `恢复 编号` 或交互终端的 `task resume SLUG` 恢复。
+- `doctor --task SLUG` 核对主状态、绑定、快照和生成摘要。先查看预览，确认后加 `--repair-summary` 备份旧摘要并重建。主状态损坏时保留现场，从可信副本比对，禁止从摘要推断批准。
+- 从 v0.9.0 升级时统一项目与插件入口，先核对 `doctor --session SID` 和任务状态。可验证的旧批准继续有效，缺失的跨轮依据须按提示核对。已交付的旧 05 沿用原规则，旧任务被重复回调卡住时先核对交付证据，再单独归档。
 - `task migrate SLUG` 只预览旧任务，核对后追加 `--apply TOKEN` 备份并迁移。已有 03 记录会保留，后续工作需重新授权。历史目录保持只读。
 - `archive move SLUG` 可稍后迁移已保留的任务。迁移中断用 `archive recover SLUG`。源和目标有冲突时保留两处，待人工核对。
 
 ### 写前检查的范围
 
 Claude Code 与 Codex 可通过同步 PreToolUse 在工具执行前拒绝请求。Codex 项目和插件均应先在 `/hooks` 检查并信任准确的 Hook 定义。安装后检查 `doctor --session SID` 的入口、最近事件与覆盖状态。ZCode 目前按宿主实际回调能力处理。[Claude Code Hook 参考](https://code.claude.com/docs/en/hooks#pretooluse) 和 [Codex Hook 参考](https://learn.chatgpt.com/docs/hooks) 说明了各自的事件与限制。
+
+发现同一会话存在重复入口时先停用多余入口。用户在独立终端运行 `flowneo doctor --session SID --verify-tool Write`，输入“重新探测”。两分钟内用保留的入口重新触发一次拒绝探测，再运行同一命令并确认切换。Codex 补丁将 `Write` 换成 `apply_patch`。多个入口、过期或未确认仍会阻断。
 
 默认策略 `auto` 在可控入口校验阶段和路径。开发阶段的任意 Shell 命令无法逐文件验证，须对照变更清单。严格策略 `required` 只放行已经探测的文件工具。探测方式见[测试方法](./docs/testing.md)。未加载、超时、宿主忽略拒绝、外部编辑器及同账号主动篡改均超出保证。渠道信息不能证明自然人身份。
 

@@ -1,3 +1,4 @@
+import { managedTraces } from './tasks.ts'
 import { randomUUID } from 'node:crypto'
 import { checkedConfig } from './config.ts'
 import { files } from './design.ts'
@@ -19,6 +20,7 @@ export function migrate(cwd: string, slug: string, expected?: string) {
   function preview() {
     requireFlow(read(cwd, root + '/workflow.json') === undefined, 'ALREADY_MANAGED')
     const status = read(cwd, root + '/status.md')
+    requireFlow(!managedTraces(cwd, root), 'INVALID_STATE 主状态丢失')
     const stage = Number(status?.match(/^stage:\s*([1-5])\s*$/m)?.[1])
     const name = status?.match(/^task:\s*(.+)$/m)?.[1]?.trim()
     requireFlow(status && name && stage, 'INVALID_LEGACY')

@@ -70,7 +70,8 @@ export function fixture(opts: { config?: unknown; sid?: string; name?: string; c
     return step('pass')
   }
   function deliver() {
-    write(5, doc(5))
+    const w = current()
+    write(5, doc(5, { runId: w.execution!.runId, changed: JSON.parse(w.checks.changes ?? '[]') }))
     return step('finish')
   }
   return { cwd, current, root, write, step, pending, run, finish, review, deliver }

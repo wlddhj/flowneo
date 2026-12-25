@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { load, read, summary, taskRoot, taskLock, matches } from './workflow-store.ts'
 import { inspect, refresh } from './engine.ts'
 import { stageOf } from './workflow.ts'
-import { listTasks, readBinding } from './tasks.ts'
+import { listTasks, readBinding, managedTraces } from './tasks.ts'
 import { readConfig } from './config.ts'
 
 export interface TaskStatus {
@@ -24,7 +24,7 @@ const RE_TASK = /^task:\s*(.*)$/m
 const RE_STAGE = /^stage:\s*(.*)$/m
 
 export function readStatus(cwd: string, slug: string): TaskStatus | null {
-  if (read(cwd, taskRoot(slug) + '/workflow.json')) {
+  if (read(cwd, taskRoot(slug) + '/workflow.json') !== undefined || managedTraces(cwd, taskRoot(slug))) {
     const w = load(cwd, slug)
     return { task: w.task, slug, stage: String(stageOf(w)), raw: summary(w) }
   }
@@ -79,13 +79,19 @@ export function buildSessionContext(cwd: string, pluginRoot: string | undefined,
 export function buildTurnReminder(cwd: string, sessionId: string | null): string {
   const config = readConfig(cwd)
   const slug = sessionId ? readBinding(cwd, sessionId) : null
-  if (slug && read(cwd, taskRoot(slug) + '/workflow.json')) {
+  if (slug && (read(cwd, taskRoot(slug) + '/workflow.json') !== undefined || managedTraces(cwd, taskRoot(slug)))) {
     return taskLock(cwd, slug, () => {
       const w = load(cwd, slug)
       refresh(cwd, w)
       if (!matches(cwd, w, sessionId)) return 'FlowNeo 绑定失效。请重新交接。'
       const view = inspect(cwd, w)
-      if (!config.reminders.perTurn && !view.blockers.length && view.guardCoverage === 'verified') return ''
+      if (
+        !config.reminders.perTurn &&
+        !view.blockers.length &&
+        !view.boundaryBlockers.length &&
+        view.guardCoverage === 'verified'
+      )
+        return ''
       return (
         '【FlowNeo】' +
         slug +
@@ -100,7 +106,7 @@ export function buildTurnReminder(cwd: string, sessionId: string | null): string
         ' · 待答 ' +
         view.openQuestions.join(',') +
         ' · ' +
-        view.blockers.join(',') +
+        [...view.blockers, ...view.boundaryBlockers].join(',') +
         ' · 写前覆盖 ' +
         view.guardCoverage +
         (w.state === 'exploring' && config.stages.multiAgentDiscussion

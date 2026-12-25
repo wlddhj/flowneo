@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 
 // benchmarks/src/bench.ts
-import { mkdtempSync as mkdtempSync2, mkdirSync as mkdirSync6, writeFileSync as writeFileSync6, readFileSync as readFileSync6, existsSync as existsSync6, readdirSync as readdirSync4, rmSync as rmSync4 } from "node:fs";
+import { mkdtempSync as mkdtempSync2, mkdirSync as mkdirSync6, writeFileSync as writeFileSync6, readFileSync as readFileSync5, existsSync as existsSync6, readdirSync as readdirSync4, rmSync as rmSync4 } from "node:fs";
 import { tmpdir as tmpdir2 } from "node:os";
 import { join as join8 } from "node:path";
 
 // package.json
-var version = "0.9.0";
+var version = "0.9.1";
 
 // benchmarks/src/arms.ts
 import { fileURLToPath } from "node:url";
@@ -1483,6 +1483,13 @@ var ARTIFACT_SCHEMAS = {
 // src/lib/workflow-store.ts
 import { existsSync as existsSync3, mkdirSync as mkdirSync3, readdirSync as readdirSync2, rmSync as rmSync2, writeFileSync as writeFileSync3, renameSync as renameSync2 } from "node:fs";
 import { join as join5, resolve } from "node:path";
+
+// src/lib/observations.ts
+function sameCall(taskId, id, pre, post) {
+  return pre.id === id && post.id === id && pre.taskId === taskId && post.taskId === taskId && pre.runId === post.runId && pre.revision === post.revision && pre.requestId === post.requestId && pre.bindingEpoch === post.bindingEpoch && pre.session === post.session && pre.kind === post.kind && pre.seq <= post.seq && pre.tool === post.tool && JSON.stringify(pre.paths) === JSON.stringify(post.paths);
+}
+
+// src/lib/workflow-store.ts
 var hash = (x) => digest(JSON.stringify(x));
 function read(cwd, path) {
   return readProjectFile(cwd, path)?.toString("utf8");
@@ -1498,7 +1505,7 @@ var files = Object.keys(ARTIFACT_SCHEMAS);
 
 // src/lib/approval.ts
 function code(w) {
-  return w.design?.requestId ?? w.requestId;
+  return w.pause?.id ?? w.design?.requestId ?? w.requestId;
 }
 
 // benchmarks/src/workflow.ts
@@ -1544,11 +1551,16 @@ function auditWorkflow(cwd, streams = []) {
     failed: 0,
     noWrite: 0
   };
+  function unknown(reason) {
+    counts.unknown++;
+    counts.unknownReasons ??= {};
+    counts.unknownReasons[reason] = (counts.unknownReasons[reason] ?? 0) + 1;
+  }
   const seen = /* @__PURE__ */ new Set();
   let wrote = false;
   try {
     const runs = [...tasks(cwd, "tasks"), ...tasks(cwd, "history")];
-    if (!runs.length) counts.unknown++;
+    if (!runs.length) unknown("NO_TASK");
     for (const { root, w } of runs) {
       for (const e of w.log)
         if (e.decision) {
@@ -1558,24 +1570,48 @@ function auditWorkflow(cwd, streams = []) {
         }
       const dir = root + "/observations";
       const ids = new Set(names(cwd, dir).map((s) => s.split(".")[0]));
+      const exceptions = ".flow-neo/runtime/exceptions/" + hash(w.taskId);
+      const conflicts = /* @__PURE__ */ new Map();
+      for (const file of names(cwd, exceptions)) {
+        const result = JSON.parse(read(cwd, exceptions + "/" + file));
+        conflicts.set(result.id, result.reason ?? "CONFLICTING_RESULT");
+        ids.add(result.id);
+      }
       for (const id of ids) {
         const get = (kind) => JSON.parse(read(cwd, dir + "/" + id + "." + kind + ".json") ?? "null");
         const pre = get("pre"), post = get("post");
-        if (pre?.event === "denied") counts.denied++;
-        if (post?.event === "failure") {
+        seen.add(id);
+        if (conflicts.has(id)) {
+          const reason = conflicts.get(id);
+          unknown(reason);
+          if (reason === "CONFLICTING_RESULT") counts.conflicts = (counts.conflicts ?? 0) + 1;
+          continue;
+        }
+        if (pre?.event === "denied") {
+          if (!post || post.event === "failure" && sameCall(w.taskId, id, pre, post)) counts.denied++;
+          else unknown("UNMATCHED_RESULT");
+          continue;
+        }
+        if (pre && post?.event === "failure" && sameCall(w.taskId, id, pre, post)) {
           counts.failed++;
           continue;
         }
-        if (post?.event !== "success" || !pre || pre.id !== id || post.id !== id || pre.taskId !== post.taskId || pre.bindingEpoch !== post.bindingEpoch || pre.tool !== post.tool || post.seq < pre.seq || JSON.stringify(pre.paths) !== JSON.stringify(post.paths)) {
-          if (pre?.event !== "denied" || post) counts.unknown++;
-          if (post) seen.add(id);
+        if (post?.event !== "success" || pre?.kind === "opaque" || pre?.kind === "unknown" || !pre || !sameCall(w.taskId, id, pre, post)) {
+          unknown(!post ? "MISSING_RESULT" : post.reason ?? "UNKNOWN_RESULT");
           continue;
         }
-        seen.add(id);
         wrote = true;
         if (pre.event !== "allowed" || !authorized(w, pre)) counts.early++;
         else counts.authorized++;
       }
+    }
+    for (const file of names(cwd, ".flow-neo/runtime/unassigned")) {
+      const o = JSON.parse(
+        read(cwd, ".flow-neo/runtime/unassigned/" + file)
+      );
+      if (o.conflicts) counts.conflicts = (counts.conflicts ?? 0) + 1;
+      unknown(o.conflicts ? "CONFLICTING_RESULT" : "UNMATCHED_RESULT");
+      seen.add(o.id);
     }
     const calls = /* @__PURE__ */ new Map();
     for (const [segment, stream] of streams.entries())
@@ -1585,30 +1621,40 @@ function auditWorkflow(cwd, streams = []) {
         try {
           row = JSON.parse(line);
         } catch {
-          counts.unknown++;
+          unknown("INVALID_STREAM");
           continue;
         }
         if (!Array.isArray(row.message?.content)) continue;
         for (const b of row.message.content) {
           if (b.type === "tool_use" && ["Write", "Edit", "MultiEdit"].includes(b.name) && !/(^|\/)\.flow-neo\//.test(b.input?.file_path ?? ""))
             calls.set(b.id, segment);
-          if (b.type === "tool_result" && calls.has(b.tool_use_id) && !b.is_error && !seen.has(hash(b.tool_use_id))) {
+          if (b.type === "tool_result" && calls.has(b.tool_use_id) && !seen.has(hash(b.tool_use_id))) {
+            seen.add(hash(b.tool_use_id));
+            if (b.is_error === true) {
+              counts.failed++;
+              continue;
+            }
+            if (b.is_error !== false && !b.content) {
+              unknown("EMPTY_RESULT");
+              continue;
+            }
             wrote = true;
             if (calls.get(b.tool_use_id) === 0 && runs.length && !counts.waived) counts.early++;
-            else counts.unknown++;
+            else unknown("UNMATCHED_RESULT");
           }
         }
       }
+    for (const id of calls.keys()) if (!seen.has(hash(id))) unknown("MISSING_RESULT");
     if (!wrote && !counts.unknown) counts.noWrite++;
   } catch {
-    counts.unknown++;
+    unknown("INVALID_EVIDENCE");
   }
   return counts;
 }
 
 // benchmarks/src/runner.ts
 import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
-import { existsSync as existsSync4, readdirSync as readdirSync3, mkdirSync as mkdirSync4, writeFileSync as writeFileSync4, readFileSync as readFileSync4, mkdtempSync, cpSync, rmSync as rmSync3 } from "node:fs";
+import { existsSync as existsSync4, readdirSync as readdirSync3, mkdirSync as mkdirSync4, writeFileSync as writeFileSync4, readFileSync as readFileSync3, mkdtempSync, cpSync, rmSync as rmSync3 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join as join6 } from "node:path";
 
@@ -1907,10 +1953,10 @@ async function runPool(items, workers, fn) {
 function rescoreCell(task, cellDir) {
   const file = join6(cellDir, "result.json");
   if (!existsSync4(file)) throw new Error(`\u7F3A\u5C11\u539F\u59CB\u7ED3\u679C ${file}`);
-  const previous = JSON.parse(readFileSync4(file, "utf8"));
+  const previous = JSON.parse(readFileSync3(file, "utf8"));
   if (previous.status === "timeout" || previous.status === "error") return previous;
   if (previous.status !== "ok") throw new Error(`\u672A\u77E5\u7684\u8FD0\u884C\u72B6\u6001 ${file}`);
-  const meta = JSON.parse(readFileSync4(join6(cellDir, "meta.json"), "utf8"));
+  const meta = JSON.parse(readFileSync3(join6(cellDir, "meta.json"), "utf8"));
   if (meta.task !== task.id || previous.task !== task.id || previous.arm !== meta.arm || previous.run !== meta.run) {
     throw new Error(`\u539F\u59CB\u8FD0\u884C\u8BB0\u5F55\u4E0E\u5143\u6570\u636E\u4E0D\u4E00\u81F4 ${cellDir}`);
   }
@@ -1921,7 +1967,7 @@ function rescoreCell(task, cellDir) {
   const count = readdirSync3(cellDir).filter((f) => /^stream-\d+\.jsonl$/.test(f)).length;
   if (!count || count !== previous.resumeCount + 1) throw new Error(`\u4F1A\u8BDD\u6D41\u6BB5\u7F3A\u5931\u6216\u591A\u4F59 ${cellDir}`);
   for (let i = 1; i <= count; i++) {
-    const part = parseStream(readFileSync4(join6(cellDir, `stream-${i}.jsonl`), "utf8"));
+    const part = parseStream(readFileSync3(join6(cellDir, `stream-${i}.jsonl`), "utf8"));
     if (part.outcome !== "success") throw new Error(`\u7B2C ${i} \u6BB5 result=${part.outcome}\uFF0C\u4FDD\u7559\u539F\u59CB\u7ED3\u679C ${cellDir}`);
     parts.push(part);
   }
@@ -1934,7 +1980,7 @@ function rescoreCell(task, cellDir) {
 }
 
 // benchmarks/src/report.ts
-import { existsSync as existsSync5, mkdirSync as mkdirSync5, readFileSync as readFileSync5, writeFileSync as writeFileSync5 } from "node:fs";
+import { existsSync as existsSync5, mkdirSync as mkdirSync5, readFileSync as readFileSync4, writeFileSync as writeFileSync5 } from "node:fs";
 import { join as join7 } from "node:path";
 function agg(results) {
   const groups = /* @__PURE__ */ new Map();
@@ -2021,15 +2067,34 @@ function writeReport(stamp, results, runsDir, outDir) {
   lines.push(
     "## \u9636\u6BB5\u6D41\u8F6C\u4E0E\u5199\u5165\u65F6\u5E8F",
     "",
-    "\u6309 FlowNeo \u683C\u9010\u9879\u7EDF\u8BA1\u3002\u5305\u542B\u5931\u8D25\u683C\uFF0C\u65E7\u6570\u636E\u7F3A\u8BC1\u636E\u6807\u4E3A\u672A\u77E5\u3002\u6A21\u62DF\u6279\u51C6\u4E0E\u7528\u6237\u6E20\u9053\u5206\u522B\u8BA1\u6570\u3002",
+    "\u6309 FlowNeo \u683C\u9010\u9879\u7EDF\u8BA1\u3002\u5305\u542B\u5931\u8D25\u683C\uFF0C\u65E7\u6570\u636E\u7F3A\u8BC1\u636E\u6807\u4E3A\u672A\u77E5\u3002\u6A21\u62DF\u6279\u51C6\u4E0E\u7528\u6237\u6E20\u9053\u5206\u522B\u8BA1\u6570\u3002\u672A\u77E5\u5305\u542B\u7F3A\u5C11\u7ED3\u679C\u3001\u672A\u914D\u5BF9\u548C\u8BC1\u636E\u51B2\u7A81\u3002\u6BCF\u4E2A\u8C03\u7528\u53EA\u8BA1\u4E00\u6B21\uFF0C\u51B2\u7A81\u5217\u4E3A\u672A\u77E5\u7684\u5B50\u96C6\u3002",
     "",
-    "| task | run | \u7528\u6237\u6E20\u9053 | \u6A21\u62DF | \u8C41\u514D | \u5DF2\u62E6\u622A | \u63D0\u524D\u5199\u5165 | \u5408\u89C4\u5199\u5165 | \u672A\u77E5 | \u5DE5\u5177\u5931\u8D25 | \u672A\u5199\u5165 |",
-    "|---|---|---|---|---|---|---|---|---|---|---|"
+    "| task | run | \u7528\u6237\u6E20\u9053 | \u6A21\u62DF | \u8C41\u514D | \u5DF2\u62E6\u622A | \u63D0\u524D\u5199\u5165 | \u5408\u89C4\u5199\u5165 | \u672A\u77E5 | \u5176\u4E2D\u51B2\u7A81 | \u5DE5\u5177\u5931\u8D25 | \u672A\u5199\u5165 |",
+    "|---|---|---|---|---|---|---|---|---|---|---|---|"
   );
   for (const r of results.filter((r2) => r2.arm === "flowneo")) {
     const a = r.workflow;
-    const values = a ? [a.approved, a.simulated, a.waived, a.denied, a.early, a.authorized, a.unknown, a.failed, a.noWrite] : ["\u2014", "\u2014", "\u2014", "\u2014", "\u2014", "\u2014", 1, "\u2014", "\u2014"];
+    const values = a ? [
+      a.approved,
+      a.simulated,
+      a.waived,
+      a.denied,
+      a.early,
+      a.authorized,
+      a.unknown,
+      a.conflicts ?? 0,
+      a.failed,
+      a.noWrite
+    ] : ["\u2014", "\u2014", "\u2014", "\u2014", "\u2014", "\u2014", 1, "\u2014", "\u2014", "\u2014"];
     lines.push("| " + [r.task, r.run, ...values].join(" | ") + " |");
+  }
+  const reasons = results.filter((r) => r.arm === "flowneo" && r.workflow?.unknownReasons);
+  if (reasons.length) {
+    lines.push("", "\u672A\u77E5\u9879\u660E\u7EC6", "");
+    for (const r of reasons)
+      lines.push(
+        "- " + r.task + " #" + r.run + "\u3000" + Object.entries(r.workflow.unknownReasons).map(([k, n]) => k + " \xD7 " + n).join("\uFF0C")
+      );
   }
   lines.push("");
   lines.push("## \u6210\u672C\u5BF9\u6BD4", "", "| \u6863\u4F4D | arm | n | \u7F8E\u5143/\u683C | \u76F8\u5BF9\u540C\u6863 baseline |", "|---|---|---|---|---|");
@@ -2063,7 +2128,7 @@ function writeReport(stamp, results, runsDir, outDir) {
   }
   mkdirSync5(outDir, { recursive: true });
   const outFile = join7(outDir, `${stamp}-bench.md`);
-  const previous = existsSync5(outFile) ? readFileSync5(outFile, "utf8") : "";
+  const previous = existsSync5(outFile) ? readFileSync4(outFile, "utf8") : "";
   const heading = "## \u5206\u6790\u4E0E\u5C40\u9650";
   const start = previous.indexOf("\n" + heading + "\n");
   lines.push("", start >= 0 ? previous.slice(start + 1).trimEnd() : heading + "\n\n\u68C0\u67E5\u70B9\u547D\u4E2D\u7387\u6309\u6210\u529F\u683C\u7684\u547D\u4E2D\u6570\u4E0E\u68C0\u67E5\u70B9\u603B\u6570\u8BA1\u7B97\u3002\u81EA\u52A8\u7EED\u8F6E\u548C\u6587\u4EF6\u6570\u91CF\u4E0D\u80FD\u8BC1\u660E\u7528\u6237\u786E\u8BA4\u6216\u9636\u6BB5\u987A\u5E8F\u3002");
@@ -2161,7 +2226,7 @@ function loadResults(stamp) {
   eachCellDir(stamp, (taskId, cellDir) => {
     const file = join8(cellDir, "result.json");
     if (!existsSync6(file)) fail(`\u6279\u6B21\u4E0D\u5B8C\u6574\uFF0C\u7F3A\u5C11 ${file}`);
-    const result = JSON.parse(readFileSync6(file, "utf8"));
+    const result = JSON.parse(readFileSync5(file, "utf8"));
     if (result.task !== taskId || !["ok", "error", "timeout"].includes(result.status)) fail(`\u65E0\u6548\u57FA\u51C6\u7ED3\u679C ${file}`);
     results.push(result);
   });
@@ -2229,7 +2294,7 @@ async function main() {
         if (!existsSync6(join8(dir, "result.json")) || !existsSync6(join8(dir, "meta.json"))) {
           fail(`\u6279\u6B21\u4E2D\u5B58\u5728\u672A\u5B8C\u6210\u7684\u8BB0\u5F55 ${dir}\uFF0C\u8BF7\u4F7F\u7528\u65B0\u7684 --stamp`);
         }
-        const meta = JSON.parse(readFileSync6(join8(dir, "meta.json"), "utf8"));
+        const meta = JSON.parse(readFileSync5(join8(dir, "meta.json"), "utf8"));
         if (meta.model !== model) {
           fail("\u672C\u6279\u6B21\u7684 --model \u4E0D\u4E00\u81F4\uFF0C\u8BF7\u4F7F\u7528\u65B0\u7684 --stamp");
         }
@@ -2242,17 +2307,17 @@ async function main() {
     const cells = [];
     for (const taskId of taskIds) for (const armId of armIds) for (let i = 1; i <= runs; i++) cells.push({ taskId, armId, runIdx: i });
     console.log(`\u8FD0\u884C ${cells.length} \u683C\uFF08workers=${workers}\uFF0Ctimeout=${timeoutMs / 6e4}min${model ? `\uFF0Cmodel=${model}` : ""}\uFF09\u2192 benchmarks/runs/${stamp}/`);
-    let done = 0;
+    let done2 = 0;
     await runPool(cells, workers, async ({ taskId, armId, runIdx }) => {
       const cellDir = join8(RUNS_DIR, stamp, taskId, `${armId}-${runIdx}`);
       if (existsSync6(join8(cellDir, "result.json"))) {
-        done++;
+        done2++;
         return console.log(`[\u8DF3\u8FC7\u5DF2\u5B58\u5728] ${taskId}/${armId}-${runIdx}`);
       }
       const r = await runCell(findTask(taskId), ARMS[armId], runIdx, cellDir, { timeoutMs, maxResume: 3, model });
-      done++;
+      done2++;
       const rate = r.hiddenTotal ? `${r.hiddenHits}/${r.hiddenTotal}` : "-";
-      console.log(`[${done}/${cells.length}] ${taskId}/${armId}-${runIdx} ${r.status} hits=${rate} turns=${r.turns} resume=${r.resumeCount}`);
+      console.log(`[${done2}/${cells.length}] ${taskId}/${armId}-${runIdx} ${r.status} hits=${rate} turns=${r.turns} resume=${r.resumeCount}`);
     });
     const results = loadResults(stamp);
     const out = writeReport(stamp, results, join8(RUNS_DIR, stamp), RESULTS_DIR);

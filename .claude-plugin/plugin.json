@@ -1,7 +1,7 @@
 {
   "name": "flowneo",
   "description": "FlowNeo 轻量工程工作流，支持五阶段交付、结构化设计、多任务并行与多 Agent 讨论",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "author": {
     "name": "huangjian"
   },

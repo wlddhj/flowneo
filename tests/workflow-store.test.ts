@@ -1,5 +1,5 @@
 import { it, expect } from 'vitest'
-import { utimesSync, renameSync, existsSync, mkdirSync, symlinkSync } from 'node:fs'
+import { utimesSync, renameSync, existsSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { readBinding, cleanSessions, writeBinding } from '../src/lib/tasks.ts'
 import { archive } from '../src/lib/archive.ts'

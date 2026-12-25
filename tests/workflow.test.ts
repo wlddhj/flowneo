@@ -3,7 +3,8 @@ import { existsSync, readFileSync } from 'node:fs'
 import { command, execute, inspect } from '../src/lib/engine.ts'
 import { code, parseIntent } from '../src/lib/approval.ts'
 import { actions, stages, transitions } from '../src/lib/workflow.ts'
-import { create, put } from '../src/lib/workflow-store.ts'
+import { preTool, verifyGuard } from '../src/lib/guard.ts'
+import { create, put, hash } from '../src/lib/workflow-store.ts'
 import { fixture, user, manifest, doc } from './flow-fixture.ts'
 
 it('阶段及合法动作穷举：未列出的操作不生效', () => {
@@ -109,27 +110,39 @@ it('拒绝空章节、未覆盖验收、环、越界和强制用户选项', () =
   expect(() => f.step('approve-start', { recommend: true })).toThrow('APPROVAL_REQUIRED')
 })
 
-for (const skipDesign of [true, false])
-  for (const skipReview of [true, false])
-    for (const strategy of ['auto', 'manual', 'prompt'])
-      it('组合 ' + [skipDesign, skipReview, strategy], () => {
-        const f = fixture({ config: { stages: { skipDesign, skipReview }, archive: { strategy } } })
-        if (skipDesign) {
-          f.write(1, doc(1, { ...manifest, questions: [] }))
-          expect(f.step('start').decision?.kind).toBe('policy_waiver')
-        } else f.run()
-        expect(f.finish().state).toBe(skipReview ? 'delivering' : 'reviewing')
-        if (!skipReview) f.review()
-        const end = f.deliver()
-        if (strategy === 'auto') {
-          expect(end.state).toBe('archived')
-          expect(existsSync(f.cwd + '/' + f.root)).toBe(false)
-          expect(
-            readFileSync(f.cwd + '/.flow-neo/history/' + end.archive!.target + '/status.md', 'utf8'),
-          ).toContain('archived')
-        } else if (strategy === 'manual') expect(end.state).toBe('retained')
-        else expect(f.step('keep').state).toBe('retained')
-      })
+for (const guard of ['auto', 'required'])
+  for (const skipDesign of [true, false])
+    for (const skipReview of [true, false])
+      for (const strategy of ['auto', 'manual', 'prompt'])
+        it('组合 ' + [guard, skipDesign, skipReview, strategy], () => {
+          const f = fixture({
+            config: { workflow: { guard }, stages: { skipDesign, skipReview }, archive: { strategy } },
+          })
+          if (guard === 'required') {
+            expect(
+              preTool(f.cwd, 's1', {
+                tool_name: 'Write',
+                tool_input: { file_path: '.flow-neo/runtime/probe-' + hash('s1') },
+              }),
+            ).toContain('FLOWNEO_PROBE')
+            verifyGuard(f.cwd, 's1', 'Write')
+          }
+          if (skipDesign) {
+            f.write(1, doc(1, { ...manifest, questions: [] }))
+            expect(f.step('start').decision?.kind).toBe('policy_waiver')
+          } else f.run()
+          expect(f.finish().state).toBe(skipReview ? 'delivering' : 'reviewing')
+          if (!skipReview) f.review()
+          const end = f.deliver()
+          if (strategy === 'auto') {
+            expect(end.state).toBe('archived')
+            expect(existsSync(f.cwd + '/' + f.root)).toBe(false)
+            expect(
+              readFileSync(f.cwd + '/.flow-neo/history/' + end.archive!.target + '/status.md', 'utf8'),
+            ).toContain('archived')
+          } else if (strategy === 'manual') expect(end.state).toBe('retained')
+          else expect(f.step('keep').state).toBe('retained')
+        })
 it('配置豁免不能越过单任务约束或非法配置', () => {
   const f = fixture({ config: { stages: { skipDesign: true } } })
   expect(create(f.cwd, 'protected', 's2', true).policy.designMode).toBe('required')

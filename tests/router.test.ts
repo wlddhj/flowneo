@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  routerPath, readStatus, buildSessionContext, buildTurnReminder,
+  readStatus, buildSessionContext, buildTurnReminder,
   safeSessionContext, safeTurnReminder,
 } from '../src/lib/router.ts'
 

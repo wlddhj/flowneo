@@ -73,6 +73,8 @@ export interface Audit {
   early: number
   authorized: number
   unknown: number
+  conflicts?: number
+  unknownReasons?: Record<string, number>
   failed: number
   noWrite: number
 }

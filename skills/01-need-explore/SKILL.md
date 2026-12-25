@@ -13,7 +13,7 @@ NO REQUIREMENT LEFT AMBIGUOUS — CLARIFY OR MARK ASSUMPTION BEFORE PROCEEDING
 
 ## 执行步骤
 
-1. 按 Router 选择固定 CLI 入口。已有绑定先 task status SLUG --session ID。新建执行 task new NAME --session ID。用户要求先看设计时追加 --design。记录返回的 slug、taskId、seq，后续修改带对应参数。禁止手工创建绑定或状态文件。
+1. 按 Router 选择固定 CLI 入口。已有绑定先 task status SLUG --session ID。新建执行 task new NAME --session ID --action-id 唯一值，重试沿用原参数。切换前核对原任务的 pendingEvidence 和暂停原因，未核实项交用户处理。用户要求先看设计时追加 --design。记录返回的 slug、taskId、seq，后续修改带对应参数。禁止手工创建绑定或状态文件。
 2. 拆解用户原始需求，提炼核心开发目标
 3. 逐项明确：需求边界与不做事项、运行环境与兼容要求、验收标准
 4. 存在模糊点时一次性列出全部疑问向用户确认（禁止拆成多轮）；无法确认的给出假设并显式标注

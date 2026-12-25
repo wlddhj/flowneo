@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { requireSettled } from './observations.ts'
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { checkUser, code, validDecision } from './approval.ts'
@@ -12,6 +13,7 @@ import {
   load,
   matches,
   names,
+  pastTasks,
   projectLock,
   put,
   read,
@@ -88,6 +90,14 @@ export function archive(cwd: string, slug: string, c?: Command, interrupt?: () =
         }
         return transfer(cwd, w, source, journal)
       }
+      if (c) {
+        for (const archived of pastTasks(cwd, slug)) {
+          if (archived.taskId !== c.taskId) continue
+          const move = archived.log.find((e) => e.event === 'move' && e.actionId === c.actionId)
+          requireFlow(move && move.fingerprint === hash(c), 'ACTION_CONFLICT 归档请求不一致')
+          return { ...archived, replay: { firstSeq: move.seq, lastSeq: archived.seq } }
+        }
+      }
       const w = load(cwd, slug)
       requireFlow(
         c?.action === 'move' &&
@@ -104,6 +114,7 @@ export function archive(cwd: string, slug: string, c?: Command, interrupt?: () =
         )
       }
       requireFlow(!w.holds.length && validDecision(w) && !drift(cwd, w) && w.checks[5], 'VALIDATION_FAILED 归档')
+      requireSettled(cwd, w)
       verifyProofs(cwd, w)
       const date = new Date()
       const base =
@@ -117,7 +128,7 @@ export function archive(cwd: string, slug: string, c?: Command, interrupt?: () =
       put(cwd, journal, json({ ...w.archive, taskId: w.taskId }))
       record(
         w,
-        { actionId: c.actionId, fingerprint: hash(c) },
+        { actionId: c.actionId, fingerprint: hash(c), cliFingerprint: c.cliFingerprint, inputSeq: c.expected },
         'move',
         'archiving',
         w.policy.archiveStrategy,

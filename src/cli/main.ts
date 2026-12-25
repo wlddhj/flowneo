@@ -51,6 +51,8 @@ if (['task','design','review','archive','doctor'].includes(command)) {
   }
 } else {
   console.error('用法：flowneo <lint | init | remove | task | design | review | archive | doctor> [--claude|--codex|--all] [--project]')
+  console.error('  doctor             --session ID 或 --task SLUG 检查入口与任务，--repair-summary 修复摘要')
+  console.error('  task reconcile     在独立终端核对未闭合的文件调用和交付异常')
   console.error('  lint               校验技能、Router 与 AGENTS 同步')
   console.error('  init               安装 FlowNeo 到当前项目（默认 --all --project）')
   console.error('  remove             从当前项目安全卸载（保留用户自有技能/hooks/AGENTS 内容）')

@@ -1,5 +1,5 @@
 // src/hooks/user-prompt-submit.ts
-import { readFileSync as readFileSync5 } from "node:fs";
+import { readFileSync as readFileSync3 } from "node:fs";
 import { randomUUID as randomUUID8 } from "node:crypto";
 
 // src/lib/inject.ts
@@ -10,9 +10,9 @@ function hookContext(event, context) {
 }
 
 // src/lib/workflow-store.ts
-import { randomUUID as randomUUID3 } from "node:crypto";
-import { existsSync as existsSync2, mkdirSync as mkdirSync3, readdirSync as readdirSync2, rmSync as rmSync3, writeFileSync as writeFileSync3, renameSync as renameSync2 } from "node:fs";
-import { join as join3, resolve } from "node:path";
+import { randomUUID as randomUUID4 } from "node:crypto";
+import { existsSync as existsSync3, mkdirSync as mkdirSync3, readdirSync as readdirSync3, rmSync as rmSync4, writeFileSync as writeFileSync3, renameSync as renameSync3 } from "node:fs";
+import { join as join4, resolve as resolve2 } from "node:path";
 
 // src/lib/install-files.ts
 import { randomUUID, createHash } from "node:crypto";
@@ -56,15 +56,7 @@ function replaceFile(path, data, mode) {
 }
 
 // src/lib/tasks.ts
-import {
-  existsSync,
-  mkdirSync as mkdirSync2,
-  readdirSync,
-  rmSync as rmSync2,
-  lstatSync as lstatSync2,
-  utimesSync,
-  writeFileSync as writeFileSync2
-} from "node:fs";
+import { existsSync, mkdirSync as mkdirSync2, readdirSync, rmSync as rmSync2, lstatSync as lstatSync2, utimesSync, writeFileSync as writeFileSync2 } from "node:fs";
 import { join as join2 } from "node:path";
 
 // src/lib/workflow.ts
@@ -105,8 +97,19 @@ var openQuestions = (d) => d?.questions.filter((q) => !d.answers[q.id]).map((q) 
 var requestCode = () => randomUUID2().replaceAll("-", "").slice(0, 10).toUpperCase();
 var done = (w) => ["cancelled", "archived", "retained", "archive_pending", "archiving"].includes(w.state);
 function actions(w) {
-  if (done(w)) return [...transitions[w.state]];
-  if (w.holds.length) return ["resume", "cancel", "bind", ...w.decision ? ["revoke"] : []];
+  if (done(w)) {
+    if (w.holds.length && ["retained", "archive_pending"].includes(w.state)) return ["reconcile"];
+    return [...transitions[w.state]];
+  }
+  if (w.holds.length)
+    return [
+      "resume",
+      "cancel",
+      "bind",
+      "reconcile",
+      ...w.decision ? ["revoke"] : [],
+      ...w.design ? ["revise", "rescope"] : []
+    ];
   const allowed = [...transitions[w.state], "pause", "cancel", "bind"];
   return allowed.filter((a) => !(a === "start" && w.state === "exploring" && w.policy.designMode !== "waiver"));
 }
@@ -130,7 +133,8 @@ function record(w, op, event, to, reason = "", evidence) {
     ...design ? { answers: { ...design.answers } } : {}
   });
 }
-function invalidate(w, op, stage, reason) {
+function invalidate(w, op, stage, reason, evidence) {
+  const revokedDecisionId = w.decision?.decisionId;
   w.requestId = requestCode();
   if (w.design) w.prior = w.design;
   delete w.design;
@@ -139,7 +143,8 @@ function invalidate(w, op, stage, reason) {
   w.checks = {};
   w.artifacts = w.artifacts.slice(0, stage - 1);
   if (stage === 2) w.policy.designMode = "required";
-  record(w, op, "invalidate", stage === 1 ? "exploring" : "draft", reason);
+  record(w, op, "invalidate", stage === 1 ? "exploring" : "draft", reason, evidence);
+  if (revokedDecisionId) w.log.at(-1).revokedDecisionId = revokedDecisionId;
 }
 var nextSteps = {
   exploring: "\u5B8C\u6210 01 \u540E\u8FDB\u5165\u8BBE\u8BA1\uFF0C\u8C41\u514D\u4ECD\u9700\u7528\u6237\u5B9E\u65BD\u6307\u4EE4",
@@ -173,6 +178,9 @@ function readBinding(cwd2, sessionId2) {
 }
 var RE_TASK = /^task:\s*(.*)$/m;
 var RE_STAGE = /^stage:\s*(.*)$/m;
+function managedTraces(cwd2, root) {
+  return ["revisions", "runs", "observations", "legacy"].some((name) => existsSync(join2(cwd2, root, name))) || !!readProjectFile(cwd2, root.replace(/\/$/, "") + "/status.md")?.toString().includes(" \xB7 seq ");
+}
 function listTasks(cwd2) {
   readProjectFile(cwd2, ".flow-neo/tasks/.flowneo-check");
   const dir = join2(cwd2, ".flow-neo/tasks");
@@ -189,6 +197,7 @@ function listTasks(cwd2) {
         out.push({ slug: entry.name, task: w.task, stage: String(stageOf(w)) });
         continue;
       }
+      if (managedTraces(cwd2, root)) throw Error("INVALID_STATE");
       const raw = readProjectFile(cwd2, root + "status.md")?.toString();
       if (raw)
         out.push({
@@ -212,202 +221,10 @@ function parseSessionId(input) {
   }
 }
 
-// src/lib/config.ts
-var DEFAULT_CONFIG = {
-  reminders: { perTurn: true },
-  archive: { strategy: "prompt" },
-  lint: { routerLimit: 1500 },
-  schema: { strictness: "loose" },
-  stages: { skipDesign: false, skipReview: false, multiAgentDiscussion: false },
-  workflow: { guard: "auto" }
-};
-var enums = {
-  "archive.strategy": ["auto", "manual", "prompt"],
-  "schema.strictness": ["strict", "loose"],
-  "workflow.guard": ["auto", "required"]
-};
-var record2 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
-function inspectConfig(cwd2) {
-  const config = structuredClone(DEFAULT_CONFIG);
-  const errors = [];
-  try {
-    const file = readProjectFile(cwd2, ".flow-neo/config/plugin.config.json");
-    const raw = file ? JSON.parse(file.toString()) : {};
-    if (!record2(raw)) throw Error("\u914D\u7F6E\u5FC5\u987B\u4E3A\u5BF9\u8C61");
-    for (const [group, fields] of Object.entries(config)) {
-      const section = raw[group];
-      if (section === void 0) continue;
-      if (!record2(section)) {
-        errors.push(group);
-        continue;
-      }
-      for (const [key, fallback] of Object.entries(fields)) {
-        const name = group + "." + key;
-        const v = section[key];
-        if (v === void 0) continue;
-        if (typeof v !== typeof fallback || typeof v === "string" && !enums[name]?.includes(v) || typeof v === "number" && (!Number.isSafeInteger(v) || v <= 0))
-          errors.push(name);
-        else Object.assign(fields, { [key]: v });
-      }
-    }
-  } catch (e) {
-    errors.push(String(e));
-  }
-  return { config, errors };
-}
-function readConfig(cwd2) {
-  return inspectConfig(cwd2).config;
-}
-function checkedConfig(cwd2) {
-  const { config, errors } = inspectConfig(cwd2);
-  if (errors.length) throw Error("INVALID_CONFIG " + errors.join(", "));
-  return config;
-}
-
-// src/lib/workflow-store.ts
-var taskRoot = (slug) => ".flow-neo/tasks/" + safeName(slug);
-var json = (x) => JSON.stringify(x, null, 2) + "\n";
-var hash = (x) => digest(JSON.stringify(x));
-function put(cwd2, path, data) {
-  readProjectFile(cwd2, path);
-  replaceFile(join3(cwd2, path), Buffer.from(data), 384);
-}
-function read(cwd2, path) {
-  return readProjectFile(cwd2, path)?.toString("utf8");
-}
-function names(cwd2, relative2) {
-  read(cwd2, relative2 + "/.flowneo-check");
-  const path = join3(cwd2, relative2);
-  return existsSync2(path) ? readdirSync2(path).sort() : [];
-}
-function lock(cwd2, name, run) {
-  const rel = ".flow-neo/runtime/" + name + ".lock";
-  const path = join3(cwd2, rel);
-  const body = json({ pid: process.pid, id: randomUUID3() });
-  const start2 = Date.now();
-  for (; ; ) {
-    requireFlow(Date.now() - start2 < 1200, "LOCK_BUSY " + name);
-    const old = read(cwd2, rel);
-    if (old !== void 0) {
-      try {
-        const { pid } = JSON.parse(old);
-        if (Number.isSafeInteger(pid) && pid > 0) process.kill(pid, 0);
-      } catch (error) {
-        if (error.code === "ESRCH" && read(cwd2, rel) === old) {
-          try {
-            renameSync2(path, path + "." + randomUUID3() + ".stale");
-          } catch (e) {
-            if (e.code !== "ENOENT") throw e;
-          }
-          continue;
-        }
-      }
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
-      continue;
-    }
-    mkdirSync3(join3(cwd2, ".flow-neo/runtime"), { recursive: true });
-    try {
-      writeFileSync3(path, body, { flag: "wx", mode: 384 });
-      break;
-    } catch (e) {
-      if (e.code !== "EEXIST") throw e;
-    }
-  }
-  try {
-    return run();
-  } finally {
-    if (read(cwd2, rel) === body) rmSync3(path);
-  }
-}
-var projectLock = (cwd2, run) => lock(cwd2, "project", run);
-var taskLock = (cwd2, slug, run) => lock(cwd2, "task-" + safeName(slug), run);
-function projectId(cwd2, create = false) {
-  const rel = ".flow-neo/runtime/project-id";
-  const id = read(cwd2, rel);
-  if (!id && create && id === void 0) {
-    const value = randomUUID3();
-    put(cwd2, rel, value);
-    return value;
-  }
-  requireFlow(id && /^[a-f0-9-]{36}$/.test(id), "INVALID_PROJECT");
-  return id;
-}
-function isSimulation(cwd2) {
-  const id = process.env.FLOWNEO_BENCH_RUN;
-  return !!id && /^bench-cell-[\w-]+$/.test(resolve(cwd2).split(/[\\/]/).pop()) && read(cwd2, ".git/flowneo-benchmark") === id;
-}
-function load(cwd2, slug, root = taskRoot(slug)) {
-  const raw = read(cwd2, root + "/workflow.json");
-  requireFlow(raw, "MIGRATION_REQUIRED " + slug);
-  const w = JSON.parse(raw);
-  requireFlow(
-    w?.schemaVersion === 1 && w.slug === slug && Object.hasOwn(stages, w.state) && w.projectId === projectId(cwd2) && w.taskId && /^[A-F0-9]{10}$/.test(w.requestId) && w.seq > 0 && w.seq === w.log?.length && w.log.every((e, i) => e.seq === i + 1 && e.from === (i ? w.log[i - 1].to : "exploring")) && w.log.at(-1)?.to === w.state && Array.isArray(w.holds) && Array.isArray(w.artifacts) && ["required", "waiver"].includes(w.policy?.designMode) && ["required", "waiver"].includes(w.policy.reviewMode) && ["prompt", "auto", "manual"].includes(w.policy.archiveStrategy) && ["auto", "required"].includes(w.policy.guard) && ["ordinary", "simulation"].includes(w.context) && w.context === "simulation" === isSimulation(cwd2),
-    "INVALID_STATE " + slug
-  );
-  if (w.ownerSession !== null) assertSessionId(w.ownerSession);
-  return w;
-}
-function summary(w) {
-  return [
-    "task: " + w.task,
-    "slug: " + w.slug,
-    "stage: " + stageOf(w),
-    "artifacts: [" + w.artifacts.join(", ") + "]",
-    "updated: " + w.updated,
-    "",
-    "\u72B6\u6001 " + w.state + " \xB7 seq " + w.seq + " \xB7 R" + w.revision,
-    "\u4E0B\u4E00\u6B65 " + (w.holds.length ? "\u6682\u505C " + w.holds.join(", ") : nextSteps[w.state]),
-    "\u8BBE\u8BA1 " + (w.decision?.kind ?? w.policy.designMode) + " \xB7 \u5BA1\u67E5 " + w.policy.reviewMode,
-    ...w.design ? [
-      "\u8BF7\u6C42 " + w.design.requestId + " \xB7 \u5F85\u7B54 " + openQuestions(w.design).join(", "),
-      "\u5DF2\u9009 " + JSON.stringify(w.design.answers)
-    ] : []
-  ].join("\n") + "\n";
-}
-function save(cwd2, w, root = taskRoot(w.slug)) {
-  put(cwd2, root + "/workflow.json", json(w));
-  put(cwd2, root + "/status.md", summary(w));
-}
-var bindingFile = (s) => {
-  assertSessionId(s);
-  return ".flow-neo/sessions/" + s + ".md";
-};
-function matches(cwd2, w, sid) {
-  if (!sid || sid !== w.ownerSession) return false;
-  const raw = read(cwd2, bindingFile(sid));
-  return raw?.split("\n").slice(0, 3).join("\n") === bindingText(w).trim();
-}
-function bindingText(w) {
-  return "task: " + w.slug + "\ntaskId: " + w.taskId + "\nepoch: " + w.bindingEpoch + "\n";
-}
-function bindIndex(cwd2, w) {
-  if (w.ownerSession) put(cwd2, bindingFile(w.ownerSession), bindingText(w));
-}
-function unbind(cwd2, w) {
-  if (w.ownerSession && matches(cwd2, w, w.ownerSession)) rmSync3(join3(cwd2, bindingFile(w.ownerSession)));
-}
-function canSwitch(cwd2, sid, slug) {
-  const active = readBinding(cwd2, sid);
-  if (!active || active === slug) return true;
-  const w = load(cwd2, active);
-  return w.holds.length > 0 || w.state === "cancelled" || w.state === "retained";
-}
-
-// src/lib/engine.ts
-import { randomUUID as randomUUID7 } from "node:crypto";
-
-// src/lib/archive.ts
-import { randomUUID as randomUUID6 } from "node:crypto";
-import { existsSync as existsSync4, mkdirSync as mkdirSync4, readdirSync as readdirSync4, renameSync as renameSync4, rmSync as rmSync5 } from "node:fs";
-import { join as join5 } from "node:path";
-
-// src/lib/approval.ts
-import { randomUUID as randomUUID5 } from "node:crypto";
-
 // src/lib/design.ts
-import { existsSync as existsSync3, realpathSync, renameSync as renameSync3, readdirSync as readdirSync3, lstatSync as lstatSync3, readFileSync as readFileSync4, rmSync as rmSync4 } from "node:fs";
-import { join as join4, relative, resolve as resolve2, sep, isAbsolute } from "node:path";
-import { randomUUID as randomUUID4 } from "node:crypto";
+import { existsSync as existsSync2, realpathSync, renameSync as renameSync2, readdirSync as readdirSync2, lstatSync as lstatSync3, readFileSync as readFileSync2, rmSync as rmSync3 } from "node:fs";
+import { join as join3, relative, resolve, sep, isAbsolute } from "node:path";
+import { randomUUID as randomUUID3 } from "node:crypto";
 
 // src/lib/schema.ts
 var ARTIFACT_SCHEMAS = {
@@ -493,7 +310,7 @@ function assertArtifact(file, content) {
     const title = h === "## \u4E09\u3001\u67B6\u6784/\u6570\u636E\u8BBE\u8BA1" && liteTier(content) ? "## \u4E09\u3001\u6280\u672F\u8981\u70B9" : h;
     const lines = parts.get(title);
     if (!lines) continue;
-    const body = lines.filter((line, i) => !/^\s*\|?\s*:?-{2,}/.test(lines[i + 1] ?? "")).map(
+    const body = lines.filter((_, i) => !/^\s*\|?\s*:?-{2,}/.test(lines[i + 1] ?? "")).map(
       (line) => line.replace(/<[^>]*>/g, "").replace(/^\s*[-*]?\s*(档位|理由|边界|Q|A)\s*[:：]/, "").trim()
     ).filter((line) => !/^(#|待补|待定|待填|未填写|TODO|TBD|N\/A|占位)/i.test(line)).join("").replace(/[^\p{L}\p{N}]/gu, "");
     if (!body || /^(?:TODO|TBD|待填|待定|占位)+$/i.test(body)) errors.push("\u7A7A\u7AE0\u8282 " + title);
@@ -515,8 +332,8 @@ function projectPath(cwd2, raw, allowTask = false) {
     typeof raw === "string" && raw.length && !/[\0\r\n]/.test(raw) && !raw.split(/[\\/]/).includes(".."),
     "OUT_OF_SCOPE \u975E\u6CD5\u8DEF\u5F84"
   );
-  let base = resolve2(cwd2);
-  let full = resolve2(base, raw);
+  let base = resolve(cwd2);
+  let full = resolve(base, raw);
   if (process.platform === "darwin") {
     const canonical = (s) => s.replace(/^\/(tmp|var)(?=\/)/, (prefix) => realpathSync(prefix));
     base = canonical(base);
@@ -528,8 +345,8 @@ function projectPath(cwd2, raw, allowTask = false) {
     "OUT_OF_SCOPE " + raw
   );
   let path = cwd2;
-  for (const item of rel.split("/")) {
-    path = join4(path, item);
+  for (const item2 of rel.split("/")) {
+    path = join3(path, item2);
     const st = lstatSync3(path, { throwIfNoEntry: false });
     requireFlow(!st || st.isDirectory() || st.isFile() && st.nlink === 1, "OUT_OF_SCOPE \u94FE\u63A5\u6216\u7279\u6B8A\u8DEF\u5F84 " + rel);
   }
@@ -545,24 +362,123 @@ function validateScope(cwd2, s) {
     typeof s === "string" && !isAbsolute(s) && s.replace(/\/$/, "") === projectPath(cwd2, s),
     "OUT_OF_SCOPE \u53EA\u63A5\u53D7\u76F8\u5BF9\u6587\u4EF6\u548C\u4EE5 / \u7ED3\u5C3E\u7684\u76EE\u5F55"
   );
-  const st = lstatSync3(join4(cwd2, s), { throwIfNoEntry: false });
+  const st = lstatSync3(join3(cwd2, s), { throwIfNoEntry: false });
   requireFlow(!st || st.isDirectory() === s.endsWith("/"), "OUT_OF_SCOPE \u6587\u4EF6\u6216\u76EE\u5F55\u4E0D\u5339\u914D");
 }
 function tree(cwd2, scope) {
   const out = /* @__PURE__ */ Object.create(null);
   function collect(s) {
     validateScope(cwd2, s);
-    if (!existsSync3(join4(cwd2, s))) return;
+    if (!existsSync2(join3(cwd2, s))) return;
     if (s.endsWith("/")) {
-      for (const f of readdirSync3(join4(cwd2, s), { withFileTypes: true }).sort(
+      for (const f of readdirSync2(join3(cwd2, s), { withFileTypes: true }).sort(
         (a, b) => a.name.localeCompare(b.name)
       )) {
         collect(s + f.name + (f.isDirectory() ? "/" : ""));
       }
-    } else out[s] = digest(readFileSync4(join4(cwd2, s)));
+    } else out[s] = digest(readFileSync2(join3(cwd2, s)));
   }
   for (const s of scope) collect(s);
   return out;
+}
+function differences(before, after) {
+  const keys = Object.keys(after).sort();
+  return {
+    added: keys.filter((k) => !Object.hasOwn(before, k)),
+    modified: keys.filter((k) => Object.hasOwn(before, k) && before[k] !== after[k]),
+    removed: Object.keys(before).filter((k) => !Object.hasOwn(after, k)).sort()
+  };
+}
+function changed(before, after) {
+  return Object.values(differences(before, after)).flat().sort();
+}
+var within = (files2, scope) => Object.fromEntries(Object.entries(files2).filter(([path]) => contains(scope, path)));
+var batchPath = (w, id) => taskRoot(w.slug) + "/runs/" + id + "/";
+function snapshot(cwd2, path, expected) {
+  const raw = read(cwd2, path);
+  requireFlow(raw && digest(raw) === expected, "VALIDATION_FAILED \u6279\u6B21\u4F9D\u636E\u7F3A\u5931\u6216\u6539\u53D8 " + path);
+  return JSON.parse(raw);
+}
+function batch(cwd2, w) {
+  const ref = w.batches?.at(-1);
+  if (!ref) return;
+  return snapshot(cwd2, batchPath(w, ref.runId) + "baseline.json", ref.digest);
+}
+function adoptBatch(cwd2, w) {
+  if (!w.execution || !w.design || !w.checks.baseline || w.batches?.length) return;
+  const { runId } = w.execution;
+  const scope = w.design.scope, original = JSON.parse(w.checks.baseline);
+  const data = json({ scope, known: scope, start: original, original, retired: [], uncertain: [] });
+  put(cwd2, batchPath(w, runId) + "baseline.json", data);
+  w.batches = [{ runId, revision: w.revision, digest: digest(data) }];
+}
+function beginBatch(cwd2, w, runId) {
+  const scope = w.design.scope;
+  const start2 = tree(cwd2, scope);
+  if (w.checks.pending) requireFlow(hash(start2) === w.checks.pending, "STALE_REQUEST \u5F00\u5DE5\u65F6\u73B0\u573A\u518D\u6B21\u53D8\u5316");
+  const prior = batch(cwd2, w);
+  const ref = w.batches?.at(-1);
+  let original = start2, known = scope, retired = [], uncertain = [];
+  if (prior && ref) {
+    const end = ref.closed ? snapshot(cwd2, batchPath(w, ref.runId) + "end.json", ref.closed) : prior.start;
+    const old = changed(within(prior.original, prior.scope), end);
+    known = [.../* @__PURE__ */ new Set([...prior.known, ...scope])];
+    retired = [.../* @__PURE__ */ new Set([...prior.retired, ...old])].filter((p) => !contains(scope, p)).sort();
+    original = {
+      ...prior.original,
+      ...Object.fromEntries(Object.entries(start2).filter(([p]) => !contains(prior.known, p)))
+    };
+    uncertain = [
+      .../* @__PURE__ */ new Set([
+        ...prior.uncertain,
+        ...[...Object.keys(original), ...Object.keys(start2), ...prior.retired].filter(
+          (p) => contains(scope, p) && contains(prior.known, p) && !contains(prior.scope, p)
+        ),
+        ...changed(within(end, scope), within(start2, prior.scope))
+      ])
+    ].sort();
+  } else if (w.checks.baseline) {
+    original = JSON.parse(w.checks.baseline);
+  }
+  const data = json({ scope, known, start: start2, original, retired, uncertain });
+  put(cwd2, batchPath(w, runId) + "baseline.json", data);
+  w.batches ??= [];
+  w.batches.push({ runId, revision: w.revision, digest: digest(data) });
+  return JSON.stringify(within(original, scope));
+}
+function closeBatch(cwd2, w, delivering = false) {
+  adoptBatch(cwd2, w);
+  const ref = w.batches?.at(-1);
+  if (!w.execution || !w.design || !ref || ref.runId !== w.execution.runId || ref.closed) return;
+  const end = tree(cwd2, w.design.scope);
+  if (delivering) requireFlow(w.checks.tree === hash(end), "VALIDATION_FAILED \u4EA4\u4ED8\u671F\u95F4\u73B0\u573A\u6539\u53D8");
+  const data = json(end);
+  put(cwd2, batchPath(w, ref.runId) + "end.json", data);
+  ref.closed = digest(data);
+}
+function changeSet(cwd2, w, current = tree(cwd2, w.design.scope)) {
+  const active = batch(cwd2, w);
+  if (active) requireFlow(w.batches?.at(-1)?.runId === w.execution?.runId, "VALIDATION_FAILED \u6279\u6B21\u5F15\u7528\u4E0D\u7B26");
+  const original = active ? within(active.original, active.scope) : JSON.parse(w.checks.baseline);
+  return {
+    batch: changed(active?.start ?? original, current),
+    cumulative: changed(original, current),
+    retired: active?.retired ?? [],
+    uncertain: active?.uncertain ?? []
+  };
+}
+function pendingTree(cwd2, w) {
+  if (!w.checks.pending) return;
+  const raw = read(cwd2, revisionDir(w, w.revision) + "/pending-" + w.checks.pending + ".json");
+  if (!raw) return;
+  const data = JSON.parse(raw);
+  requireFlow(hash(data) === w.checks.pending, "VALIDATION_FAILED \u5F85\u786E\u8BA4\u57FA\u7EBF\u5F02\u5E38");
+  return data;
+}
+function acceptTree(cwd2, w, current) {
+  const id = hash(current);
+  put(cwd2, revisionDir(w, w.revision) + "/pending-" + id + ".json", json(current));
+  w.checks.pending = id;
 }
 function block(body) {
   const matches2 = markdown(body).manifests;
@@ -641,7 +557,8 @@ function submit(cwd2, w, waiver) {
   const { questions, tasks, scope } = manifest(cwd2, plan ?? need, need);
   requireFlow(!waiver || !questions.length, "APPROVAL_REQUIRED \u6709\u672A\u51B3\u95EE\u9898\uFF0C\u5148\u8D70\u8BBE\u8BA1");
   const revision = w.revision + 1;
-  w.checks.pending = hash(tree(cwd2, scope));
+  const pending = tree(cwd2, scope);
+  w.checks.pending = hash(pending);
   const inputDigest = digest(need);
   const designDigest = plan ? digest(plan) : null;
   const d = {
@@ -668,15 +585,16 @@ function submit(cwd2, w, waiver) {
     for (const [id, answer] of Object.entries(old.answers)) if (same(id)) d.answers[id] = answer;
   }
   const dir = revisionDir(w, revision);
-  const tmp = dir + "." + randomUUID4();
+  const tmp = dir + "." + randomUUID3();
   try {
     put(cwd2, tmp + "/" + files[0], need);
     if (plan) put(cwd2, tmp + "/" + files[1], plan);
     put(cwd2, tmp + "/manifest.json", json(d));
-    if (existsSync3(join4(cwd2, dir))) renameSync3(join4(cwd2, dir), join4(cwd2, dir + ".orphan-" + randomUUID4()));
-    renameSync3(join4(cwd2, tmp), join4(cwd2, dir));
+    put(cwd2, tmp + "/pending-" + w.checks.pending + ".json", json(pending));
+    if (existsSync2(join3(cwd2, dir))) renameSync2(join3(cwd2, dir), join3(cwd2, dir + ".orphan-" + randomUUID3()));
+    renameSync2(join3(cwd2, tmp), join3(cwd2, dir));
   } finally {
-    if (existsSync3(join4(cwd2, tmp))) rmSync4(join4(cwd2, tmp), { recursive: true });
+    if (existsSync2(join3(cwd2, tmp))) rmSync3(join3(cwd2, tmp), { recursive: true });
   }
   w.design = d;
   w.revision = revision;
@@ -690,11 +608,17 @@ function drift(cwd2, w) {
     if (expected === null) continue;
     const current = read(cwd2, taskRoot(w.slug) + "/" + files[n])?.replace(/\r\n?/g, "\n");
     const original = read(cwd2, dir + "/" + files[n]);
-    if (!current || current !== original || digest(current) !== expected) return n ? 2 : 1;
+    requireFlow(original && digest(original) === expected, "INVALID_STATE \u7F3A\u5C11\u6216\u635F\u574F\u7684\u8BBE\u8BA1\u5FEB\u7167 " + files[n]);
+    if (current !== original) return n ? 2 : 1;
   }
-  const frozen = JSON.parse(read(cwd2, dir + "/manifest.json") ?? "null");
+  let frozen;
+  try {
+    frozen = JSON.parse(read(cwd2, dir + "/manifest.json") ?? "null");
+  } catch {
+    throw Error("INVALID_STATE \u8BBE\u8BA1\u6E05\u5355\u65E0\u6CD5\u89E3\u6790");
+  }
   if (!frozen || frozen.digest !== d.digest || d.revision !== w.revision || [d, frozen].some((m) => identity(w, m, m.revision, m.inputDigest, m.designDigest) !== d.digest) || w.decision && w.decision.approvedDigest !== approvalHash(d))
-    return 2;
+    throw Error("INVALID_STATE \u8BBE\u8BA1\u6E05\u5355\u6216\u6279\u51C6\u4F9D\u636E\u4E0D\u7B26");
   return null;
 }
 function proof(cwd2, w, n) {
@@ -702,18 +626,38 @@ function proof(cwd2, w, n) {
   if (n === 3) {
     const results = block(body);
     const current = tree(cwd2, w.design.scope);
-    const before = JSON.parse(w.checks.baseline);
-    const paths = [.../* @__PURE__ */ new Set([...Object.keys(before), ...Object.keys(current)])].filter((path) => before[path] !== current[path]).sort();
+    const paths = changeSet(cwd2, w, current).cumulative;
     requireFlow(
-      results?.runId === w.execution.runId && results.passed === true && typeof results.tests === "string" && results.tests.trim() && Array.isArray(results.tasks) && w.design.tasks.every((t) => results.tasks.includes(t.id)) && Array.isArray(results.changed) && hash([...results.changed].sort()) === hash(paths),
+      results?.runId === w.execution.runId && results.passed === true && typeof results.tests === "string" && results.tests.trim() && Array.isArray(results.tasks) && hash([...results.tasks].sort()) === hash(w.design.tasks.map((t) => t.id).sort()) && Array.isArray(results.changed) && hash([...results.changed].sort()) === hash(paths),
       "VALIDATION_FAILED \u81EA\u6D4B\u3001\u4EFB\u52A1\u6216\u53D8\u66F4\u6E05\u5355\u4E0D\u7B26"
     );
     w.checks.tree = hash(current);
+    w.checks.changes = json(paths);
   } else if (n === 4) {
     const batches = markdown(body).lines.filter((line) => /^runId:/.test(line));
     requireFlow(batches.length === 1 && batches[0] === "runId: " + w.execution.runId, "VALIDATION_FAILED \u5BA1\u67E5\u6279\u6B21");
     const verdicts = sections(body).get("## \u5BA1\u67E5\u7ED3\u679C").map((line) => line.trim()).filter((line) => /^结论[：:]/.test(line));
     requireFlow(verdicts.length === 1 && /^结论[：:]\s*通过$/.test(verdicts[0]), "VALIDATION_FAILED \u5BA1\u67E5\u672A\u901A\u8FC7");
+  } else {
+    const seal = block(body);
+    const current = tree(cwd2, w.design.scope);
+    requireFlow(hash(current) === w.checks.tree, "VALIDATION_FAILED \u4EA4\u4ED8\u671F\u95F4\u73B0\u573A\u6539\u53D8");
+    const changes = changeSet(cwd2, w, current);
+    if (w.checks.changes)
+      requireFlow(json(changes.cumulative) === w.checks.changes, "VALIDATION_FAILED 03 \u7D2F\u8BA1\u53D8\u66F4\u4E0D\u7B26");
+    requireFlow(
+      seal?.runId === w.execution.runId && Array.isArray(seal.changed) && hash([...seal.changed].sort()) === hash(changes.cumulative),
+      "VALIDATION_FAILED 05 \u6279\u6B21\u6216\u7D2F\u8BA1\u53D8\u66F4\u6E05\u5355\u4E0D\u7B26"
+    );
+    const data = json({
+      runId: seal.runId,
+      execution: w.checks[3],
+      review: w.policy.reviewMode === "waiver" ? "waiver" : w.checks[4],
+      changes,
+      summary: digest(body)
+    });
+    put(cwd2, batchPath(w, seal.runId) + "delivery.json", data);
+    w.checks.delivery = digest(data);
   }
   w.checks[n] = digest(body);
   if (!w.artifacts.includes(files[n - 1])) w.artifacts.push(files[n - 1]);
@@ -730,13 +674,333 @@ function verifyProofs(cwd2, w) {
     const frozen = read(cwd2, taskRoot(w.slug) + "/runs/" + w.execution.runId + "/" + files[n - 1]);
     requireFlow(body === frozen && digest(body) === w.checks[n], "VALIDATION_FAILED \u5DE5\u4EF6\u6539\u53D8 " + n);
   }
+  if (delivered && w.checks.delivery) {
+    const ref = w.batches?.at(-1);
+    requireFlow(ref?.closed && ref.runId === w.execution.runId, "VALIDATION_FAILED \u7F3A\u5C11\u4EA4\u4ED8\u6279\u6B21");
+    const end = snapshot(cwd2, batchPath(w, ref.runId) + "end.json", ref.closed);
+    requireFlow(hash(end) === w.checks.tree, "VALIDATION_FAILED \u4EA4\u4ED8\u73B0\u573A\u4E0D\u7B26");
+    const seal = snapshot(cwd2, batchPath(w, w.execution.runId) + "delivery.json", w.checks.delivery);
+    requireFlow(
+      hash(seal.changes) === hash(changeSet(cwd2, w, end)) && seal.runId === w.execution.runId && seal.execution === w.checks[3] && seal.review === (w.policy.reviewMode === "waiver" ? "waiver" : w.checks[4]) && seal.summary === w.checks[5],
+      "VALIDATION_FAILED \u4EA4\u4ED8\u5173\u8054\u4E0D\u7B26"
+    );
+  } else if (delivered && w.batches?.length) throw Error("VALIDATION_FAILED \u7F3A\u5C11\u4EA4\u4ED8\u5173\u8054");
   if (!delivered)
     requireFlow(w.checks.tree === hash(tree(cwd2, w.design.scope)), "VALIDATION_FAILED \u6210\u679C\u6539\u53D8\uFF0C\u8BF7\u9000\u56DE 03");
 }
 
+// src/lib/observations.ts
+var directory = (w) => taskRoot(w.slug) + "/observations/";
+var exceptions = (taskId) => ".flow-neo/runtime/exceptions/" + hash(taskId);
+var item = (cwd2, path) => {
+  const raw = read(cwd2, path);
+  return raw === void 0 ? void 0 : JSON.parse(raw);
+};
+function sameCall(taskId, id, pre, post) {
+  return pre.id === id && post.id === id && pre.taskId === taskId && post.taskId === taskId && pre.runId === post.runId && pre.revision === post.revision && pre.requestId === post.requestId && pre.bindingEpoch === post.bindingEpoch && pre.session === post.session && pre.kind === post.kind && pre.seq <= post.seq && pre.tool === post.tool && JSON.stringify(pre.paths) === JSON.stringify(post.paths);
+}
+function legacyIssue(w) {
+  if (w.legacyGap) return w.legacyGap;
+  if (w.batches !== void 0 || done(w)) return;
+  const starts = w.log.filter((e) => e.event === "start" || e.event === "rework");
+  if (starts.length > 1 || starts.length === 1 && !w.execution || w.execution && !w.checks.baseline)
+    return "LEGACY_BASELINE_UNKNOWN \u65E7\u4EFB\u52A1\u7F3A\u5C11\u8DE8\u8F6E\u6216\u672C\u8F6E\u7684\u8D77\u59CB\u4F9D\u636E";
+}
+function pendingEvidence(cwd2, w) {
+  const list = [];
+  function add(id, reason, paths, data, source) {
+    const fingerprint = hash(data);
+    if (w.reconciled?.[id] !== fingerprint)
+      list.push({ id, reason, paths, fingerprint, runId: source?.runId, revision: source?.revision });
+  }
+  const dir = directory(w);
+  for (const id of new Set(names(cwd2, dir.slice(0, -1)).map((f) => f.split(".")[0]))) {
+    const pre = item(cwd2, dir + id + ".pre.json"), post = item(cwd2, dir + id + ".post.json");
+    if ((pre ?? post)?.kind !== "write") continue;
+    if (!post && pre?.event === "denied") continue;
+    if (pre && post && sameCall(w.taskId, id, pre, post) && (post.event === "failure" || post.event === "success" && pre.event === "allowed"))
+      continue;
+    add(
+      id,
+      post ? post.reason ?? "UNKNOWN_RESULT" : "MISSING_RESULT",
+      post?.paths ?? pre?.paths ?? [],
+      [pre, post],
+      pre ?? post
+    );
+  }
+  for (const file of names(cwd2, exceptions(w.taskId))) {
+    const o = item(cwd2, exceptions(w.taskId) + "/" + file);
+    if (o) add(file, o.reason ?? "CONFLICTING_RESULT", o.paths, o, o);
+  }
+  const gap = legacyIssue(w);
+  if (gap) add("legacy", gap, [], gap);
+  return list;
+}
+function requireSettled(cwd2, w) {
+  const pending = pendingEvidence(cwd2, w);
+  requireFlow(!pending.length, "RECONCILE_REQUIRED " + pending.length + " \u9879\uFF0C\u8BF7\u6267\u884C task reconcile " + w.slug);
+}
+
+// src/lib/config.ts
+var DEFAULT_CONFIG = {
+  reminders: { perTurn: true },
+  archive: { strategy: "prompt" },
+  lint: { routerLimit: 1500 },
+  schema: { strictness: "loose" },
+  stages: { skipDesign: false, skipReview: false, multiAgentDiscussion: false },
+  workflow: { guard: "auto" }
+};
+var enums = {
+  "archive.strategy": ["auto", "manual", "prompt"],
+  "schema.strictness": ["strict", "loose"],
+  "workflow.guard": ["auto", "required"]
+};
+var record2 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+function inspectConfig(cwd2) {
+  const config = structuredClone(DEFAULT_CONFIG);
+  const errors = [];
+  try {
+    const file = readProjectFile(cwd2, ".flow-neo/config/plugin.config.json");
+    const raw = file ? JSON.parse(file.toString()) : {};
+    if (!record2(raw)) throw Error("\u914D\u7F6E\u5FC5\u987B\u4E3A\u5BF9\u8C61");
+    for (const [group, fields] of Object.entries(config)) {
+      const section = raw[group];
+      if (section === void 0) continue;
+      if (!record2(section)) {
+        errors.push(group);
+        continue;
+      }
+      for (const [key, fallback] of Object.entries(fields)) {
+        const name = group + "." + key;
+        const v = section[key];
+        if (v === void 0) continue;
+        if (typeof v !== typeof fallback || typeof v === "string" && !enums[name]?.includes(v) || typeof v === "number" && (!Number.isSafeInteger(v) || v <= 0))
+          errors.push(name);
+        else Object.assign(fields, { [key]: v });
+      }
+    }
+  } catch (e) {
+    errors.push(String(e));
+  }
+  return { config, errors };
+}
+function readConfig(cwd2) {
+  return inspectConfig(cwd2).config;
+}
+function checkedConfig(cwd2) {
+  const { config, errors } = inspectConfig(cwd2);
+  if (errors.length) throw Error("INVALID_CONFIG " + errors.join(", "));
+  return config;
+}
+
+// src/lib/workflow-store.ts
+var taskRoot = (slug) => ".flow-neo/tasks/" + safeName(slug);
+var json = (x) => JSON.stringify(x, null, 2) + "\n";
+var hash = (x) => digest(JSON.stringify(x));
+function put(cwd2, path, data) {
+  readProjectFile(cwd2, path);
+  replaceFile(join4(cwd2, path), Buffer.from(data), 384);
+}
+function read(cwd2, path) {
+  return readProjectFile(cwd2, path)?.toString("utf8");
+}
+function names(cwd2, relative2) {
+  read(cwd2, relative2 + "/.flowneo-check");
+  const path = join4(cwd2, relative2);
+  return existsSync3(path) ? readdirSync3(path).sort() : [];
+}
+function lock(cwd2, name, run) {
+  const rel = ".flow-neo/runtime/" + name + ".lock";
+  const path = join4(cwd2, rel);
+  const body = json({ pid: process.pid, id: randomUUID4() });
+  const start2 = Date.now();
+  for (; ; ) {
+    requireFlow(Date.now() - start2 < 1200, "LOCK_BUSY " + name);
+    const old = read(cwd2, rel);
+    if (old !== void 0) {
+      try {
+        const { pid } = JSON.parse(old);
+        if (Number.isSafeInteger(pid) && pid > 0) process.kill(pid, 0);
+      } catch (error) {
+        if (error.code === "ESRCH" && read(cwd2, rel) === old) {
+          try {
+            renameSync3(path, path + "." + randomUUID4() + ".stale");
+          } catch (e) {
+            if (e.code !== "ENOENT") throw e;
+          }
+          continue;
+        }
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      continue;
+    }
+    mkdirSync3(join4(cwd2, ".flow-neo/runtime"), { recursive: true });
+    try {
+      writeFileSync3(path, body, { flag: "wx", mode: 384 });
+      break;
+    } catch (e) {
+      if (e.code !== "EEXIST") throw e;
+    }
+  }
+  try {
+    return run();
+  } finally {
+    if (read(cwd2, rel) === body) rmSync4(path);
+  }
+}
+var projectLock = (cwd2, run) => lock(cwd2, "project", run);
+var taskLock = (cwd2, slug, run) => lock(cwd2, "task-" + safeName(slug), run);
+function projectId(cwd2, create = false) {
+  const rel = ".flow-neo/runtime/project-id";
+  const id = read(cwd2, rel);
+  if (!id && create && id === void 0) {
+    const value = randomUUID4();
+    put(cwd2, rel, value);
+    return value;
+  }
+  requireFlow(id && /^[a-f0-9-]{36}$/.test(id), "INVALID_PROJECT");
+  return id;
+}
+function isSimulation(cwd2) {
+  const id = process.env.FLOWNEO_BENCH_RUN;
+  return !!id && /^bench-cell-[\w-]+$/.test(resolve2(cwd2).split(/[\\/]/).pop()) && read(cwd2, ".git/flowneo-benchmark") === id;
+}
+function load(cwd2, slug, root = taskRoot(slug)) {
+  const raw = read(cwd2, root + "/workflow.json");
+  if (raw === void 0)
+    throw Error((managedTraces(cwd2, root) ? "INVALID_STATE \u4E3B\u72B6\u6001\u4E22\u5931 " : "MIGRATION_REQUIRED ") + slug);
+  let w;
+  try {
+    w = JSON.parse(raw);
+  } catch {
+    throw Error("INVALID_STATE " + slug);
+  }
+  requireFlow(
+    w?.schemaVersion === 1 && w.slug === slug && Object.hasOwn(stages, w.state) && w.projectId === projectId(cwd2) && typeof w.task === "string" && w.task.trim() && typeof w.taskId === "string" && /^[a-f0-9-]{36}$/.test(w.taskId) && Number.isInteger(w.bindingEpoch) && w.bindingEpoch > 0 && Number.isInteger(w.revision) && w.revision >= 0 && (!w.execution || /^[a-f0-9-]{36}$/.test(w.execution.runId)) && (w.batches === void 0 || Array.isArray(w.batches) && w.batches.every((b) => /^[a-f0-9-]{36}$/.test(b?.runId) && /^[a-f0-9]{64}$/.test(b.digest))) && (!w.pause || w.holds?.includes(w.pause.reason) && /^[A-F0-9]{10}$/.test(w.pause.id) && typeof w.pause.signature === "string") && (!w.design || Array.isArray(w.design.scope) && Array.isArray(w.design.tasks) && Array.isArray(w.design.questions) && w.design.answers && typeof w.design.answers === "object") && (!["pending", "approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(
+      w.state
+    ) || w.design) && (!["approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.decision) && (!["implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.execution) && /^[A-F0-9]{10}$/.test(w.requestId) && w.seq > 0 && w.seq === w.log?.length && Array.isArray(w.log) && w.checks && typeof w.checks === "object" && !Array.isArray(w.checks) && w.log.every((e, i) => e?.seq === i + 1 && e.from === (i ? w.log[i - 1].to : "exploring")) && w.log.at(-1)?.to === w.state && Array.isArray(w.holds) && w.holds.every((h) => typeof h === "string" && h.length > 0) && Array.isArray(w.artifacts) && ["required", "waiver"].includes(w.policy?.designMode) && ["required", "waiver"].includes(w.policy.reviewMode) && ["prompt", "auto", "manual"].includes(w.policy.archiveStrategy) && ["auto", "required"].includes(w.policy.guard) && ["ordinary", "simulation"].includes(w.context) && w.context === "simulation" === isSimulation(cwd2),
+    "INVALID_STATE " + slug
+  );
+  if (w.ownerSession !== null) assertSessionId(w.ownerSession);
+  return w;
+}
+function* pastTasks(cwd2, slug) {
+  for (const entry of names(cwd2, ".flow-neo/history")) {
+    const root = ".flow-neo/history/" + entry;
+    try {
+      const w = JSON.parse(read(cwd2, root + "/workflow.json") ?? "null");
+      if (w?.state !== "archived" || slug && w.slug !== slug) continue;
+      yield load(cwd2, w.slug, root);
+    } catch {
+      continue;
+    }
+  }
+}
+function summary(w) {
+  return [
+    "task: " + w.task,
+    "slug: " + w.slug,
+    "stage: " + stageOf(w),
+    "artifacts: [" + w.artifacts.join(", ") + "]",
+    "updated: " + w.updated,
+    "",
+    "\u72B6\u6001 " + w.state + " \xB7 seq " + w.seq + " \xB7 R" + w.revision,
+    "\u4E0B\u4E00\u6B65 " + (w.holds.length ? "\u6682\u505C " + w.holds.join(", ") : nextSteps[w.state]),
+    "\u8BBE\u8BA1 " + (w.decision?.kind ?? w.policy.designMode) + " \xB7 \u5BA1\u67E5 " + w.policy.reviewMode,
+    ...w.pause ? ["\u6838\u5BF9\u7F16\u53F7 " + w.pause.id] : [],
+    ...w.design ? [
+      "\u8BF7\u6C42 " + w.design.requestId + " \xB7 \u5F85\u7B54 " + openQuestions(w.design).join(", "),
+      "\u5DF2\u9009 " + JSON.stringify(w.design.answers)
+    ] : []
+  ].join("\n") + "\n";
+}
+function save(cwd2, w, root = taskRoot(w.slug)) {
+  put(cwd2, root + "/workflow.json", json(w));
+  put(cwd2, root + "/status.md", summary(w));
+}
+var bindingFile = (s) => {
+  assertSessionId(s);
+  return ".flow-neo/sessions/" + s + ".md";
+};
+function matches(cwd2, w, sid) {
+  if (!sid || sid !== w.ownerSession) return false;
+  const raw = read(cwd2, bindingFile(sid));
+  return raw?.split("\n").slice(0, 3).join("\n") === bindingText(w).trim();
+}
+function bindingText(w) {
+  return "task: " + w.slug + "\ntaskId: " + w.taskId + "\nepoch: " + w.bindingEpoch + "\n";
+}
+function bindIndex(cwd2, w) {
+  if (w.ownerSession) put(cwd2, bindingFile(w.ownerSession), bindingText(w));
+}
+function unbind(cwd2, w) {
+  if (w.ownerSession && matches(cwd2, w, w.ownerSession)) rmSync4(join4(cwd2, bindingFile(w.ownerSession)));
+}
+function canSwitch(cwd2, sid, slug) {
+  const active = readBinding(cwd2, sid);
+  if (active === slug) return true;
+  if (!active) {
+    for (const name of names(cwd2, ".flow-neo/tasks")) {
+      if (name === slug) continue;
+      const root = taskRoot(name);
+      if (read(cwd2, root + "/workflow.json") === void 0) continue;
+      let w2;
+      try {
+        w2 = load(cwd2, name);
+      } catch {
+        continue;
+      }
+      if (w2.ownerSession !== sid || w2.state === "retained" || w2.state === "cancelled") continue;
+      requireSettled(cwd2, w2);
+      if (!w2.holds.length) return false;
+    }
+    return true;
+  }
+  const w = load(cwd2, active);
+  requireSettled(cwd2, w);
+  return w.holds.length > 0 || w.state === "cancelled" || w.state === "retained";
+}
+
+// package.json
+var version = "0.9.1";
+
+// src/lib/engine.ts
+import { randomUUID as randomUUID7 } from "node:crypto";
+
+// src/lib/archive.ts
+import { randomUUID as randomUUID6 } from "node:crypto";
+import { existsSync as existsSync4, mkdirSync as mkdirSync4, readdirSync as readdirSync4, renameSync as renameSync4, rmSync as rmSync5 } from "node:fs";
+import { join as join5 } from "node:path";
+
 // src/lib/approval.ts
+import { randomUUID as randomUUID5 } from "node:crypto";
 function code(w) {
-  return w.design?.requestId ?? w.requestId;
+  return w.pause?.id ?? w.design?.requestId ?? w.requestId;
+}
+function instructions(text) {
+  return text.replace(/`{3}[\s\S]*?`{3}|‘[^’]*’|“[^”]*”|「[^」]*」|《[^》]*》|['"][^'"\n]*['"]|`[^`\n]*`/g, "").split(/[。！!；;\n]/u).map((x) => x.trim()).filter((x) => !/^(?:如果|假如|假设|要是|示例|例如|比如|>|#)/u.test(x));
+}
+function designRequested(text) {
+  return instructions(text).some(
+    (part) => !/[?？]$/.test(part) && /(?:^|[，,])\s*(?:请|现在|还是)?(?:先.{0,16}(?:设计|方案)|(?:等我)?确认后|批准后|暂不(?:编码|开发)|只(?:做|看)方案)/u.test(
+      part
+    )
+  );
+}
+function stopRequested(text) {
+  const prose = instructions(text).join("\n");
+  return prose.split(/[，,。！!；;\n]/u).some((part) => {
+    const s = part.trim().replace(/^(?:但(?:是)?|不过|现在|请你|请|麻烦你?|先|暂时|立即|立刻|马上|务必)+/u, "");
+    if (!s || /^(?:如果|假如|是否|比如|例如|当|如何|怎么|不要暂停|不必暂停|>|#)/u.test(s) || /[?？]$|(?:后|时|会)(?:如何|怎么|什么|有何|有什么)/u.test(s))
+      return false;
+    return /^(?:暂停|停止|停下|停写|停|撤回|取消任务)(?:一下|所有|一切|继续|当前|本次|这次|开发|实施|编码|写入|修改|执行|任务|授权|审批|批准|工作|代码|\s|$|了)/u.test(
+      s
+    ) || /^(?:别|不要|不许|禁止|暂不|不用)(?:再|继续|动手|进行)?(?:改|写|动|开发|编码|实施|执行|操作|开工|提交|更新|继续)/u.test(
+      s
+    ) || /^(?:给我|让我|重新|再|需要|要|只|重)*(?:看|审阅|确认|检查|核对|审查).{0,16}(?:方案|设计)(?:$|[再后])/u.test(
+      s
+    ) && /(?:先|暂|重新|确认后|审阅后)/u.test(text) || /^(?:等我|待我|经我)?(?:确认|批准|同意)(?:以|之)?后再(?:开工|开发|实施|写|改|继续)/u.test(s);
+  });
 }
 function parseIntent(prompt) {
   const text = prompt.trim();
@@ -771,13 +1035,13 @@ function decide(w, op, input, evidence) {
     const q = d.questions.find((q2) => q2.id === id);
     requireFlow(q && Object.hasOwn(q.options, choice), "INVALID_ANSWER " + id);
     if (d.answers[id] && d.answers[id] !== choice) {
-      const changed = /* @__PURE__ */ new Set([id]);
-      for (let prev = 0; prev < changed.size; ) {
-        prev = changed.size;
+      const changed2 = /* @__PURE__ */ new Set([id]);
+      for (let prev = 0; prev < changed2.size; ) {
+        prev = changed2.size;
         for (const child of d.questions)
-          if (child.depends?.some((dep) => changed.has(dep))) {
+          if (child.depends?.some((dep) => changed2.has(dep))) {
             delete d.answers[child.id];
-            changed.add(child.id);
+            changed2.add(child.id);
           }
       }
     }
@@ -886,6 +1150,14 @@ function archive(cwd2, slug, c, interrupt) {
         }
         return transfer(cwd2, w2, source, journal);
       }
+      if (c) {
+        for (const archived of pastTasks(cwd2, slug)) {
+          if (archived.taskId !== c.taskId) continue;
+          const move = archived.log.find((e) => e.event === "move" && e.actionId === c.actionId);
+          requireFlow(move && move.fingerprint === hash(c), "ACTION_CONFLICT \u5F52\u6863\u8BF7\u6C42\u4E0D\u4E00\u81F4");
+          return { ...archived, replay: { firstSeq: move.seq, lastSeq: archived.seq } };
+        }
+      }
       const w = load(cwd2, slug);
       requireFlow(
         c?.action === "move" && w.taskId === c.taskId && w.seq === c.expected && ["retained", "archive_pending"].includes(w.state),
@@ -899,6 +1171,7 @@ function archive(cwd2, slug, c, interrupt) {
         );
       }
       requireFlow(!w.holds.length && validDecision(w) && !drift(cwd2, w) && w.checks[5], "VALIDATION_FAILED \u5F52\u6863");
+      requireSettled(cwd2, w);
       verifyProofs(cwd2, w);
       const date = /* @__PURE__ */ new Date();
       const base = new Date(+date - date.getTimezoneOffset() * 6e4).toISOString().slice(0, 10).replaceAll("-", "") + "-" + slug;
@@ -909,7 +1182,7 @@ function archive(cwd2, slug, c, interrupt) {
       put(cwd2, journal, json({ ...w.archive, taskId: w.taskId }));
       record(
         w,
-        { actionId: c.actionId, fingerprint: hash(c) },
+        { actionId: c.actionId, fingerprint: hash(c), cliFingerprint: c.cliFingerprint, inputSeq: c.expected },
         "move",
         "archiving",
         w.policy.archiveStrategy,
@@ -931,8 +1204,8 @@ function coverage(cwd2, sid) {
   const raw = read(cwd2, ".flow-neo/runtime/guard-" + hash(sid) + ".json");
   if (!raw) return "workflow-only";
   const info = JSON.parse(raw);
-  if (info.protocol !== 1 || info.conflict) return "conflict";
-  return info.probe && info.expires > Date.now() ? "verified" : "partial";
+  if (info.protocol !== 1 || info.conflict || info.version && info.version !== version) return "conflict";
+  return info.version === version && info.probe && info.expires > Date.now() ? "verified" : "partial";
 }
 function conflict(cwd2, w, ranges = w.design?.scope ?? []) {
   for (const slug of names(cwd2, ".flow-neo/tasks")) {
@@ -964,40 +1237,186 @@ function checkStart(cwd2, w) {
 }
 function start(cwd2, w, op, evidence, rework = false) {
   checkStart(cwd2, w);
-  const scope = w.design.scope;
-  const baseline = w.checks.baseline ?? JSON.stringify(tree(cwd2, scope));
+  if (rework) closeBatch(cwd2, w);
+  const runId = randomUUID7();
+  const baseline = beginBatch(cwd2, w, runId);
   w.checks = { baseline, guard: coverage(cwd2, w.ownerSession) };
   w.artifacts = w.artifacts.filter((a) => files.indexOf(a) < 2);
   w.execution = {
     startSeq: w.seq + 1,
-    runId: randomUUID7(),
+    runId,
     decisionId: w.decision.decisionId,
     startEvidence: evidence
   };
   record(w, op, rework ? "rework" : "start", "implementing", "", evidence);
 }
-function writable(cwd2, w) {
+function writable(cwd2, w, validated = false) {
   requireFlow(
     w.state === "implementing" && w.execution && w.execution.decisionId === w.decision?.decisionId && w.execution.startSeq > w.decision.seq && w.log[w.execution.startSeq - 1]?.runId === w.execution.runId,
     "START_REQUIRED " + w.state
   );
   checkStart(cwd2, w);
+  if (validated) return;
+  if (w.batches?.length) changeSet(cwd2, w);
+  else tree(cwd2, w.design.scope);
+}
+function legacyGap(w) {
+  if (w.batches !== void 0 || done(w)) return;
+  w.legacyGap = legacyIssue(w);
+  w.batches = [];
+}
+function stopContext(cwd2, w, pendingPaths = []) {
+  try {
+    const scope = w.design?.scope ?? w.prior?.scope ?? [];
+    const current = tree(cwd2, [.../* @__PURE__ */ new Set([...scope, ...pendingPaths])]);
+    const before = pendingTree(cwd2, w) ?? (w.checks.baseline ? JSON.parse(w.checks.baseline) : void 0);
+    return {
+      treeDigest: hash(current),
+      changes: before ? differences(before, current) : void 0,
+      ...scope.length && !before ? { unknown: "\u7F3A\u5C11\u539F\u59CB\u8DEF\u5F84\u660E\u7EC6\uFF0C\u4EC5\u53EF\u6838\u5BF9\u5F53\u524D\u73B0\u573A", currentPaths: Object.keys(current).sort() } : {},
+      baselineAt: w.design && w.log[(w.execution?.startSeq ?? w.design.submittedSeq) - 1]?.at
+    };
+  } catch {
+    return { treeDigest: void 0, unavailable: "WORKTREE_UNAVAILABLE \u8BF7\u6838\u5BF9\u8303\u56F4\u3001\u6587\u4EF6\u7C7B\u578B\u6216\u5386\u53F2\u4F9D\u636E" };
+  }
+}
+function reconciliation(cwd2, w) {
+  const items = pendingEvidence(cwd2, w);
+  const context = done(w) ? {
+    runId: w.execution?.runId,
+    holds: w.holds,
+    sealed: {
+      execution: w.checks[3],
+      review: w.policy.reviewMode === "waiver" ? "waiver" : w.checks[4],
+      summary: w.checks[5],
+      delivery: w.checks.delivery
+    },
+    directory: taskRoot(w.slug) + "/runs/" + w.execution?.runId
+  } : stopContext(
+    cwd2,
+    w,
+    items.flatMap((item2) => item2.paths)
+  );
+  const digest2 = hash([w.taskId, w.seq, w.bindingEpoch, w.state, w.execution?.runId, w.holds, context, items]);
+  return { items, context, digest: digest2 };
+}
+function updatePause(cwd2, w, external = false) {
+  if (!w.holds.length || done(w)) {
+    delete w.pause;
+    return;
+  }
+  let context;
+  let events;
+  try {
+    context = stopContext(cwd2, w);
+    events = hash(pendingEvidence(cwd2, w));
+  } catch {
+    context = { treeDigest: void 0, unavailable: "EVIDENCE_UNAVAILABLE" };
+    events = "invalid";
+  }
+  const signature = () => hash([
+    w.taskId,
+    w.seq,
+    w.ownerSession,
+    w.bindingEpoch,
+    w.state,
+    w.revision,
+    w.execution?.runId,
+    w.holds,
+    context,
+    events
+  ]);
+  if (w.pause?.signature === signature()) return;
+  if (external)
+    record(w, { actionId: randomUUID7(), fingerprint: signature() }, "checkpoint", w.state, "\u73B0\u573A\u6216\u6838\u5BF9\u5BF9\u8C61\u5DF2\u53D8\u5316");
+  w.pause = {
+    id: requestCode(),
+    at: (/* @__PURE__ */ new Date()).toISOString(),
+    reason: w.holds[0],
+    signature: signature(),
+    ...context
+  };
+}
+function rememberRun(cwd2, w) {
+  try {
+    closeBatch(cwd2, w);
+  } catch {
+    w.legacyGap = "INCOMPLETE_BASELINE \u6279\u6B21\u7ED3\u675F\u65F6\u65E0\u6CD5\u6838\u5BF9\u73B0\u573A";
+  }
 }
 function inspect(cwd2, w, viewer = w.ownerSession) {
   const blockers = [...w.holds];
-  if (!done(w) && drift(cwd2, w)) blockers.push("STALE_REQUEST");
-  if (viewer !== w.ownerSession) blockers.push("BINDING_CONFLICT");
+  const bound = viewer === w.ownerSession && (!viewer || matches(cwd2, w, viewer));
+  if (!done(w) && !bound) blockers.push("BINDING_CONFLICT");
+  let guardCoverage = "workflow-only";
+  let changes;
+  let pending = [];
+  const reasons = [];
+  try {
+    guardCoverage = coverage(cwd2, w.ownerSession);
+    if (!["archived", "archiving", "cancelled"].includes(w.state) && drift(cwd2, w)) blockers.push("STALE_REQUEST");
+    if (["archive_pending", "retained"].includes(w.state)) verifyProofs(cwd2, w);
+    if (!done(w) && w.execution && w.design && w.checks.baseline) changes = changeSet(cwd2, w);
+    else if (!done(w) && w.design && w.checks.pending && hash(tree(cwd2, w.design.scope)) !== w.checks.pending && !w.holds.includes("unverified-write"))
+      blockers.push("STALE_REQUEST");
+    if (!["archived", "archiving"].includes(w.state)) pending = pendingEvidence(cwd2, w);
+  } catch (e) {
+    blockers.push("WORKTREE_UNAVAILABLE " + String(e));
+  }
+  if (!done(w) && guardCoverage === "conflict") blockers.push("GUARD_UNAVAILABLE conflict");
+  if (!done(w) && w.policy.guard === "required" && guardCoverage !== "verified")
+    blockers.push("GUARD_UNAVAILABLE " + guardCoverage);
+  if (!done(w) && w.design && ["approved", "implementing", "pending"].includes(w.state)) {
+    const owner = conflict(cwd2, w);
+    if (owner) blockers.push("OUT_OF_SCOPE \u8DEF\u5F84\u5DF2\u88AB\u5360\u7528 " + owner);
+  }
   if (w.state === "pending") blockers.push("APPROVAL_REQUIRED");
   if (w.state === "approved") blockers.push("START_REQUIRED");
   if (w.state === "implementing" || w.state === "approved") {
     try {
       checkedConfig(cwd2);
-      if (w.state === "implementing") writable(cwd2, w);
-      else checkStart(cwd2, w);
+      if (!w.holds.length) {
+        if (w.state === "implementing") writable(cwd2, w, !!changes);
+        else checkStart(cwd2, w);
+      }
     } catch (e) {
       blockers.push(String(e));
     }
   }
+  const needsReview = !!pending.length || done(w) && w.holds.includes("unverified-write");
+  if (needsReview) reasons.push("RECONCILE_REQUIRED");
+  const available = actions(w);
+  if (needsReview && !available.includes("reconcile") && !["archived", "archiving", "cancelled"].includes(w.state))
+    available.push("reconcile");
+  const guarded = blockers.some((b) => /GUARD_UNAVAILABLE|INVALID_CONFIG/.test(b));
+  const damaged = blockers.some((b) => b.includes("WORKTREE_UNAVAILABLE"));
+  const executable = available.filter((action) => {
+    if (damaged && !["pause", "cancel", "revoke", "revise", "rescope"].includes(action)) return false;
+    if (!bound && !done(w) && !["bind", "reconcile", "cancel", "revoke"].includes(action)) return false;
+    if (needsReview && [
+      "finish",
+      "pass",
+      "return",
+      "move",
+      "keep",
+      "resume",
+      "bind",
+      "approve-start",
+      "start",
+      "revise",
+      "rescope"
+    ].includes(action))
+      return false;
+    if (guarded && (["start", "approve-start"].includes(action) || w.state === "implementing" && ["resume", "finish"].includes(action)))
+      return false;
+    if (blockers.some((b) => b.includes("OUT_OF_SCOPE")) && ["start", "approve-start", "resume", "finish"].includes(action))
+      return false;
+    if (action === "reconcile" && !needsReview) return false;
+    if (action === "resume" && w.pause?.unavailable) return false;
+    if (action === "start" && blockers.some((b) => b !== "START_REQUIRED")) return false;
+    return true;
+  });
+  const nextAction = damaged ? "\u73B0\u573A\u65E0\u6CD5\u6838\u9A8C\uFF0C\u8BF7\u68C0\u67E5\u76EE\u5F55\u548C\u6587\u4EF6\u7C7B\u578B\uFF0C\u8FD0\u884C doctor --task " + w.slug : !bound && !done(w) ? "\u7ED1\u5B9A\u5931\u6548\uFF0C\u8BF7\u8FD0\u884C doctor --task " + w.slug + " \u5E76\u6838\u5BF9\u4EA4\u63A5" : needsReview ? "\u8BF7\u5728\u72EC\u7ACB\u7EC8\u7AEF\u6267\u884C task reconcile " + w.slug + " \u6838\u5BF9\u5DEE\u5F02" : w.holds.length && !guarded ? "\u8BF7\u6838\u5BF9\u6682\u505C\u539F\u56E0\u548C\u6587\u4EF6\u53D8\u5316\uFF0C\u6062\u590D " + code(w) : guarded ? "\u8BF7\u5148\u8FD0\u884C doctor --session " + (w.ownerSession ?? "ID") + " \u6838\u5BF9\u5165\u53E3\u548C\u63A2\u6D4B\u7ED3\u679C" : blockers.some((b) => b.includes("OUT_OF_SCOPE")) ? "\u8BF7\u5148\u89E3\u51B3\u8303\u56F4\u5360\u7528\u51B2\u7A81" : nextSteps[w.state];
   return {
     task: w.task,
     slug: w.slug,
@@ -1010,6 +1429,7 @@ function inspect(cwd2, w, viewer = w.ownerSession) {
     bindingEpoch: w.bindingEpoch,
     revision: w.revision,
     requestId: code(w),
+    approvalRequestId: w.design?.requestId,
     archive: w.archive?.target,
     runId: w.execution?.runId,
     scope: w.design?.scope,
@@ -1018,44 +1438,71 @@ function inspect(cwd2, w, viewer = w.ownerSession) {
     decision: w.decision,
     openQuestions: openQuestions(w.design),
     canImplement: w.state === "implementing" && !blockers.length,
-    allowedActions: actions(w),
-    blockers,
-    guardCoverage: coverage(cwd2, w.ownerSession),
-    nextAction: w.holds.length ? "\u6392\u9664\u6682\u505C\u539F\u56E0\u5E76\u660E\u786E\u6062\u590D" : nextSteps[w.state]
+    allowedActions: available,
+    executableActions: executable,
+    blockers: [...new Set(blockers)],
+    guardCoverage,
+    nextAction,
+    pause: w.pause,
+    changes,
+    legacyGap: legacyIssue(w),
+    reviewedEvidence: Object.keys(w.reconciled ?? {}),
+    pendingEvidence: pending,
+    boundaryBlockers: reasons,
+    replay: w.replay
   };
 }
 function refresh(cwd2, w) {
   if (done(w)) return;
-  const stage = drift(cwd2, w);
-  if (!stage && w.design && w.checks.pending && !w.holds.includes("unverified-write") && w.checks.pending !== hash(tree(cwd2, w.design.scope))) {
-    w.holds.push("unverified-write");
-    record(
-      w,
-      { actionId: randomUUID7(), fingerprint: "external-drift" },
-      "hold",
-      w.state,
-      "\u6279\u51C6\u524D\u6587\u4EF6\u53D8\u5316\uFF0C\u8BF7\u6838\u5BF9\u5DEE\u5F02"
-    );
-    save(cwd2, w);
+  const seq = w.seq;
+  let stage;
+  try {
+    stage = drift(cwd2, w);
+  } catch {
     return;
   }
   if (stage) {
-    invalidate(w, { actionId: randomUUID7(), fingerprint: "drift" }, stage, "\u9700\u6C42\u6216\u65B9\u6848\u5DF2\u53D8\u66F4");
-    save(cwd2, w);
+    legacyGap(w);
+    rememberRun(cwd2, w);
+    invalidate(w, { actionId: randomUUID7(), fingerprint: "drift" }, stage, "\u9700\u6C42\u3001\u65B9\u6848\u6216\u5FEB\u7167\u5DF2\u53D8\u66F4");
+  } else if (w.design && w.checks.pending && !w.holds.includes("unverified-write")) {
+    let current;
+    try {
+      current = hash(tree(cwd2, w.design.scope));
+    } catch {
+      return;
+    }
+    if (w.checks.pending !== current) {
+      w.holds.push("unverified-write");
+      record(
+        w,
+        { actionId: randomUUID7(), fingerprint: "external-drift" },
+        "hold",
+        w.state,
+        "\u6279\u51C6\u524D\u6587\u4EF6\u53D8\u5316\uFF0C\u8BF7\u6838\u5BF9\u5DEE\u5F02"
+      );
+    }
   }
+  updatePause(cwd2, w, seq === w.seq);
+  if (w.seq !== seq) save(cwd2, w);
 }
-function requireDesign(cwd2, slug, session) {
+function requireDesign(cwd2, slug, session, actionId = randomUUID7()) {
   taskLock(cwd2, slug, () => {
     const w = load(cwd2, slug);
     requireFlow(matches(cwd2, w, session), "BINDING_CONFLICT");
     if (w.policy.designMode !== "waiver" || done(w)) return;
-    const op = { actionId: randomUUID7(), fingerprint: "require-design" };
+    const op = { actionId, fingerprint: "require-design" };
     w.policy.designMode = "required";
     w.policy.policySource = "explicit";
     if (w.state === "exploring") {
       w.requestId = requestCode();
       record(w, op, "require-design", "exploring", "\u7528\u6237\u8981\u6C42\u5148\u5BA1\u9605\u65B9\u6848");
-    } else invalidate(w, op, 2, "\u7528\u6237\u8981\u6C42\u5148\u5BA1\u9605\u65B9\u6848");
+    } else {
+      legacyGap(w);
+      rememberRun(cwd2, w);
+      invalidate(w, op, 2, "\u7528\u6237\u8981\u6C42\u5148\u5BA1\u9605\u65B9\u6848");
+    }
+    updatePause(cwd2, w);
     save(cwd2, w);
   });
 }
@@ -1068,19 +1515,58 @@ function execute(cwd2, slug, c) {
       const w = load(cwd2, slug);
       const { action, actionId, reason = "", session, evidence } = c;
       const previous = action === "bind" ? structuredClone(w) : null;
-      const op = { actionId, fingerprint: hash(c) };
+      const op = {
+        actionId,
+        fingerprint: hash({
+          ...c,
+          ...c.implicitSeq ? { expected: void 0 } : {},
+          ...c.evidence?.source === "local_interactive" ? { evidence: { source: c.evidence.source } } : {}
+        }),
+        inputSeq: c.expected,
+        cliFingerprint: c.cliFingerprint
+      };
       requireFlow(w.taskId === c.taskId && actionId, "STALE_REQUEST");
       const old = w.log.find((e) => e.actionId === actionId);
       if (old) {
         requireFlow(old.fingerprint === op.fingerprint, "ACTION_CONFLICT");
-        return w;
+        const events = w.log.filter((e) => e.actionId === actionId);
+        if (!["pause", "cancel", "revoke"].includes(action)) refresh(cwd2, w);
+        if (action === "bind" && w.ownerSession === session && !matches(cwd2, w, session) && session && canSwitch(cwd2, session, slug))
+          bindIndex(cwd2, w);
+        return { ...w, replay: { firstSeq: old.seq, lastSeq: events.at(-1).seq } };
       }
-      refresh(cwd2, w);
-      requireFlow(c.expected === w.seq && (!c.request || c.request === code(w)), "STALE_REQUEST");
-      requireFlow(actions(w).includes(action), "INVALID_TRANSITION " + w.state + " " + action);
-      if (w.holds.includes("unverified-write") && action === "resume") {
-        requireFlow(evidence && c.request === code(w), "APPROVAL_REQUIRED \u8BF7\u6838\u5BF9\u73B0\u573A\u5DEE\u5F02");
+      const stopping = ["pause", "cancel", "revoke"].includes(action);
+      if (!stopping) {
+        refresh(cwd2, w);
+        if (w.design) drift(cwd2, w);
       }
+      requireFlow(
+        c.expected === w.seq && (!c.request || c.request === code(w) || action === "revoke" && c.request === w.design?.requestId),
+        "STALE_REQUEST"
+      );
+      legacyGap(w);
+      requireFlow(
+        actions(w).includes(action) || action === "reconcile" && !["cancelled", "archived", "archiving"].includes(w.state),
+        "INVALID_TRANSITION " + w.state + " " + action
+      );
+      if (!stopping && [
+        "return",
+        "finish",
+        "pass",
+        "keep",
+        "bind",
+        "resume",
+        "approve-start",
+        "start",
+        "revise",
+        "rescope"
+      ].includes(action))
+        requireSettled(cwd2, w);
+      if (!stopping && action !== "reconcile" && w.design && w.checks.pending && !w.holds.length) {
+        requireFlow(hash(tree(cwd2, w.design.scope)) === w.checks.pending, "STALE_REQUEST \u73B0\u573A\u6539\u53D8");
+      }
+      if (action !== "bind" && !stopping && action !== "reconcile" && w.ownerSession && !matches(cwd2, w, w.ownerSession) && !done(w))
+        throw Error("BINDING_CONFLICT \u8BF7\u5148\u6838\u5BF9\u5E76\u4EA4\u63A5");
       if (action !== "bind" && !matches(cwd2, w, session)) {
         requireFlow(
           evidence?.source === "local_interactive" || !session && !w.ownerSession && ["finish", "submit", "revise", "rescope"].includes(action) && stageOf(w) <= 2,
@@ -1088,6 +1574,7 @@ function execute(cwd2, slug, c) {
         );
       }
       if (!["pause", "cancel", "revoke"].includes(action)) checkedConfig(cwd2);
+      if (!stopping && !done(w)) adoptBatch(cwd2, w);
       const user = () => {
         checkUser(w, evidence);
         return evidence;
@@ -1096,7 +1583,7 @@ function execute(cwd2, slug, c) {
       switch (action) {
         case "bind": {
           requireFlow(session, "BINDING_CONFLICT");
-          if (w.ownerSession && w.ownerSession !== session) user();
+          if (w.ownerSession && !matches(cwd2, w, session)) user();
           requireFlow(canSwitch(cwd2, session, slug), "BINDING_CONFLICT \u8BF7\u5148\u6682\u505C\u5F53\u524D\u4EFB\u52A1");
           if (matches(cwd2, w, session)) return w;
           w.bindingEpoch++;
@@ -1115,34 +1602,76 @@ function execute(cwd2, slug, c) {
           w.holds.push(reason || "paused");
           event();
           break;
+        case "reconcile": {
+          const actor = user();
+          requireFlow(actor.source === "local_interactive" || w.context === "simulation", "INTERACTIVE_REQUIRED");
+          const preview = reconciliation(cwd2, w);
+          requireFlow(c.reviewDigest === preview.digest && c.request === code(w), "STALE_REQUEST \u6838\u5BF9\u5BF9\u8C61\u53D8\u5316");
+          requireFlow(
+            !("unavailable" in preview.context) && (preview.items.length || w.holds.includes("unverified-write")),
+            "INVALID_TRANSITION \u6CA1\u6709\u53EF\u6838\u5BF9\u9879\u6216\u73B0\u573A\u4E0D\u53EF\u8BFB"
+          );
+          if (done(w)) {
+            requireFlow(validDecision(w) && !drift(cwd2, w), "VALIDATION_FAILED");
+            verifyProofs(cwd2, w);
+            w.holds = w.holds.filter((x) => x !== "unverified-write");
+          }
+          w.reconciled ??= {};
+          for (const item2 of preview.items) w.reconciled[item2.id] = item2.fingerprint;
+          if (w.legacyGap && w.execution && !w.checks.baseline && w.design) {
+            const files2 = tree(cwd2, w.design.scope);
+            requireFlow(
+              "treeDigest" in preview.context && hash(files2) === preview.context.treeDigest,
+              "STALE_REQUEST \u57FA\u7EBF\u53D8\u5316"
+            );
+            w.checks.baseline = JSON.stringify(files2);
+          }
+          if (!done(w)) adoptBatch(cwd2, w);
+          record(w, op, "reconcile", w.state, "\u7528\u6237\u6838\u5BF9\uFF0C\u4FDD\u7559\u539F\u8BC1\u636E\u53CA\u672A\u77E5\u9879", actor);
+          w.log.at(-1).reconciled = preview.items.map((x) => x.id);
+          w.log.at(-1).checkpoint = preview.digest;
+          break;
+        }
         case "resume":
           user();
-          if (w.holds.includes("unverified-write") && w.design && w.checks.pending) {
-            w.checks.pending = hash(tree(cwd2, w.design.scope));
+          requireFlow(w.pause && !w.pause.unavailable && c.request === w.pause.id, "STALE_REQUEST \u8BF7\u6838\u5BF9\u6682\u505C\u7F16\u53F7");
+          requireFlow(stopContext(cwd2, w).treeDigest === w.pause.treeDigest, "STALE_REQUEST \u73B0\u573A\u518D\u6B21\u53D8\u5316");
+          if (w.pause.reason === "unverified-write" && w.design && w.checks.pending) {
+            const current = tree(cwd2, w.design.scope);
+            requireFlow(hash(current) === w.pause.treeDigest, "STALE_REQUEST");
+            acceptTree(cwd2, w, current);
             record(w, op, "accept_baseline", w.state, "\u7528\u6237\u6838\u5BF9\u540E\u4FDD\u7559\u73B0\u573A\uFF0C\u4E0D\u8FFD\u8BA4\u6B64\u524D\u64CD\u4F5C", evidence);
           }
-          w.holds = [];
-          if (w.state === "implementing") {
+          const checkpoint = w.pause.signature;
+          w.holds = w.holds.filter((reason2) => reason2 !== w.pause.reason);
+          if (w.state === "implementing" && !w.holds.length) {
             delete w.checks.guard;
             checkStart(cwd2, w);
             w.checks.guard = coverage(cwd2, w.ownerSession);
           }
           event();
+          w.log.at(-1).checkpoint = checkpoint;
           break;
         case "cancel":
+          rememberRun(cwd2, w);
           user();
           w.cancelledFrom = w.state;
           delete w.execution;
           delete w.decision;
+          w.holds = [];
           event("cancelled");
           break;
         case "revoke":
           user();
-          invalidate(w, op, w.policy.designMode === "waiver" ? 1 : 2, "\u7528\u6237\u64A4\u56DE");
+          rememberRun(cwd2, w);
+          w.holds = w.holds.filter((h) => h === "unverified-write");
+          invalidate(w, op, w.policy.designMode === "waiver" ? 1 : 2, "\u7528\u6237\u64A4\u56DE", evidence);
           break;
         case "rescope":
         case "revise":
-          invalidate(w, op, action === "revise" ? 2 : 1, reason || action);
+          rememberRun(cwd2, w);
+          w.holds = w.holds.filter((h) => h === "unverified-write");
+          invalidate(w, op, action === "revise" ? 2 : 1, reason || action, evidence);
           break;
         case "submit":
           submit(cwd2, w, false);
@@ -1187,6 +1716,7 @@ function execute(cwd2, slug, c) {
             );
             verifyProofs(cwd2, w);
             proof(cwd2, w, 5);
+            closeBatch(cwd2, w, true);
             event(w.policy.archiveStrategy === "manual" ? "retained" : "archive_pending");
           }
           break;
@@ -1209,6 +1739,7 @@ function execute(cwd2, slug, c) {
         case "recover":
           throw Error("RECOVERY_REQUIRED \u8BF7\u4F7F\u7528\u5F52\u6863\u4E8B\u52A1");
       }
+      updatePause(cwd2, w);
       save(cwd2, w);
       if (previous) {
         bindIndex(cwd2, w);
@@ -1218,7 +1749,7 @@ function execute(cwd2, slug, c) {
       return w;
     })
   );
-  if (result.state === "archive_pending" && result.policy.archiveStrategy === "auto") {
+  if (!result.replay && c.action === "finish" && result.state === "archive_pending" && result.policy.archiveStrategy === "auto") {
     return archive(cwd2, slug, command(result, { action: "move" }));
   }
   return result;
@@ -1228,7 +1759,7 @@ function execute(cwd2, slug, c) {
 var RE_TASK2 = /^task:\s*(.*)$/m;
 var RE_STAGE2 = /^stage:\s*(.*)$/m;
 function readStatus(cwd2, slug) {
-  if (read(cwd2, taskRoot(slug) + "/workflow.json")) {
+  if (read(cwd2, taskRoot(slug) + "/workflow.json") !== void 0 || managedTraces(cwd2, taskRoot(slug))) {
     const w = load(cwd2, slug);
     return { task: w.task, slug, stage: String(stageOf(w)), raw: summary(w) };
   }
@@ -1256,14 +1787,15 @@ function formatOtherTasks(cwd2, exceptSlug) {
 function buildTurnReminder(cwd2, sessionId2) {
   const config = readConfig(cwd2);
   const slug = sessionId2 ? readBinding(cwd2, sessionId2) : null;
-  if (slug && read(cwd2, taskRoot(slug) + "/workflow.json")) {
+  if (slug && (read(cwd2, taskRoot(slug) + "/workflow.json") !== void 0 || managedTraces(cwd2, taskRoot(slug)))) {
     return taskLock(cwd2, slug, () => {
       const w = load(cwd2, slug);
       refresh(cwd2, w);
       if (!matches(cwd2, w, sessionId2)) return "FlowNeo \u7ED1\u5B9A\u5931\u6548\u3002\u8BF7\u91CD\u65B0\u4EA4\u63A5\u3002";
       const view = inspect(cwd2, w);
-      if (!config.reminders.perTurn && !view.blockers.length && view.guardCoverage === "verified") return "";
-      return "\u3010FlowNeo\u3011" + slug + " \u9636\u6BB5 " + view.stage + " " + view.state + " \xB7 " + view.nextAction + " \xB7 \u8BF7\u6C42 " + view.requestId + " \xB7 \u5F85\u7B54 " + view.openQuestions.join(",") + " \xB7 " + view.blockers.join(",") + " \xB7 \u5199\u524D\u8986\u76D6 " + view.guardCoverage + (w.state === "exploring" && config.stages.multiAgentDiscussion ? " \xB7 \u8C03\u7528\u4E00\u6B21 flowneo-multi-agent-discussion" : "");
+      if (!config.reminders.perTurn && !view.blockers.length && !view.boundaryBlockers.length && view.guardCoverage === "verified")
+        return "";
+      return "\u3010FlowNeo\u3011" + slug + " \u9636\u6BB5 " + view.stage + " " + view.state + " \xB7 " + view.nextAction + " \xB7 \u8BF7\u6C42 " + view.requestId + " \xB7 \u5F85\u7B54 " + view.openQuestions.join(",") + " \xB7 " + [...view.blockers, ...view.boundaryBlockers].join(",") + " \xB7 \u5199\u524D\u8986\u76D6 " + view.guardCoverage + (w.state === "exploring" && config.stages.multiAgentDiscussion ? " \xB7 \u8C03\u7528\u4E00\u6B21 flowneo-multi-agent-discussion" : "");
     });
   }
   if (config.reminders.perTurn === false) return "";
@@ -1291,12 +1823,12 @@ var cwd = process.cwd();
 var sessionId = null;
 var message = "";
 try {
-  const raw = readFileSync5(0, "utf8");
+  const raw = readFileSync3(0, "utf8");
   sessionId = parseSessionId(raw);
   const input = JSON.parse(raw);
   const prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
   const slug = sessionId && readBinding(cwd, sessionId);
-  const requiresDesign = /先.{0,12}(?:设计|方案)|确认后|批准后|暂不(?:编码|开发)|只(?:做|看)方案/.test(prompt);
+  const requiresDesign = designRequested(prompt);
   if (sessionId && prompt && !slug) {
     const path = ".flow-neo/runtime/input-" + hash(sessionId) + ".json";
     if (requiresDesign) {
@@ -1305,19 +1837,22 @@ try {
   }
   if (sessionId && slug && prompt && read(cwd, taskRoot(slug) + "/workflow.json")) {
     const w = load(cwd, slug);
+    const delivery = input.event_id ?? input.turn_id;
+    const ref = hash([sessionId, delivery || randomUUID8()]);
+    const repeatedDesign = w.log.some((e) => e.actionId === ref && e.fingerprint === "require-design");
     let intent = parseIntent(prompt);
     if (!intent && requiresDesign && w.policy.designMode === "waiver") {
-      requireDesign(cwd, slug, sessionId);
+      requireDesign(cwd, slug, sessionId, ref);
       message = "\u672C\u4EFB\u52A1\u5FC5\u987B\u5148\u5C55\u793A\u65B9\u6848\uFF0C\u4F7F\u7528 task status \u6838\u5BF9\u5F53\u524D\u9636\u6BB5\u3002";
     }
-    if (!intent && /^(?:暂停|撤回|停止开发|先别动手|取消任务)/.test(prompt) && !w.holds.length) {
+    if (!intent && !repeatedDesign && stopRequested(prompt) && !w.holds.length && !(requiresDesign && w.policy.designMode === "waiver")) {
       intent = { action: "pause", reason: "\u7B49\u5F85\u7528\u6237\u6838\u5B9E\u505C\u6B62\u6307\u4EE4" };
     }
     if (intent) {
-      const ref = hash([sessionId, input.turn_id ?? input.event_id ?? randomUUID8(), intent]);
       const c = command(w, intent, { source: w.context === "simulation" ? "simulation" : "host_input", ref });
       c.session = sessionId;
       c.actionId = ref;
+      c.implicitSeq = true;
       const result = execute(cwd, slug, c);
       message = "FlowNeo \u7528\u6237\u64CD\u4F5C\u7ED3\u679C " + json(inspect(cwd, result));
     }

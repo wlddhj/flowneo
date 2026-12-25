@@ -10,7 +10,7 @@ description: FlowNeo 阶段三开发执行。按已批准快照或合法配置�
 1. 按 Router 运行 task status SLUG --session ID。必须为 implementing 且 canImplement=true，核对 taskId、session、runId、scope、answers、policy。禁止代用户开工。
 2. 读取 design show SLUG --session ID 对应的快照和最终选择。按依赖执行并测试。免设计按 01 实施，记录豁免。任何阻断或撤回都停止新写入，展示已有差异，不擅自回滚。
 3. 表外需求先 design revise SLUG --to 1，技术方案变化先 design revise SLUG。重新批准开工前不得改动业务代码。
-4. 记录实际测试命令、失败、限制和结果。复核范围内相对首次开工的完整变化。填 03-task-record.md，在末尾加入唯一的 ~~~flowneo 清单，按实际情况替换示例。
+4. 记录实际测试命令、失败、限制和结果。分别说明 changes.batch 本轮差异、changes.cumulative 累计净变化、retired 移出范围遗留及 uncertain 未知区间。首次纳入前的内容是起点，差异不能证明作者。填 03-task-record.md，在末尾加入唯一的 ~~~flowneo 清单，按实际情况替换示例。
 5. 执行 task finish SLUG，只有进入 reviewing 才调用 flowneo-code-review。进入 delivering 时调用 flowneo-git-archive 并披露免审查。
 
 ## 编码守则（贯穿全部任务）
@@ -34,5 +34,7 @@ description: FlowNeo 阶段三开发执行。按已批准快照或合法配置�
 ~~~flowneo
 {"runId":"替换为当前执行批次","tasks":["T1"],"changed":["src/export.ts"],"tests":"实际执行命令与结果","passed":false}
 ~~~
+
+tasks 逐项覆盖当前设计，每个编号仅一次。changed 使用 changes.cumulative，允许空清单。用户要求停写时立即停止并核对 pause.id、增删改路径和 pendingEvidence。缺失结果同批次可继续，切换、送审、返工前请用户在独立终端执行 task reconcile SLUG。冲突立即停写，不代用户核对、恢复或批准。
 
 测试全部通过后才允许将 passed 改为 true。返工必须重新测试并更新 runId。

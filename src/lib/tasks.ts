@@ -1,13 +1,4 @@
-import {
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  lstatSync,
-  utimesSync,
-  writeFileSync,
-} from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, rmSync, lstatSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { readProjectFile } from './install-files.ts'
 import { stageOf, type Workflow } from './workflow.ts'
@@ -67,6 +58,16 @@ export function writeBinding(cwd: string, sessionId: string, slug: string): void
 const RE_TASK = /^task:\s*(.*)$/m
 const RE_STAGE = /^stage:\s*(.*)$/m
 
+// 丢失的主状态也可能留下快照或生成摘要。两者都不能按旧五字段格式迁移。
+export function managedTraces(cwd: string, root: string) {
+  return (
+    ['revisions', 'runs', 'observations', 'legacy'].some((name) => existsSync(join(cwd, root, name))) ||
+    !!readProjectFile(cwd, root.replace(/\/$/, '') + '/status.md')
+      ?.toString()
+      .includes(' · seq ')
+  )
+}
+
 export function listTasks(cwd: string): TaskSummary[] {
   readProjectFile(cwd, '.flow-neo/tasks/.flowneo-check')
   const dir = join(cwd, '.flow-neo/tasks')
@@ -83,6 +84,7 @@ export function listTasks(cwd: string): TaskSummary[] {
         out.push({ slug: entry.name, task: w.task, stage: String(stageOf(w)) })
         continue
       }
+      if (managedTraces(cwd, root)) throw Error('INVALID_STATE')
       const raw = readProjectFile(cwd, root + 'status.md')?.toString()
       if (raw)
         out.push({

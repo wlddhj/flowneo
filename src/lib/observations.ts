@@ -1,0 +1,369 @@
+import { projectPath } from './design.ts'
+import { randomUUID } from 'node:crypto'
+import { hash, json, names, put, read, taskRoot } from './workflow-store.ts'
+import { done, record, requireFlow, type Workflow } from './workflow.ts'
+import type { Operation, ToolInput } from './guard.ts'
+
+export interface Observation {
+  id: string
+  taskId: string
+  revision: number
+  requestId?: string
+  runId?: string
+  seq: number
+  bindingEpoch: number
+  tool: string
+  event: 'denied' | 'allowed' | 'success' | 'unknown' | 'failure'
+  at: string
+  kind: Operation['kind']
+  paths: string[]
+  reason?: string
+  session?: string
+  result?: string
+}
+interface Owner {
+  taskId: string
+  slug: string
+  id: string
+  runId?: string
+  bindingEpoch: number
+}
+export interface PendingItem {
+  id: string
+  reason: string
+  paths: string[]
+  fingerprint: string
+  runId?: string
+  revision?: number
+}
+const index = (sid: string, id: string) => '.flow-neo/runtime/calls/' + hash([sid, id]) + '.json'
+const unmatchedPath = (sid: string, id: string) => '.flow-neo/runtime/unassigned/' + hash([sid, id]) + '.json'
+export const alreadyUnassigned = (cwd: string, sid: string, id: string) =>
+  read(cwd, unmatchedPath(sid, id)) !== undefined
+const directory = (w: Workflow) => taskRoot(w.slug) + '/observations/'
+const exceptions = (taskId: string) => '.flow-neo/runtime/exceptions/' + hash(taskId)
+const item = (cwd: string, path: string): Observation | undefined => {
+  const raw = read(cwd, path)
+  return raw === undefined ? undefined : JSON.parse(raw)
+}
+
+function observation(
+  w: Workflow,
+  sid: string,
+  input: ToolInput,
+  op: Operation,
+  id: string,
+  event: Observation['event'],
+): Observation {
+  return {
+    id,
+    taskId: w.taskId,
+    revision: w.revision,
+    requestId: w.design?.requestId,
+    runId: w.execution?.runId,
+    seq: w.seq,
+    bindingEpoch: w.bindingEpoch,
+    session: hash(sid),
+    tool: input.tool_name ?? '?',
+    event,
+    at: new Date().toISOString(),
+    kind: op.kind,
+    paths: op.paths,
+  }
+}
+
+// 由调用者持有项目锁和原任务锁。只有索引和写前记录都落盘后，才返回许可。
+export function register(cwd: string, w: Workflow, sid: string, input: ToolInput, op: Operation, reason?: string) {
+  const id = hash(input.tool_use_id || randomUUID())
+  const path = directory(w) + id + '.pre.json'
+  const pointer = index(sid, id)
+  if (
+    read(cwd, pointer) !== undefined ||
+    read(cwd, path) !== undefined ||
+    read(cwd, directory(w) + id + '.post.json') !== undefined ||
+    (input.tool_use_id && (alreadyUnassigned(cwd, sid, id) || locate(cwd, sid, id)))
+  ) {
+    return reason ?? 'DUPLICATE_TOOL_CALL 已登记的工具调用不能重用'
+  }
+  const owner: Owner = {
+    taskId: w.taskId,
+    slug: w.slug,
+    id,
+    runId: w.execution?.runId,
+    bindingEpoch: w.bindingEpoch,
+  }
+  put(
+    cwd,
+    path,
+    json({ ...observation(w, sid, input, op, id, reason ? 'denied' : 'allowed'), reason: reason?.split(' ')[1] }),
+  )
+  put(cwd, pointer, json(owner))
+  return reason
+}
+
+export function locate(cwd: string, sid: string, id: string) {
+  const raw = read(cwd, index(sid, id))
+  const owner: Owner | undefined = raw ? JSON.parse(raw) : undefined
+  if (owner) {
+    requireFlow(owner.id === id, 'INVALID_STATE 调用索引')
+    const root = taskRoot(owner.slug)
+    const state = read(cwd, root + '/workflow.json')
+    if (state && JSON.parse(state).taskId === owner.taskId) return { root, owner }
+  }
+  // 旧记录和已迁移任务没有可用的活动目录。只接收唯一可验证的匹配。
+  const matches: { root: string; owner: Owner }[] = []
+  for (const area of ['tasks', 'history']) {
+    for (const slug of names(cwd, '.flow-neo/' + area)) {
+      const root = '.flow-neo/' + area + '/' + slug
+      try {
+        const pre = item(cwd, root + '/observations/' + id + '.pre.json')
+        if (!pre || pre.id !== id || (pre.session && pre.session !== hash(sid))) continue
+        const w = JSON.parse(read(cwd, root + '/workflow.json') ?? 'null') as Workflow
+        if (!w || w.taskId !== pre.taskId || (owner && owner.taskId !== w.taskId)) continue
+        if (!pre.session && w.ownerSession !== sid) continue
+        matches.push({
+          root,
+          owner: { slug: w.slug, taskId: w.taskId, id, runId: pre.runId, bindingEpoch: pre.bindingEpoch },
+        })
+      } catch {
+        continue
+      }
+    }
+  }
+  if (matches.length === 1) return matches[0]
+  if (matches.length || owner) throw Error('RECOVERY_REQUIRED 调用归属无法确认')
+}
+
+function resultOf(cwd: string, res: unknown, tool: string, paths: string[]) {
+  // Codex 的补丁回调是文本。只接受明确退出码及与本次补丁一致的结果清单。
+  if (tool === 'apply_patch' && typeof res === 'string') {
+    const lines = res.trimEnd().split(/\r?\n/)
+    if (/^Exit code: -?[1-9]\d*$/.test(lines[0])) return 'failure'
+    if (
+      lines[0] !== 'Exit code: 0' ||
+      !/^Wall time: \d+(?:\.\d+)? seconds$/.test(lines[1]) ||
+      lines[2] !== 'Output:' ||
+      lines[3] !== 'Success. Updated the following files:'
+    )
+      return 'unknown'
+    const reported = lines.slice(4)
+    if (!reported.length || reported.some((s) => !/^[AMD] .+/.test(s))) return 'unknown'
+    try {
+      return hash(reported.map((s) => projectPath(cwd, s.slice(2), true)).sort()) === hash([...paths].sort())
+        ? 'success'
+        : 'unknown'
+    } catch {
+      return 'unknown'
+    }
+  }
+  if (!res || typeof res !== 'object' || Array.isArray(res)) return 'unknown'
+  const r = res as Record<string, unknown>
+  if (
+    r.success === false ||
+    r.is_error === true ||
+    r.error ||
+    (typeof r.exit_code === 'number' && r.exit_code !== 0)
+  )
+    return 'failure'
+  if (typeof r.filePath === 'string') {
+    try {
+      if (!paths.includes(projectPath(cwd, r.filePath, true))) return 'unknown'
+    } catch {
+      return 'unknown'
+    }
+  }
+  if (r.success === true || r.is_error === false || r.exit_code === 0) return 'success'
+  if (
+    ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(tool) &&
+    typeof r.filePath === 'string' &&
+    (r.type === 'create' || r.type === 'update' || Array.isArray(r.structuredPatch))
+  )
+    return 'success'
+  return 'unknown'
+}
+
+function anomaly(cwd: string, taskId: string, id: string, o: Observation, reason: string) {
+  const body = { ...o, event: 'unknown', reason }
+  const path = exceptions(taskId) + '/' + id + '-' + o.result + '.json'
+  if (read(cwd, path) !== undefined) return false
+  put(cwd, path, json(body))
+  return true
+}
+export function unassigned(cwd: string, sid: string, input: ToolInput, op: Operation) {
+  const id = hash(input.tool_use_id || randomUUID())
+  const path = unmatchedPath(sid, id)
+  const result = hash([
+    input.tool_name,
+    op.kind,
+    op.paths,
+    resultOf(cwd, input.tool_response, input.tool_name ?? '', op.paths),
+  ])
+  const value = { tool: input.tool_name, paths: op.paths, at: new Date().toISOString(), result }
+  const existing = read(cwd, path)
+  if (existing === undefined) put(cwd, path, json({ id, ...value, event: 'unknown' }))
+  else {
+    const original = JSON.parse(existing)
+    if (original.result === result || original.conflicts?.[result]) return
+    original.conflicts ??= {}
+    original.conflicts[result] = value
+    put(cwd, path, json(original))
+  }
+}
+
+// 核对成功和失败都需要匹配原调用。旧记录缺少的字段只允许在两侧均缺失时相等。
+export function sameCall(taskId: string, id: string, pre: Observation, post: Observation) {
+  return (
+    pre.id === id &&
+    post.id === id &&
+    pre.taskId === taskId &&
+    post.taskId === taskId &&
+    pre.runId === post.runId &&
+    pre.revision === post.revision &&
+    pre.requestId === post.requestId &&
+    pre.bindingEpoch === post.bindingEpoch &&
+    pre.session === post.session &&
+    pre.kind === post.kind &&
+    pre.seq <= post.seq &&
+    pre.tool === post.tool &&
+    JSON.stringify(pre.paths) === JSON.stringify(post.paths)
+  )
+}
+
+// 永远按发出时的批次归属。重复回调不得再产生副作用。
+export function receive(
+  cwd: string,
+  root: string,
+  w: Workflow,
+  sid: string,
+  input: ToolInput,
+  op: Operation,
+  id: string,
+) {
+  const prefix = root + '/observations/' + id
+  const pre = item(cwd, prefix + '.pre.json')
+  const post = item(cwd, prefix + '.post.json')
+  const outcome = resultOf(cwd, input.tool_response, input.tool_name ?? '', op.paths)
+  const link = read(cwd, index(sid, id))
+  const owner: Owner | undefined = link ? JSON.parse(link) : undefined
+  const indexed =
+    owner?.taskId === w.taskId &&
+    owner.id === id &&
+    owner.bindingEpoch === pre?.bindingEpoch &&
+    owner.runId === pre?.runId
+  const paired =
+    (!pre?.session || indexed) &&
+    pre?.taskId === w.taskId &&
+    pre.id === id &&
+    (!pre.session || pre.session === hash(sid)) &&
+    pre.tool === input.tool_name &&
+    pre.kind === op.kind &&
+    hash(pre.paths) === hash(op.paths)
+  const event =
+    paired && outcome === 'failure'
+      ? 'failure'
+      : paired && pre?.event === 'allowed' && op.kind === 'write'
+        ? outcome
+        : 'unknown'
+  const result = hash([input.tool_name, op.kind, op.paths, outcome])
+  if (
+    post &&
+    (post.result === result ||
+      (!post.result &&
+        paired &&
+        post.event === event &&
+        hash(post.paths) === hash(op.paths) &&
+        post.tool === input.tool_name))
+  )
+    return
+  const o: Observation = { ...observation(w, sid, input, op, id, event), result }
+  if (event === 'unknown')
+    o.reason =
+      op.kind !== 'write'
+        ? 'UNVERIFIED_TOOL'
+        : !paired
+          ? 'UNMATCHED_RESULT'
+          : input.tool_response == null
+            ? 'EMPTY_RESULT'
+            : 'UNKNOWN_RESULT'
+  if (pre) {
+    o.revision = pre.revision
+    o.requestId = pre.requestId
+    o.runId = pre.runId
+    o.bindingEpoch = pre.bindingEpoch
+  }
+  const late =
+    done(w) ||
+    root !== taskRoot(w.slug) ||
+    (!!pre && (pre.runId !== w.execution?.runId || pre.bindingEpoch !== w.bindingEpoch))
+  const conflict = !!post || !paired || pre?.event !== 'allowed'
+  if (late || post) {
+    if (!anomaly(cwd, w.taskId, id, o, post ? 'CONFLICTING_RESULT' : 'LATE_RESULT')) return
+    if (late) return 'FlowNeo 旧批次结果已独立保留，请核对原任务。'
+  } else if (!pre) {
+    // 未观察到写前事件。仅将受影响路径关联到当前任务，不推断发起批次。
+    delete o.runId
+    delete o.requestId
+    if (!anomaly(cwd, w.taskId, id, o, 'UNMATCHED_RESULT')) return
+    if (input.tool_use_id)
+      put(cwd, index(sid, id), json({ taskId: w.taskId, slug: w.slug, id, bindingEpoch: w.bindingEpoch }))
+  } else put(cwd, prefix + '.post.json', json(o))
+  if (!post && event === 'failure') return
+  if (!post && pre?.session && !indexed) return 'FlowNeo 缺少完整写前索引，已保留原任务与待核对记录。'
+  if (conflict || w.state !== 'implementing') {
+    if (!w.holds.includes('unverified-write')) {
+      w.holds.push('unverified-write')
+      record(w, { actionId: randomUUID(), fingerprint: result }, 'hold', w.state, '工具结果归属冲突')
+    }
+    return 'FlowNeo 写入证据异常，已暂停。请核对差异后决定是否恢复。'
+  }
+  if (event === 'success' && w.execution && !w.execution.firstObservedWrite) w.execution.firstObservedWrite = id
+  if (event === 'unknown') return 'FlowNeo 无法确认该工具的全部文件写入，请核对差异。'
+}
+
+export function legacyIssue(w: Workflow) {
+  if (w.legacyGap) return w.legacyGap
+  if (w.batches !== undefined || done(w)) return
+  const starts = w.log.filter((e) => e.event === 'start' || e.event === 'rework')
+  if (starts.length > 1 || (starts.length === 1 && !w.execution) || (w.execution && !w.checks.baseline))
+    return 'LEGACY_BASELINE_UNKNOWN 旧任务缺少跨轮或本轮的起始依据'
+}
+export function pendingEvidence(cwd: string, w: Workflow): PendingItem[] {
+  const list: PendingItem[] = []
+  function add(id: string, reason: string, paths: string[], data: unknown, source?: Observation) {
+    const fingerprint = hash(data)
+    if (w.reconciled?.[id] !== fingerprint)
+      list.push({ id, reason, paths, fingerprint, runId: source?.runId, revision: source?.revision })
+  }
+  const dir = directory(w)
+  for (const id of new Set(names(cwd, dir.slice(0, -1)).map((f) => f.split('.')[0]))) {
+    const pre = item(cwd, dir + id + '.pre.json'),
+      post = item(cwd, dir + id + '.post.json')
+    if ((pre ?? post)?.kind !== 'write') continue
+    if (!post && pre?.event === 'denied') continue
+    if (
+      pre &&
+      post &&
+      sameCall(w.taskId, id, pre, post) &&
+      (post.event === 'failure' || (post.event === 'success' && pre.event === 'allowed'))
+    )
+      continue
+    add(
+      id,
+      post ? (post.reason ?? 'UNKNOWN_RESULT') : 'MISSING_RESULT',
+      post?.paths ?? pre?.paths ?? [],
+      [pre, post],
+      pre ?? post,
+    )
+  }
+  for (const file of names(cwd, exceptions(w.taskId))) {
+    const o = item(cwd, exceptions(w.taskId) + '/' + file)
+    if (o) add(file, o.reason ?? 'CONFLICTING_RESULT', o.paths, o, o)
+  }
+  const gap = legacyIssue(w)
+  if (gap) add('legacy', gap, [], gap)
+  return list
+}
+export function requireSettled(cwd: string, w: Workflow) {
+  const pending = pendingEvidence(cwd, w)
+  requireFlow(!pending.length, 'RECONCILE_REQUIRED ' + pending.length + ' 项，请执行 task reconcile ' + w.slug)
+}

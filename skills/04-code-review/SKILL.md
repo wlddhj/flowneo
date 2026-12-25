@@ -5,7 +5,7 @@ description: FlowNeo 阶段四代码审查。只读核验已完成的变更和�
 
 # 阶段四：代码自查审查
 
-先确认 task status SLUG --session ID 处于 reviewing，读取 design show SLUG --session ID、选择表和 03 记录。审查阶段只允许直接编辑 04-code-review.md。复测需要写入时使用隔离副本或退回 03。
+先确认 task status SLUG --session ID 处于 reviewing，读取 design show SLUG --session ID、选择表和 03 记录。比对当前 runId、任务全集、累计净变化与本轮差异。核对未知记录、移出范围遗留和核对事件，不把文件差异归因给未确认的调用。存在 pendingEvidence 时先请用户在独立终端核对。审查阶段只允许直接编辑 04-code-review.md。复测需要写入时使用隔离副本或退回 03。
 
 ## 审查清单（逐项执行）
 
@@ -13,7 +13,7 @@ description: FlowNeo 阶段四代码审查。只读核验已完成的变更和�
 2. 逻辑与边界：空值、越界、并发、资源释放、异常路径
 3. 代码规范：命名、重复代码、死代码、无用依赖
 4. 性能与安全：N+1 查询、超大内存占用、注入/XSS/敏感信息硬编码
-5. shortcut 收割：检索本次变更中的 `flowneo-shortcut:` 注释，逐条核对已登记进 03-task-record.md——未登记的补录，限度已消除的删除注释并同步登记
+5. shortcut 收割：检索本次变更中的 `flowneo-shortcut:` 注释，逐条核对已登记进 03-task-record.md——未登记或限度已消除时退回 03 处理
 6. 在 04 登记问题、依据、根因和退回目标。
 
 ## 04-code-review.md 模板

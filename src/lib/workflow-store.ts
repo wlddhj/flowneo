@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync, renameSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync, renameSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { digest, readProjectFile, replaceFile } from './install-files.ts'
-import { assertSessionId, makeSlug, readBinding, safeName } from './tasks.ts'
+import { assertSessionId, managedTraces, makeSlug, readBinding, safeName } from './tasks.ts'
 import {
   initial,
   nextSteps,
@@ -13,6 +13,7 @@ import {
   stages,
   type Workflow,
 } from './workflow.ts'
+import { requireSettled } from './observations.ts'
 import { checkedConfig } from './config.ts'
 
 export const taskRoot = (slug: string) => '.flow-neo/tasks/' + safeName(slug)
@@ -98,20 +99,60 @@ export function isSimulation(cwd: string) {
 
 export function load(cwd: string, slug: string, root = taskRoot(slug)): Workflow {
   const raw = read(cwd, root + '/workflow.json')
-  requireFlow(raw, 'MIGRATION_REQUIRED ' + slug)
-  const w: Workflow = JSON.parse(raw)
+  if (raw === undefined)
+    throw Error((managedTraces(cwd, root) ? 'INVALID_STATE 主状态丢失 ' : 'MIGRATION_REQUIRED ') + slug)
+  let w: Workflow
+  try {
+    w = JSON.parse(raw)
+  } catch {
+    throw Error('INVALID_STATE ' + slug)
+  }
   requireFlow(
     w?.schemaVersion === 1 &&
       w.slug === slug &&
       Object.hasOwn(stages, w.state) &&
       w.projectId === projectId(cwd) &&
-      w.taskId &&
+      typeof w.task === 'string' &&
+      w.task.trim() &&
+      typeof w.taskId === 'string' &&
+      /^[a-f0-9-]{36}$/.test(w.taskId) &&
+      Number.isInteger(w.bindingEpoch) &&
+      w.bindingEpoch > 0 &&
+      Number.isInteger(w.revision) &&
+      w.revision >= 0 &&
+      (!w.execution || /^[a-f0-9-]{36}$/.test(w.execution.runId)) &&
+      (w.batches === undefined ||
+        (Array.isArray(w.batches) &&
+          w.batches.every((b) => /^[a-f0-9-]{36}$/.test(b?.runId) && /^[a-f0-9]{64}$/.test(b.digest)))) &&
+      (!w.pause ||
+        (w.holds?.includes(w.pause.reason) &&
+          /^[A-F0-9]{10}$/.test(w.pause.id) &&
+          typeof w.pause.signature === 'string')) &&
+      (!w.design ||
+        (Array.isArray(w.design.scope) &&
+          Array.isArray(w.design.tasks) &&
+          Array.isArray(w.design.questions) &&
+          w.design.answers &&
+          typeof w.design.answers === 'object')) &&
+      (!['pending', 'approved', 'implementing', 'reviewing', 'delivering', 'retained', 'archive_pending'].includes(
+        w.state,
+      ) ||
+        w.design) &&
+      (!['approved', 'implementing', 'reviewing', 'delivering', 'retained', 'archive_pending'].includes(w.state) ||
+        w.decision) &&
+      (!['implementing', 'reviewing', 'delivering', 'retained', 'archive_pending'].includes(w.state) ||
+        w.execution) &&
       /^[A-F0-9]{10}$/.test(w.requestId) &&
       w.seq > 0 &&
       w.seq === w.log?.length &&
-      w.log.every((e, i) => e.seq === i + 1 && e.from === (i ? w.log[i - 1].to : 'exploring')) &&
+      Array.isArray(w.log) &&
+      w.checks &&
+      typeof w.checks === 'object' &&
+      !Array.isArray(w.checks) &&
+      w.log.every((e, i) => e?.seq === i + 1 && e.from === (i ? w.log[i - 1].to : 'exploring')) &&
       w.log.at(-1)?.to === w.state &&
       Array.isArray(w.holds) &&
+      w.holds.every((h) => typeof h === 'string' && h.length > 0) &&
       Array.isArray(w.artifacts) &&
       ['required', 'waiver'].includes(w.policy?.designMode) &&
       ['required', 'waiver'].includes(w.policy.reviewMode) &&
@@ -125,6 +166,19 @@ export function load(cwd: string, slug: string, root = taskRoot(slug)): Workflow
   return w
 }
 
+// 归档后仍能按操作号引用首次结果，绝不借用同名新任务的状态。
+export function* pastTasks(cwd: string, slug?: string) {
+  for (const entry of names(cwd, '.flow-neo/history')) {
+    const root = '.flow-neo/history/' + entry
+    try {
+      const w = JSON.parse(read(cwd, root + '/workflow.json') ?? 'null')
+      if (w?.state !== 'archived' || (slug && w.slug !== slug)) continue
+      yield load(cwd, w.slug, root)
+    } catch {
+      continue
+    }
+  }
+}
 export function summary(w: Workflow) {
   return (
     [
@@ -137,6 +191,7 @@ export function summary(w: Workflow) {
       '状态 ' + w.state + ' · seq ' + w.seq + ' · R' + w.revision,
       '下一步 ' + (w.holds.length ? '暂停 ' + w.holds.join(', ') : nextSteps[w.state]),
       '设计 ' + (w.decision?.kind ?? w.policy.designMode) + ' · 审查 ' + w.policy.reviewMode,
+      ...(w.pause ? ['核对编号 ' + w.pause.id] : []),
       ...(w.design
         ? [
             '请求 ' + w.design.requestId + ' · 待答 ' + openQuestions(w.design).join(', '),
@@ -170,8 +225,26 @@ export function unbind(cwd: string, w: Workflow) {
 }
 export function canSwitch(cwd: string, sid: string, slug?: string) {
   const active = readBinding(cwd, sid)
-  if (!active || active === slug) return true
+  if (active === slug) return true
+  if (!active) {
+    for (const name of names(cwd, '.flow-neo/tasks')) {
+      if (name === slug) continue
+      const root = taskRoot(name)
+      if (read(cwd, root + '/workflow.json') === undefined) continue
+      let w: Workflow
+      try {
+        w = load(cwd, name)
+      } catch {
+        continue
+      }
+      if (w.ownerSession !== sid || w.state === 'retained' || w.state === 'cancelled') continue
+      requireSettled(cwd, w)
+      if (!w.holds.length) return false
+    }
+    return true
+  }
   const w = load(cwd, active)
+  requireSettled(cwd, w)
   return w.holds.length > 0 || w.state === 'cancelled' || w.state === 'retained'
 }
 export function create(
@@ -180,12 +253,14 @@ export function create(
   sid: string | null,
   requireDesign = false,
   actionId: string = randomUUID(),
+  explicitDesign = requireDesign,
+  options: [string, string][] = [],
 ) {
   if (sid) assertSessionId(sid)
   return projectLock(cwd, () => {
     const config = checkedConfig(cwd)
     const existing = names(cwd, '.flow-neo/tasks')
-    const op = { actionId, fingerprint: hash([name, sid, requireDesign]) }
+    const op = { actionId, fingerprint: hash([name, sid, explicitDesign, ...options]) }
     for (const slug of existing) {
       let other
       try {
@@ -195,8 +270,21 @@ export function create(
       }
       if (other.log[0].actionId === actionId) {
         requireFlow(other.log[0].fingerprint === op.fingerprint, 'ACTION_CONFLICT')
-        return other
+        if (
+          sid &&
+          other.ownerSession === sid &&
+          !readBinding(cwd, sid) &&
+          other.bindingEpoch === 1 &&
+          other.seq === 1
+        )
+          bindIndex(cwd, other)
+        return { ...other, replay: { firstSeq: 1, lastSeq: 1 } }
       }
+    }
+    for (const old of pastTasks(cwd)) {
+      if (old.log[0].actionId !== actionId) continue
+      requireFlow(old.log[0].fingerprint === op.fingerprint, 'ACTION_CONFLICT')
+      return { ...old, replay: { firstSeq: 1, lastSeq: 1 } }
     }
     requireFlow(!sid || canSwitch(cwd, sid), 'BINDING_CONFLICT 请先暂停或交接当前任务')
     const moving = names(cwd, '.flow-neo/runtime')

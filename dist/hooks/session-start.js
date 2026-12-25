@@ -1,5 +1,5 @@
 // src/hooks/session-start.ts
-import { readFileSync as readFileSync4 } from "node:fs";
+import { readFileSync as readFileSync3 } from "node:fs";
 
 // src/lib/inject.ts
 function hookContext(event, context2) {
@@ -9,7 +9,7 @@ function hookContext(event, context2) {
 }
 
 // src/lib/router.ts
-import { existsSync as existsSync2, readFileSync as readFileSync3 } from "node:fs";
+import { existsSync as existsSync2, readFileSync as readFileSync2 } from "node:fs";
 import { join as join4 } from "node:path";
 
 // src/lib/workflow-store.ts
@@ -57,15 +57,7 @@ function replaceFile(path, data, mode) {
 }
 
 // src/lib/tasks.ts
-import {
-  existsSync,
-  mkdirSync as mkdirSync2,
-  readdirSync,
-  rmSync as rmSync2,
-  lstatSync as lstatSync2,
-  utimesSync,
-  writeFileSync as writeFileSync2
-} from "node:fs";
+import { existsSync, mkdirSync as mkdirSync2, readdirSync, rmSync as rmSync2, lstatSync as lstatSync2, utimesSync, writeFileSync as writeFileSync2 } from "node:fs";
 import { join as join2 } from "node:path";
 
 // src/lib/workflow.ts
@@ -120,6 +112,9 @@ function readBinding(cwd2, sessionId2) {
 }
 var RE_TASK = /^task:\s*(.*)$/m;
 var RE_STAGE = /^stage:\s*(.*)$/m;
+function managedTraces(cwd2, root) {
+  return ["revisions", "runs", "observations", "legacy"].some((name) => existsSync(join2(cwd2, root, name))) || !!readProjectFile(cwd2, root.replace(/\/$/, "") + "/status.md")?.toString().includes(" \xB7 seq ");
+}
 function listTasks(cwd2) {
   readProjectFile(cwd2, ".flow-neo/tasks/.flowneo-check");
   const dir = join2(cwd2, ".flow-neo/tasks");
@@ -136,6 +131,7 @@ function listTasks(cwd2) {
         out.push({ slug: entry.name, task: w.task, stage: String(stageOf(w)) });
         continue;
       }
+      if (managedTraces(cwd2, root)) throw Error("INVALID_STATE");
       const raw = readProjectFile(cwd2, root + "status.md")?.toString();
       if (raw)
         out.push({
@@ -179,6 +175,31 @@ function parseSessionId(input) {
   }
 }
 
+// src/lib/schema.ts
+var ARTIFACT_SCHEMAS = {
+  "01-need-explore.md": [
+    "## \u7528\u6237\u539F\u59CB\u9700\u6C42",
+    "## \u6838\u5FC3\u5F00\u53D1\u76EE\u6807",
+    "## \u9700\u6C42\u8FB9\u754C\u4E0E\u4E0D\u505A\u4E8B\u9879",
+    "## \u8FD0\u884C\u73AF\u5883\u4E0E\u517C\u5BB9\u8981\u6C42",
+    "## \u9A8C\u6536\u6807\u51C6",
+    "## \u5F85\u786E\u8BA4\u95EE\u9898\u4E0E\u7ED3\u8BBA"
+  ],
+  "02-design-plan.md": ["## \u4E00\u3001\u9700\u6C42\u89C4\u683C", "## \u4E8C\u3001\u529F\u80FD\u8BBE\u8BA1", "## \u4E09\u3001\u67B6\u6784/\u6570\u636E\u8BBE\u8BA1", "## \u56DB\u3001\u4EFB\u52A1\u62C6\u89E3"],
+  "03-task-record.md": ["## \u81EA\u6D4B\u7ED3\u679C"],
+  "04-code-review.md": ["## \u5BA1\u67E5\u8303\u56F4", "## \u5BA1\u67E5\u7ED3\u679C", "## \u8BBE\u8BA1\u4E00\u81F4\u6027\u6BD4\u5BF9"],
+  "05-archive-summary.md": [
+    "## \u529F\u80FD\u603B\u7ED3",
+    "## \u53D8\u66F4\u6587\u4EF6\u6E05\u5355",
+    "## \u6838\u5FC3\u5B9E\u73B0\u590D\u76D8",
+    "## \u9057\u7559\u95EE\u9898\u4E0E\u8FED\u4EE3\u5EFA\u8BAE",
+    "## \u5DE5\u4EF6\u7D22\u5F15"
+  ]
+};
+
+// src/lib/design.ts
+var files = Object.keys(ARTIFACT_SCHEMAS);
+
 // src/lib/workflow-store.ts
 var taskRoot = (slug) => ".flow-neo/tasks/" + safeName(slug);
 function put(cwd2, path, data) {
@@ -205,10 +226,18 @@ function isSimulation(cwd2) {
 }
 function load(cwd2, slug, root = taskRoot(slug)) {
   const raw = read(cwd2, root + "/workflow.json");
-  requireFlow(raw, "MIGRATION_REQUIRED " + slug);
-  const w = JSON.parse(raw);
+  if (raw === void 0)
+    throw Error((managedTraces(cwd2, root) ? "INVALID_STATE \u4E3B\u72B6\u6001\u4E22\u5931 " : "MIGRATION_REQUIRED ") + slug);
+  let w;
+  try {
+    w = JSON.parse(raw);
+  } catch {
+    throw Error("INVALID_STATE " + slug);
+  }
   requireFlow(
-    w?.schemaVersion === 1 && w.slug === slug && Object.hasOwn(stages, w.state) && w.projectId === projectId(cwd2) && w.taskId && /^[A-F0-9]{10}$/.test(w.requestId) && w.seq > 0 && w.seq === w.log?.length && w.log.every((e, i) => e.seq === i + 1 && e.from === (i ? w.log[i - 1].to : "exploring")) && w.log.at(-1)?.to === w.state && Array.isArray(w.holds) && Array.isArray(w.artifacts) && ["required", "waiver"].includes(w.policy?.designMode) && ["required", "waiver"].includes(w.policy.reviewMode) && ["prompt", "auto", "manual"].includes(w.policy.archiveStrategy) && ["auto", "required"].includes(w.policy.guard) && ["ordinary", "simulation"].includes(w.context) && w.context === "simulation" === isSimulation(cwd2),
+    w?.schemaVersion === 1 && w.slug === slug && Object.hasOwn(stages, w.state) && w.projectId === projectId(cwd2) && typeof w.task === "string" && w.task.trim() && typeof w.taskId === "string" && /^[a-f0-9-]{36}$/.test(w.taskId) && Number.isInteger(w.bindingEpoch) && w.bindingEpoch > 0 && Number.isInteger(w.revision) && w.revision >= 0 && (!w.execution || /^[a-f0-9-]{36}$/.test(w.execution.runId)) && (w.batches === void 0 || Array.isArray(w.batches) && w.batches.every((b) => /^[a-f0-9-]{36}$/.test(b?.runId) && /^[a-f0-9]{64}$/.test(b.digest))) && (!w.pause || w.holds?.includes(w.pause.reason) && /^[A-F0-9]{10}$/.test(w.pause.id) && typeof w.pause.signature === "string") && (!w.design || Array.isArray(w.design.scope) && Array.isArray(w.design.tasks) && Array.isArray(w.design.questions) && w.design.answers && typeof w.design.answers === "object") && (!["pending", "approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(
+      w.state
+    ) || w.design) && (!["approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.decision) && (!["implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.execution) && /^[A-F0-9]{10}$/.test(w.requestId) && w.seq > 0 && w.seq === w.log?.length && Array.isArray(w.log) && w.checks && typeof w.checks === "object" && !Array.isArray(w.checks) && w.log.every((e, i) => e?.seq === i + 1 && e.from === (i ? w.log[i - 1].to : "exploring")) && w.log.at(-1)?.to === w.state && Array.isArray(w.holds) && w.holds.every((h) => typeof h === "string" && h.length > 0) && Array.isArray(w.artifacts) && ["required", "waiver"].includes(w.policy?.designMode) && ["required", "waiver"].includes(w.policy.reviewMode) && ["prompt", "auto", "manual"].includes(w.policy.archiveStrategy) && ["auto", "required"].includes(w.policy.guard) && ["ordinary", "simulation"].includes(w.context) && w.context === "simulation" === isSimulation(cwd2),
     "INVALID_STATE " + slug
   );
   if (w.ownerSession !== null) assertSessionId(w.ownerSession);
@@ -225,37 +254,13 @@ function summary(w) {
     "\u72B6\u6001 " + w.state + " \xB7 seq " + w.seq + " \xB7 R" + w.revision,
     "\u4E0B\u4E00\u6B65 " + (w.holds.length ? "\u6682\u505C " + w.holds.join(", ") : nextSteps[w.state]),
     "\u8BBE\u8BA1 " + (w.decision?.kind ?? w.policy.designMode) + " \xB7 \u5BA1\u67E5 " + w.policy.reviewMode,
+    ...w.pause ? ["\u6838\u5BF9\u7F16\u53F7 " + w.pause.id] : [],
     ...w.design ? [
       "\u8BF7\u6C42 " + w.design.requestId + " \xB7 \u5F85\u7B54 " + openQuestions(w.design).join(", "),
       "\u5DF2\u9009 " + JSON.stringify(w.design.answers)
     ] : []
   ].join("\n") + "\n";
 }
-
-// src/lib/schema.ts
-var ARTIFACT_SCHEMAS = {
-  "01-need-explore.md": [
-    "## \u7528\u6237\u539F\u59CB\u9700\u6C42",
-    "## \u6838\u5FC3\u5F00\u53D1\u76EE\u6807",
-    "## \u9700\u6C42\u8FB9\u754C\u4E0E\u4E0D\u505A\u4E8B\u9879",
-    "## \u8FD0\u884C\u73AF\u5883\u4E0E\u517C\u5BB9\u8981\u6C42",
-    "## \u9A8C\u6536\u6807\u51C6",
-    "## \u5F85\u786E\u8BA4\u95EE\u9898\u4E0E\u7ED3\u8BBA"
-  ],
-  "02-design-plan.md": ["## \u4E00\u3001\u9700\u6C42\u89C4\u683C", "## \u4E8C\u3001\u529F\u80FD\u8BBE\u8BA1", "## \u4E09\u3001\u67B6\u6784/\u6570\u636E\u8BBE\u8BA1", "## \u56DB\u3001\u4EFB\u52A1\u62C6\u89E3"],
-  "03-task-record.md": ["## \u81EA\u6D4B\u7ED3\u679C"],
-  "04-code-review.md": ["## \u5BA1\u67E5\u8303\u56F4", "## \u5BA1\u67E5\u7ED3\u679C", "## \u8BBE\u8BA1\u4E00\u81F4\u6027\u6BD4\u5BF9"],
-  "05-archive-summary.md": [
-    "## \u529F\u80FD\u603B\u7ED3",
-    "## \u53D8\u66F4\u6587\u4EF6\u6E05\u5355",
-    "## \u6838\u5FC3\u5B9E\u73B0\u590D\u76D8",
-    "## \u9057\u7559\u95EE\u9898\u4E0E\u8FED\u4EE3\u5EFA\u8BAE",
-    "## \u5DE5\u4EF6\u7D22\u5F15"
-  ]
-};
-
-// src/lib/design.ts
-var files = Object.keys(ARTIFACT_SCHEMAS);
 
 // src/lib/router.ts
 function routerPath(cwd2, pluginRoot) {
@@ -265,7 +270,7 @@ function routerPath(cwd2, pluginRoot) {
 var RE_TASK2 = /^task:\s*(.*)$/m;
 var RE_STAGE2 = /^stage:\s*(.*)$/m;
 function readStatus(cwd2, slug) {
-  if (read(cwd2, taskRoot(slug) + "/workflow.json")) {
+  if (read(cwd2, taskRoot(slug) + "/workflow.json") !== void 0 || managedTraces(cwd2, taskRoot(slug))) {
     const w = load(cwd2, slug);
     return { task: w.task, slug, stage: String(stageOf(w)), raw: summary(w) };
   }
@@ -285,7 +290,7 @@ function formatTaskList(cwd2) {
 }
 function buildSessionContext(cwd2, pluginRoot, sessionId2) {
   const rp = routerPath(cwd2, pluginRoot);
-  const router = rp ? readFileSync3(rp, "utf8") : "";
+  const router = rp ? readFileSync2(rp, "utf8") : "";
   const cli = pluginRoot ? 'node "' + join4(pluginRoot, "dist/cli.js") + '"' : "node .flow-neo/runtime/flowneo.mjs";
   const head = `<FLOWNEO_ROUTER>
 ${router}
@@ -331,7 +336,7 @@ function safeSessionContext(cwd2, pluginRoot, sessionId2) {
 var cwd = process.cwd();
 var sessionId = null;
 try {
-  sessionId = parseSessionId(readFileSync4(0, "utf8"));
+  sessionId = parseSessionId(readFileSync3(0, "utf8"));
 } catch {
   sessionId = null;
 }

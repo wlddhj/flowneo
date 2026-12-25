@@ -74,7 +74,7 @@ it('独立 Node 进程实际执行 CLI 和四个 Hook，批准、开工和归档
   expect(finish().state).toBe('reviewing')
   write(4, doc(4) + '\nrunId: ' + state.runId)
   expect(cli('review', 'pass', 'demo', '--session', sid).state).toBe('delivering')
-  write(5, doc(5))
+  write(5, doc(5, { runId: state.runId, changed: ['test.js'] }))
   expect(finish().state).toBe('archive_pending')
   expect(prompt('归档 ' + state.requestId, 't5').additionalContext).toContain('archived')
   expect(cli('task', 'list')).toEqual([])
@@ -100,3 +100,22 @@ it('创建后提出先设计会收紧本任务，无法通过换会话或改默�
   expect(load(cwd, 'demo').policy.designMode).toBe('required')
   expect(cli('doctor').config.stages.skipDesign).toBe(true)
 })
+
+it('两个独立进程重试同一个 action-id 返回原始创建与暂停结果，不复用变更参数', async () => {
+  const { cwd, sid, cli } = sandbox()
+  const parallel = async (args: string[]) =>
+    Promise.all(
+      [1, 2].map(async () => JSON.parse((await promisify(execFile)(node, [bin, ...args], { cwd, env })).stdout)),
+    )
+  const args = ['task', 'new', 'demo', '--session', sid, '--action-id', 'same-create']
+  const result = await parallel(args)
+  expect(new Set(result.map((w) => w.taskId)).size).toBe(1)
+  expect(result.filter((w) => w.replay)).toHaveLength(1)
+  expect(() => cli(...args, '--design')).toThrow('ACTION_CONFLICT')
+  const pause = ['task', 'pause', 'demo', '--session', sid, '--seq', '1', '--action-id', 'same-pause']
+  const calls = await parallel(pause)
+  expect(new Set(calls.map((w) => w.requestId)).size).toBe(1)
+  expect(calls.filter((w) => w.replay)).toHaveLength(1)
+  expect(load(cwd, 'demo').seq).toBe(2)
+  expect(() => cli(...pause.map((x) => (x === '1' ? '2' : x)))).toThrow('ACTION_CONFLICT')
+}, 10000)

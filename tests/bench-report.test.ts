@@ -44,6 +44,7 @@ describe('基准报告', () => {
       writeReport('run', results, dir, dir)
       const report = readFileSync(path, 'utf8')
       expect(report).toContain('定性分析')
+      expect(report).toContain('未知 | 其中冲突 | 工具失败')
       expect(report).toContain('4.83×（+382.9%）')
       expect(report).toContain('mock，CLI 版本为 1.2')
       expect(report).toContain('verbal | 0 | —')

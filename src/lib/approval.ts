@@ -18,9 +18,53 @@ export interface Intent {
   answers?: Record<string, string>
   recommend?: boolean
   reason?: string
+  reviewDigest?: string
 }
 export function code(w: Workflow) {
-  return w.design?.requestId ?? w.requestId
+  return w.pause?.id ?? w.design?.requestId ?? w.requestId
+}
+
+// 自然语言只收紧权限。引用、条件和功能讨论不能构成肯定操作。
+function instructions(text: string) {
+  return text
+    .replace(/`{3}[\s\S]*?`{3}|‘[^’]*’|“[^”]*”|「[^」]*」|《[^》]*》|['"][^'"\n]*['"]|`[^`\n]*`/g, '')
+    .split(/[。！!；;\n]/u)
+    .map((x) => x.trim())
+    .filter((x) => !/^(?:如果|假如|假设|要是|示例|例如|比如|>|#)/u.test(x))
+}
+export function designRequested(text: string) {
+  return instructions(text).some(
+    (part) =>
+      !/[?？]$/.test(part) &&
+      /(?:^|[，,])\s*(?:请|现在|还是)?(?:先.{0,16}(?:设计|方案)|(?:等我)?确认后|批准后|暂不(?:编码|开发)|只(?:做|看)方案)/u.test(
+        part,
+      ),
+  )
+}
+export function stopRequested(text: string) {
+  const prose = instructions(text).join('\n')
+  return prose.split(/[，,。！!；;\n]/u).some((part) => {
+    const s = part.trim().replace(/^(?:但(?:是)?|不过|现在|请你|请|麻烦你?|先|暂时|立即|立刻|马上|务必)+/u, '')
+    if (
+      !s ||
+      /^(?:如果|假如|是否|比如|例如|当|如何|怎么|不要暂停|不必暂停|>|#)/u.test(s) ||
+      /[?？]$|(?:后|时|会)(?:如何|怎么|什么|有何|有什么)/u.test(s)
+    )
+      return false
+    return (
+      /^(?:暂停|停止|停下|停写|停|撤回|取消任务)(?:一下|所有|一切|继续|当前|本次|这次|开发|实施|编码|写入|修改|执行|任务|授权|审批|批准|工作|代码|\s|$|了)/u.test(
+        s,
+      ) ||
+      /^(?:别|不要|不许|禁止|暂不|不用)(?:再|继续|动手|进行)?(?:改|写|动|开发|编码|实施|执行|操作|开工|提交|更新|继续)/u.test(
+        s,
+      ) ||
+      (/^(?:给我|让我|重新|再|需要|要|只|重)*(?:看|审阅|确认|检查|核对|审查).{0,16}(?:方案|设计)(?:$|[再后])/u.test(
+        s,
+      ) &&
+        /(?:先|暂|重新|确认后|审阅后)/u.test(text)) ||
+      /^(?:等我|待我|经我)?(?:确认|批准|同意)(?:以|之)?后再(?:开工|开发|实施|写|改|继续)/u.test(s)
+    )
+  })
 }
 
 // 整条用户指令匹配。拒绝代码块、引文、条件句和模糊肯定。

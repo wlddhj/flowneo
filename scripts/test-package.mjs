@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -27,12 +27,119 @@ function install(dir, archive) {
   run(dir, 'npm', ['install', '--offline', '--ignore-scripts', '--no-save', '--no-audit', '--no-fund', '--package-lock=false', archive])
 }
 
+// 在独立项目中用旧包创建真实的主状态、设计快照和批次，升级前后逐字核对。
+function oldWorkflows(dir, old, version) {
+  const file = (path) => join(dir, path)
+  const cli = (...args) => JSON.parse(run(dir, bin, args))
+  if (version === '0.8.1') {
+    const base = '.flow-neo/tasks/classic/'
+    const status = 'task: classic\nslug: classic\nstage: 3\nartifacts: []\nupdated: 2026-01-01\n'
+    put(file(base + 'status.md'), status)
+    put(file(base + '01-need-explore.md'), 'original')
+    put(file(base + '03-task-record.md'), 'legacy')
+    return () => {
+      const preview = cli('task', 'migrate', 'classic')
+      assert.equal(read(file(base + 'status.md')), status)
+      const state = cli('task', 'migrate', 'classic', '--apply', preview.token)
+      assert.equal(state.state, 'draft')
+      assert.ok(!state.decision)
+      assert.equal(read(file(base + state.legacy.backup + '/03-task-record.md')), 'legacy')
+    }
+  }
+  if (version !== '0.9.0') return () => {}
+  const sections = (titles) => titles.map((s) => '## ' + s + '\nA1 文件变更检查\n').join('\n')
+  const data = (value) => '\n~~~flowneo\n' + JSON.stringify(value) + '\n~~~\n'
+  const samples = []
+  for (const name of ['running', 'sealed']) {
+    const base = '.flow-neo/tasks/' + name + '/'
+    const call = (group, action) =>
+      JSON.parse(run(dir, join(old, 'node_modules/.bin/flowneo'), [group, action, name, '--session', name]))
+    call('task', 'new')
+    put(
+      file(base + '01-need-explore.md'),
+      sections([
+        '用户原始需求',
+        '核心开发目标',
+        '需求边界与不做事项',
+        '运行环境与兼容要求',
+        '验收标准',
+        '待确认问题与结论',
+      ]),
+    )
+    call('task', 'finish')
+    const plan = { tasks: [{ id: 'T1', needs: [], checks: ['A1'] }], scope: [name + '.txt'], questions: [] }
+    put(
+      file(base + '02-design-plan.md'),
+      sections(['一、需求规格', '二、功能设计', '三、架构/数据设计', '四、任务拆解']) + data(plan),
+    )
+    const pending = call('design', 'submit')
+    run(dir, process.execPath, [file('.claude/flowneo/hooks/user-prompt-submit.js')], {
+      input: JSON.stringify({ session_id: name, turn_id: 'fixture', prompt: '批准并开工 ' + pending.requestId }),
+    })
+    const state = call('task', 'status')
+    assert.equal(state.state, 'implementing')
+    put(file(name + '.txt'), 'prior work')
+    if (name === 'sealed') {
+      put(
+        file(base + '03-task-record.md'),
+        '## 自测结果\n检查通过\n' +
+          data({ runId: state.runId, tasks: ['T1'], tests: 'fixture', passed: true, changed: [name + '.txt'] }),
+      )
+      call('task', 'finish')
+      put(
+        file(base + '04-code-review.md'),
+        sections(['审查范围', '审查结果', '设计一致性比对']).replace('## 审查结果', '## 审查结果\n结论：通过') +
+          '\nrunId: ' +
+          state.runId,
+      )
+      call('review', 'pass')
+      put(
+        file(base + '05-archive-summary.md'),
+        sections(['功能总结', '变更文件清单', '核心实现复盘', '遗留问题与迭代建议', '工件索引']),
+      )
+      assert.equal(call('task', 'finish').state, 'archive_pending')
+    }
+    samples.push({
+      name,
+      base,
+      raw: read(file(base + 'workflow.json')),
+      plan: read(file(base + 'revisions/R1/manifest.json')),
+    })
+  }
+  return () => {
+    for (const { name, base, raw, plan } of samples) {
+      const state = cli('task', 'status', name, '--session', name)
+      assert.equal(read(file(base + 'workflow.json')), raw)
+      assert.equal(read(file(base + 'revisions/R1/manifest.json')), plan)
+      assert.equal(state.taskId, JSON.parse(raw).taskId)
+      if (name === 'running') {
+        assert.deepEqual(state.changes.cumulative, ['running.txt'])
+        const args = ['task', 'pause', name, '--session', name, '--action-id', 'upgrade']
+        const paused = cli(...args)
+        assert.ok(paused.pause.id)
+        assert.equal(cli(...args).seq, paused.seq)
+        assert.equal(read(file('running.txt')), 'prior work')
+      } else {
+        const text = read(file(base + '05-archive-summary.md'))
+        put(file('sealed.txt'), 'later work')
+        run(dir, process.execPath, [file('.claude/flowneo/hooks/user-prompt-submit.js')], {
+          input: JSON.stringify({ session_id: name, turn_id: 'archive-test', prompt: '归档 ' + state.requestId }),
+        })
+        assert.ok(!existsSync(file(base)))
+        assert.equal(read(file('sealed.txt')), 'later work')
+        const folder = readdirSync(file('.flow-neo/history')).find((name) => name.endsWith('-sealed'))
+        assert.equal(read(file('.flow-neo/history/' + folder + '/05-archive-summary.md')), text)
+      }
+    }
+  }
+}
+
 // 发版时可显式提供可信的旧版 tgz。旧版仅用来初始化临时项目，绝不运行旧评分器。
 function checkUpgrade(archive, index) {
   assert.ok(archive.endsWith('.tgz') && existsSync(archive))
   const old = join(temp, 'old-' + index)
   const dir = join(temp, 'upgrade-' + index)
-  const file = path => join(dir, path)
+  const file = (path) => join(dir, path)
   install(old, resolve(archive))
   put(file('AGENTS.md'), '# 用户约定\n')
   run(dir, join(old, 'node_modules/.bin/flowneo'), ['init', '--all'])
@@ -42,6 +149,8 @@ function checkUpgrade(archive, index) {
   const note = file('.codex/skills/02-design-plan/notes.md')
   put(note, '本地笔记')
   put(config, '{"custom":true}')
+  const version = json(join(old, 'node_modules/flowneo/package.json')).version
+  const validateUpgrade = oldWorkflows(dir, old, version)
   const original = read(skill)
   const oldHook = read(hook)
   const receipt = file('.flow-neo/install/claude.json')
@@ -52,10 +161,17 @@ function checkUpgrade(archive, index) {
   assert.equal(read(hook), oldHook)
   assert.equal(existsSync(receipt) ? read(receipt) : null, beforeReceipt)
   put(skill, original)
+  if (version === '0.8.1') {
+    run(dir, bin, ['init', '--claude'])
+    const mixed = JSON.parse(run(dir, bin, ['doctor']))
+    assert.ok(mixed.issues.some((s) => s.includes('0.8.1')))
+  }
   run(dir, bin, ['init'])
   run(dir, bin, ['init'])
   assert.equal(read(skill), read(join(installed, 'skills/02-design-plan/SKILL.md')))
   assert.equal(read(hook), read(join(installed, 'dist/hooks/user-prompt-submit.js')))
+  assert.deepEqual(JSON.parse(run(dir, bin, ['doctor'])).issues, [])
+  validateUpgrade()
   run(dir, bin, ['remove'])
   assert.ok(!existsSync(skill) && !existsSync(hook))
   assert.equal(read(note), '本地笔记')
@@ -80,6 +196,7 @@ function checkProject(type) {
   assert.throws(() => cli('init', '--codex', '--claude'), /请选择|请只选择/)
   assert.equal(existsSync(file('.flow-neo')), false)
   cli('init', '--all', '--project')
+  assert.deepEqual(JSON.parse(cli('doctor')).issues,[])
   for (const target of ['claude', 'codex']) {
     assert.equal(json(file('.flow-neo/install/' + target + '.json')).version, json(join(installed, 'package.json')).version)
   }
@@ -144,6 +261,7 @@ function checkProject(type) {
     assert.equal(JSON.parse(response).hookSpecificOutput.permissionDecision,'deny')
   }
   cli('remove', '--codex')
+  assert.deepEqual(JSON.parse(cli('doctor')).installed,['claude'])
   assert.equal(json(file('.codex/hooks.json')).hooks.PreToolUse,undefined)
   assert.ok(existsSync(runtime))
   assert.equal(read(file('AGENTS.md')), original)
