@@ -48,13 +48,14 @@ claude plugin marketplace add wlddhj/flowneo
 claude plugin install flowneo@flowneo-marketplace
 ```
 
-Codex marketplace：
+首次通过 Codex Marketplace 安装 FlowNeo
 
 ```bash
 codex plugin marketplace add wlddhj/flowneo
-codex plugin install flowneo@flowneo-marketplace
-# 或本地目录安装：codex plugin add <本仓库路径>
+codex plugin add flowneo@flowneo-marketplace
 ```
+
+如需从本地仓库安装，将第一条命令中的 `wlddhj/flowneo` 换成本地仓库的绝对路径。
 
 ZCode（走 Claude Code 兼容层，v0.5.0+ 实测可用）：
 
@@ -64,6 +65,19 @@ ZCode（走 Claude Code 兼容层，v0.5.0+ 实测可用）：
 ```
 
 > 注：marketplace 安装与项目级 init 二选一，双装会双重注入。
+
+### 更新 Codex 插件
+
+通过上面的 GitHub Marketplace 安装后，在终端运行以下命令即可更新 FlowNeo 并检查版本，无需卸载或重新执行 `init`。
+
+```bash
+codex plugin marketplace upgrade flowneo-marketplace
+codex plugin list --marketplace flowneo-marketplace
+```
+
+在 `flowneo@flowneo-marketplace` 这一行确认状态为 `installed, enabled`，版本号与目标版本一致。比如升级到 v0.9.0 后，`VERSION` 应显示 `0.9.0`。更新命令跟随市场配置的 Git 分支或标签，未固定版本时会获取最新提交。
+
+更新后新建 Codex 会话。若桌面客户端仍显示旧版，请完全退出后重新打开。在 `/hooks` 中核对 FlowNeo 的 Hook 定义，确认来源和命令后再信任。
 
 ## 快速开始
 
