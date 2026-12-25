@@ -4,7 +4,7 @@ FlowNeo 区分代码集成测试（进 CI）与 LLM 行为验证（不进 CI）�
 
 ## tests/（代码集成测试，进 CI）
 
-Vitest 单测，覆盖纯函数逻辑：
+Vitest 在本机临时目录验证函数、文件读写和子进程行为。
 
 | 文件 | 覆盖 |
 |---|---|
@@ -14,9 +14,35 @@ Vitest 单测，覆盖纯函数逻辑：
 | `tests/inject.test.ts` | hook JSON 输出格式 |
 | `tests/lint.test.ts` | lint 校验逻辑 |
 | `tests/config.test.ts` | 多 Agent 讨论默认关闭，仅接受布尔值 true 自动开启 |
-| `tests/installer.test.ts` | 双端安装、升级和卸载，保留项目配置和用户技能 |
+| `tests/schema.test.ts` | 五阶段工件章节、全量与精简模板 |
+| `tests/installer.test.ts` | 双端预检、并发编辑回滚、旧版迁移、混合 Hook、内容摘要、路径链接、按清单卸载 |
+| `tests/bench-score.test.ts` | 13 张卡的正反参照，分页服务并发与端口占用 |
+| `tests/bench-metrics.test.ts` | 流式事件、续轮、消耗统计 |
+| `tests/bench-runner.test.ts` | 模拟 CLI 启动失败、非零退出、超时、续轮、重算以及快照保护 |
+| `tests/bench-report.test.ts` | 变动分母、配对成本、失败组与人工分析保留 |
 
-运行：`npm test`
+CI 在 Node.js 18、20、22 分别执行以下命令。
+
+```bash
+npm ci
+npm run typecheck
+npm test
+npm run lint
+npm run verify
+npm run bump-version -- --check
+npm run bench -- --selftest
+npm run test:package
+```
+
+`verify` 重建产物后与当前 Git HEAD 比较。修改源码后需将最新 `dist/` 一并纳入提交，CI 才能通过。版本一致性由独立的 `bump-version -- --check` 验证。
+
+## 实际安装验收
+
+`scripts/test-package.mjs` 使用 `npm pack` 和离线 `npm install`，从临时目录运行安装后的 `flowneo` 入口。无包声明、CommonJS、ESM 三种项目都会重复安装、执行两种路径下的三个 Hook、分端卸载并检查原始内容。测试同时核对路由正文、会话绑定、当前阶段和缺失章节警告。
+
+基准 CLI 验收把 PATH 限制在临时目录，只提供模拟的 `claude`、Node、Git 和 grep。模拟成功与失败各一格，校验退出码、报告和重算后状态。该步骤不需要登录或消耗模型额度。
+
+发版前可以将可信的旧版安装包路径传入 `npm run test:package -- ./flowneo-0.7.3.tgz ./flowneo-0.8.0.tgz`。脚本只用旧版 CLI 初始化临时项目，再由当前版本检查冲突、连续升级两次并卸载。不要执行旧版本的分页评分器。
 
 ## 真机 eval（LLM 行为验证，不进 CI）
 

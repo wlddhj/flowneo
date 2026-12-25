@@ -17,31 +17,40 @@
 - `--setting-sources project,local`（不加载 user 级全局插件）
 - `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` / `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`（不加载任何 CLAUDE.md/AGENTS.md 与自动记忆）
 - flowneo 臂才带 `--plugin-dir`；种子自动补 CJS `package.json`（防外层 ESM 配置波及 require）
-- baseline 臂以 `routerSeen=false` 断言无 FlowNeo 痕迹（ponytail 2026-06-17 基线污染教训）
+- baseline 和 verbal 两个对照臂的会话流若出现 FlowNeo 字样，该格标为错误。这个检查可能误判模型主动提到插件名的情况。
+- 分页探测在独立进程内把被测 HTTP 服务绑定到 `127.0.0.1` 的动态端口，等到开始监听后再请求。旧任务中写死的端口也会被替换。测试不会按端口查找或结束进程。
 
 ## 任务卡
 
 13 张（10 重 + 3 轻），每张含：brief（工单口吻，不显式罗列全部需求点）、seed（种子工作区）、hiddenChecks（heavy 6~8 / light 2~3，合计 72）、good/bad 参照。
 
-重任务口径对齐 Router 的「多文件变更」判定域（brief 含抽模块/补验证脚本），保证 flowneo 臂走五阶段；轻任务如实展示流程开销。评分以隐藏检查点命中率为核心（漏需求率），工件完备数（01~05+status）、turns、单文件重复编辑（返工代理）、srcLoc/testLoc（git diff vs 种子 commit，测试另计）、duration/tokens/cost（CLI JSON）逐格记录。
+重任务要求抽出模块或补验证脚本。工件数只统计同一个任务目录中 01 至 05 与 status.md 的文件数量，上限为 6。它无法验证文档质量、确认记录或执行顺序。
+
+先统计交付时的 Git 增删行数，再在一次性副本上执行检查，避免评分产生的文件污染原始工作区。排除 `.flow-neo/`，将 `test.js`、`*.test.*`、`*.spec.*` 和测试目录等单列为 testLoc，其余计入 srcLoc。
 
 ## 用法
 
 ```bash
 npm run bench -- --selftest                      # 评分器与隔离断言（无 API，先跑这个）
 npm run bench -- --dry --task cli-subcommand --arm flowneo   # 单格干跑：打印隔离参数/命令
-npm run bench -- --run --runs 3 --workers 4 --stamp <日期>   # 全矩阵真格
-npm run bench -- --rescore --stamp <日期>        # 离线重算（不调 API）
-npm run bench -- --report --stamp <日期>         # 重新生成报告
+npm run bench -- --run --runs 3 --workers 4 --stamp sample   # 真实模型，会产生费用
+npm run bench -- --rescore --stamp sample        # 离线重算成功格（不调 API）
+npm run bench -- --report --stamp sample         # 重新生成报告
 ```
+
+`--run` 先执行自测，通过后才会调用本机配置的 Claude CLI。它启用 `bypassPermissions`，临时目录只用于隔离项目文件。请在可丢弃的独立环境中运行真实模型，离线重算也只应处理可信工作区。
+
+同一批次会跳过已有结果，包含既有失败记录。更换模型、升级插件、改变任务定义、重试失败格或遇到不完整记录时使用新的 `--stamp`。每格的 `meta.json` 记录插件版本、任务摘要、指定模型和每段的退出码、超时及结束事件。每段会话必须正常退出且返回成功的 result 事件。超时、工具启动异常、缺少结果、续轮失败或达到上限后仍等待确认均计为失败。批次含失败格时 `--run` 以非零状态退出。
 
 ## 停等确认驱动
 
-flowneo 臂走五阶段会停等用户确认（02 设计确认 / 05 归档迁移）。headless 下 runner 检测停等信号——`AskUserQuestion` 工具调用（最强信号）或末条消息命中强短语——以 `--resume` 注入「确认」/「迁移至 history」续轮，上限 3 次；续轮 token 与成本计入 flowneo 臂（如实呈现流程开销）。
+各臂在 headless 下检测到 `AskUserQuestion` 或停等短语时，通过 `--resume` 注入「确认」或「迁移至 history」。最多续轮 3 次，费用计入相应臂。续轮只是模拟回复。
 
 ## 结果
 
-见 `results/`。每份报告含逐格数据、任务×臂汇总、Setup 与局限声明。
+见 `results/`。报告按成功格的命中数和检查点总数计算命中率，失败格单列。每格成本按所有会话段的 `total_cost_usd` 求和。比较不同实验臂的成本时，仅在同档成功格按任务与轮次配对且基线均值大于零时展示倍数。失败格仍有可能产生费用。
+
+`--rescore` 保留失败记录，已有成功格必须有完整的会话流才能重算。重算后执行 `--report` 更新表格，已有「分析与局限」章节会保留，请核对人工结论是否仍适用。2026-11-20 的历史报告已从留存 Git 暂存区校正行数，原始运行记录未改动。
 
 ## 能与不能（照 ponytail 的诚实原则）
 

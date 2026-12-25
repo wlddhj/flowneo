@@ -1,5 +1,7 @@
 /** 解析 claude -p --output-format stream-json 的流：usage/turns/编辑计数/停等检测 */
 export interface StreamStats {
+  /** 必须观测到成功的 result 事件，正常退出本身不能证明任务完成。 */
+  outcome: 'missing' | 'success' | 'error'
   sessionId: string | null
   turns: number
   tokensIn: number
@@ -15,12 +17,14 @@ export interface StreamStats {
   askUserCalled: boolean
   /** 服务端确认的实际模型（init 事件，透传校验用） */
   model: string | null
+  cliVersion: string | null
 }
 
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit'])
 
 export function parseStream(text: string): StreamStats {
   const stats: StreamStats = {
+    outcome: 'missing',
     sessionId: null,
     turns: 0,
     tokensIn: 0,
@@ -32,6 +36,7 @@ export function parseStream(text: string): StreamStats {
     flowneoSeen: /flow-?neo/i.test(text),
     askUserCalled: false,
     model: null,
+    cliVersion: null,
   }
   for (const line of text.split('\n')) {
     if (!line.trim()) continue
@@ -41,11 +46,14 @@ export function parseStream(text: string): StreamStats {
     } catch {
       continue
     }
+    if (!ev || typeof ev !== 'object') continue
     if (ev.type === 'system' && ev.subtype === 'init' && ev.session_id) {
       stats.sessionId = ev.session_id
       if (ev.model) stats.model = ev.model
-    } else if (ev.type === 'assistant' && ev.message) {
-      for (const block of ev.message.content ?? []) {
+      if (ev.claude_code_version) stats.cliVersion = ev.claude_code_version
+    } else if (ev.type === 'assistant' && Array.isArray(ev.message?.content)) {
+      for (const block of ev.message.content) {
+        if (!block) continue
         if (block.type === 'text' && block.text) stats.lastAssistantText = block.text
         if (block.type === 'tool_use' && EDIT_TOOLS.has(block.name)) {
           const file = block.input?.file_path ?? '(unknown)'
@@ -54,6 +62,7 @@ export function parseStream(text: string): StreamStats {
         if (block.type === 'tool_use' && block.name === 'AskUserQuestion') stats.askUserCalled = true
       }
     } else if (ev.type === 'result') {
+      stats.outcome = ev.subtype === 'success' && ev.is_error !== true ? 'success' : 'error'
       stats.turns = ev.num_turns ?? stats.turns
       stats.tokensIn = ev.usage?.input_tokens ?? stats.tokensIn
       stats.tokensOut = ev.usage?.output_tokens ?? stats.tokensOut
@@ -67,6 +76,8 @@ export function parseStream(text: string): StreamStats {
 /** 多段会话（--resume 续轮）聚合：计数求和，文本取末段 */
 export function aggregate(parts: StreamStats[]): StreamStats {
   const total: StreamStats = {
+    outcome: parts.some((p) => p.outcome === 'error') ? 'error'
+      : parts.length && parts.every((p) => p.outcome === 'success') ? 'success' : 'missing',
     sessionId: null,
     turns: 0,
     tokensIn: 0,
@@ -78,6 +89,7 @@ export function aggregate(parts: StreamStats[]): StreamStats {
     flowneoSeen: false,
     askUserCalled: false,
     model: null,
+    cliVersion: null,
   }
   for (const p of parts) {
     total.sessionId = p.sessionId ?? total.sessionId
@@ -90,6 +102,7 @@ export function aggregate(parts: StreamStats[]): StreamStats {
     total.flowneoSeen = total.flowneoSeen || p.flowneoSeen
     total.askUserCalled = total.askUserCalled || p.askUserCalled
     total.model = p.model ?? total.model
+    total.cliVersion = p.cliVersion ?? total.cliVersion
     for (const [file, n] of p.editCounts) {
       total.editCounts.set(file, (total.editCounts.get(file) ?? 0) + n)
     }

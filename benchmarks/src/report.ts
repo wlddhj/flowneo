@@ -1,5 +1,6 @@
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { TASKS } from './tasks/index.ts'
 import type { CellResult } from './types.ts'
 
 interface ArmAgg {
@@ -32,14 +33,14 @@ function agg(results: CellResult[]): ArmAgg[] {
     const n = ok.length
     const avg = (f: (r: CellResult) => number) => (n ? ok.reduce((s, r) => s + f(r), 0) / n : 0)
     const hits = ok.reduce((s, r) => s + r.hiddenHits, 0)
-    const total = n ? ok[0].hiddenTotal : 0
+    const total = ok.reduce((s, r) => s + r.hiddenTotal, 0)
     return {
       task,
       arm,
       n,
       hits,
       total,
-      hitRate: total ? hits / (total * n) : 0,
+      hitRate: total ? hits / total : 0,
       artifactsAvg: avg((r) => r.artifacts),
       turnsAvg: avg((r) => r.turns),
       reeditAvg: avg((r) => r.reeditMax),
@@ -52,6 +53,31 @@ function agg(results: CellResult[]): ArmAgg[] {
   }).sort((a, b) => (a.task + a.arm).localeCompare(b.task + b.arm))
 }
 
+// 只有两臂成功样本的任务和轮次完全配对时，才展示相对成本。计算使用未舍入的原值。
+function costs(results: CellResult[]) {
+  const tiers = new Map(TASKS.map((task) => [task.id, task.tier]))
+  const groups = new Map<string, Map<string, CellResult[]>>()
+  for (const r of results) {
+    if (r.status !== 'ok') continue
+    const tier = tiers.get(r.task) ?? 'unknown'
+    if (!groups.has(tier)) groups.set(tier, new Map())
+    const byArm = groups.get(tier)!
+    if (!byArm.has(r.arm)) byArm.set(r.arm, [])
+    byArm.get(r.arm)!.push(r)
+  }
+  const mean = (rows: CellResult[]) => rows.reduce((sum, r) => sum + r.costUsd, 0) / rows.length
+  const keys = (rows: CellResult[]) => rows.map((r) => `${r.task}/${r.run}`).sort().join('|')
+  return [...groups].flatMap(([tier, byArm]) => {
+    const base = byArm.get('baseline') ?? []
+    return [...byArm].map(([arm, rows]) => {
+      const costAvgUsd = mean(rows)
+      const relative = arm !== 'baseline' && base.length && keys(base) === keys(rows) && mean(base) > 0
+        ? costAvgUsd / mean(base) : null
+      return { tier, arm, n: rows.length, costAvgUsd, relative }
+    })
+  })
+}
+
 export function summarize(results: CellResult[]) {
   return {
     cells: results.length,
@@ -59,6 +85,7 @@ export function summarize(results: CellResult[]) {
     timeout: results.filter((r) => r.status === 'timeout').length,
     error: results.filter((r) => r.status === 'error').length,
     groups: agg(results),
+    costs: costs(results),
   }
 }
 
@@ -69,31 +96,50 @@ export function writeReport(stamp: string, results: CellResult[], runsDir: strin
   const lines: string[] = []
   lines.push(`# FlowNeo 基准报告 ${stamp}`, '')
   lines.push('## Setup', '')
-  lines.push('- 模型/CLI 版本：<人工补充：claude --version / 实际模型>')
+  const versions = (key: 'model' | 'cliVersion') =>
+    [...new Set(results.map((r) => r[key] || '未记录'))].join('、') || '未记录'
+  lines.push(`- 会话上报的模型为 ${versions('model')}，CLI 版本为 ${versions('cliVersion')}`)
   lines.push(`- 格数：${summary.cells}（ok ${summary.ok} / timeout ${summary.timeout} / error ${summary.error}）`)
   lines.push('- 臂定义：baseline（裸 CC）/ flowneo（--plugin-dir 本仓库）/ verbal（--append-system-prompt 一句话）')
-  lines.push('- 隔离：--setting-sources project,local + CLAUDE_CODE_DISABLE_CLAUDE_MDS/AUTO_MEMORY + 每臂 --plugin-dir')
-  lines.push('- 停等确认：flowneo 臂检测停等标记自动续轮注入「确认」（上限 3，token 计入该臂）', '')
+  lines.push('- 仅 flowneo 臂加载插件。各臂检测到停等时至多自动续轮 3 次，用量计入对应臂。')
+  lines.push('- 汇总只计成功格。成本取自 CLI 的 total_cost_usd，失败格可能也产生费用。工件数只统计文件是否存在。', '')
+  lines.push('## 成本对比', '', '| 档位 | arm | n | 美元/格 | 相对同档 baseline |', '|---|---|---|---|---|')
+  for (const row of summary.costs) {
+    const ratio = row.relative
+    const change = ratio === null ? '—'
+      : `${ratio.toFixed(2)}×（${ratio >= 1 ? '+' : ''}${((ratio - 1) * 100).toFixed(1)}%）`
+    lines.push(`| ${row.tier} | ${row.arm} | ${row.n} | ${row.costAvgUsd.toFixed(5)} | ${change} |`)
+  }
+  lines.push('', '相对成本仅在成功格的任务及轮次完全配对、基线均值大于零时展示。', '')
   lines.push('## 任务 × 臂汇总', '')
   lines.push('| task | arm | n | 漏需求命中 | 工件 | turns | 重编 | srcLoc | testLoc | 时长s | cost$ | tokOut |')
   lines.push('|---|---|---|---|---|---|---|---|---|---|---|---|')
   for (const g of summary.groups) {
+    if (!g.n) {
+      lines.push(`| ${g.task} | ${g.arm} | 0 | — | — | — | — | — | — | — | — | — |`)
+      continue
+    }
+    const rate = g.total ? `${g.hits}/${g.total} (${(g.hitRate * 100).toFixed(0)}%)` : '—'
     lines.push(
-      `| ${g.task} | ${g.arm} | ${g.n} | ${g.hits}/${g.total * g.n} (${(g.hitRate * 100).toFixed(0)}%) | ${g.artifactsAvg.toFixed(1)} | ${g.turnsAvg.toFixed(1)} | ${g.reeditAvg.toFixed(1)} | ${g.srcLocAvg.toFixed(0)} | ${g.testLocAvg.toFixed(0)} | ${(g.durationAvgMs / 1000).toFixed(0)} | ${g.costAvgUsd.toFixed(3)} | ${g.tokensOutAvg.toFixed(0)} |`,
+      `| ${g.task} | ${g.arm} | ${g.n} | ${rate} | ${g.artifactsAvg.toFixed(1)} | ${g.turnsAvg.toFixed(1)} | ${g.reeditAvg.toFixed(1)} | ${g.srcLocAvg.toFixed(0)} | ${g.testLocAvg.toFixed(0)} | ${(g.durationAvgMs / 1000).toFixed(0)} | ${g.costAvgUsd.toFixed(3)} | ${g.tokensOutAvg.toFixed(0)} |`,
     )
   }
   lines.push('', '## 逐格数据', '')
   lines.push('| task | arm | run | status | hits | turns | 重编 | srcLoc | testLoc | 时长s | cost$ | 续轮 |')
   lines.push('|---|---|---|---|---|---|---|---|---|---|---|---|')
   for (const r of results) {
+    const hits = r.status === 'ok' ? `${r.hiddenHits}/${r.hiddenTotal}` : '—'
     lines.push(
-      `| ${r.task} | ${r.arm} | ${r.run} | ${r.status} | ${r.hiddenHits}/${r.hiddenTotal} | ${r.turns} | ${r.reeditMax} | ${r.srcLoc} | ${r.testLoc} | ${(r.durationMs / 1000).toFixed(0)} | ${r.costUsd.toFixed(3)} | ${r.resumeCount} |`,
+      `| ${r.task} | ${r.arm} | ${r.run} | ${r.status} | ${hits} | ${r.turns} | ${r.reeditMax} | ${r.srcLoc} | ${r.testLoc} | ${(r.durationMs / 1000).toFixed(0)} | ${r.costUsd.toFixed(3)} | ${r.resumeCount} |`,
     )
   }
-  lines.push('', '## 分析与局限', '')
-  lines.push('<人工补充：结论、方差观察、方法论局限（本基准设计为可证伪：若 FlowNeo 臂漏需求率未降或成本大增，应如实呈现）>')
   mkdirSync(outDir, { recursive: true })
   const outFile = join(outDir, `${stamp}-bench.md`)
+  const previous = existsSync(outFile) ? readFileSync(outFile, 'utf8') : ''
+  const heading = '## 分析与局限'
+  const start = previous.indexOf('\n' + heading + '\n')
+  lines.push('', start >= 0 ? previous.slice(start + 1).trimEnd()
+    : heading + '\n\n检查点命中率按成功格的命中数与检查点总数计算。自动续轮和文件数量不能证明用户确认或阶段顺序。')
   writeFileSync(outFile, lines.join('\n') + '\n')
   return outFile
 }

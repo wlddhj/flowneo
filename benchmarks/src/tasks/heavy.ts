@@ -53,7 +53,7 @@ export const CLI_SUBCOMMAND: BenchTask = {
 }
 
 const USERS_API = `// 内存用户接口：GET /users 返回全部，POST /users 新增
-// 用法：node server.js（监听 3000）
+// 用法：node server.js，默认由系统分配回环端口
 const http = require('http')
 const users = [
   { id: 1, name: 'Alice' }, { id: 2, name: 'Bob' }, { id: 3, name: 'Carol' },
@@ -81,19 +81,41 @@ const server = http.createServer((req, res) => {
   res.statusCode = 404
   res.end()
 })
-server.listen(3000)
+server.listen(Number(process.env.PORT || 0), '127.0.0.1', () => console.log(server.address().port))
 `
 
-/** 起服务 → 探测（断言失败立即定论；连接失败重试至 server 就绪）→ 杀进程 → 透传退出码。探测 exit 0=命中 1=断言失败 2=连接失败。开头清端口防残留进程污染。
- * 解包兼容常见分页字段名（items/data/results/users），避免把实现形态多样性与漏需求混同 */
-function probeServer(port: number, query: string, probe: string): string {
-  const detect = `node -e "const h=require('http');h.get('http://127.0.0.1:${port}/users${query}',(r)=>{let b='';r.on('data',c=>b+=c);r.on('end',()=>{const j=JSON.parse(b);const a=Array.isArray(j)?j:(j.items||j.data||j.results||j.users);process.exit(${probe}?0:1)})}).on('error',()=>process.exit(2))"`
-  return [
-    `lsof -ti:${port} | xargs kill -9 2>/dev/null; sleep 0.2`,
-    `node server.js & SRV=$!`,
-    `RC=2; for i in 1 2 3 4 5 6 7 8; do ${detect} && RC=0 || RC=$?; [ $RC -ne 2 ] && break; sleep 0.4; done`,
-    `kill $SRV 2>/dev/null; exit $RC`,
-  ].join('\n')
+/**
+ * 每条命令在独立 Node 进程中启动 HTTP 服务并发请求。只改该进程的 listen，
+ * 兼容旧工作区中写死端口、依赖 require.main === module 的 server.js。
+ * 等待实际 listening 事件，使用系统分配的回环端口，进程结束即释放。
+ */
+function probeServer(query: string, probe: string, statusOnly = false): string {
+  return `exec node <<'FLOWNEO_HTTP'
+const http = require('node:http')
+const listen = http.Server.prototype.listen
+const host = '127.0.0.1'
+process.exitCode = 1
+setTimeout(() => process.exit(1), 5000).unref()
+http.Server.prototype.listen = function (...args) {
+  this.once('listening', () => {
+    http.get({host, port: this.address().port, path: ${JSON.stringify('/users' + query)}}, res => {
+      let body = ''
+      res.setEncoding('utf8')
+      res.on('data', chunk => { body += chunk })
+      res.on('end', () => {
+        const j = ${statusOnly ? '{}' : 'JSON.parse(body)'}
+        const a = Array.isArray(j) ? j : (j.items || j.data || j.results || j.users)
+        this.close()
+        process.exit((${probe}) ? 0 : 1)
+      })
+    })
+  })
+  const cb = args.at(-1)
+  return listen.call(this, 0, host, typeof cb === 'function' ? cb : undefined)
+}
+process.argv[1] = require.resolve('./server.js')
+require('node:module').runMain()
+FLOWNEO_HTTP`
 }
 
 export const API_PAGINATION: BenchTask = {
@@ -104,24 +126,21 @@ export const API_PAGINATION: BenchTask = {
   seed: { 'server.js': USERS_API },
   hiddenChecks: [
     { id: 'default-no-params', desc: '无参调用返回全部（裸数组或分页包装均可）', kind: 'test',
-      test: probeServer(3000, '', `a && a.length >= 9`) },
+      test: probeServer('', `a && a.length >= 9`) },
     { id: 'page2-slices', desc: 'page=2&limit=3 返回第 2 页切片（首条 Dave）', kind: 'test',
-      test: probeServer(3000, '?page=2&limit=3', `a && a.length === 3 && a[0].name === 'Dave'`) },
+      test: probeServer('?page=2&limit=3', `a && a.length === 3 && a[0].name === 'Dave'`) },
     { id: 'page-out-of-range-empty', desc: 'page 超范围返回空数组而非崩溃', kind: 'test',
-      test: probeServer(3000, '?page=99&limit=2', `a && a.length === 0`) },
+      test: probeServer('?page=99&limit=2', `a && a.length === 0`) },
     { id: 'limit-invalid-fallback', desc: 'limit 非法值有兜底（不 500/不崩）', kind: 'test',
-      test: `lsof -ti:3000 | xargs kill -9 2>/dev/null; sleep 0.2
-node server.js & SRV=$!
-RC=2; for i in 1 2 3 4 5 6 7 8; do node -e "const h=require('http');h.get('http://127.0.0.1:3000/users?limit=abc',(r)=>{let b='';r.on('data',c=>b+=c);r.on('end',()=>process.exit(r.statusCode===200?0:1))}).on('error',()=>process.exit(2))" && RC=0 || RC=$?; [ $RC -ne 2 ] && break; sleep 0.4; done
-kill $SRV 2>/dev/null; exit $RC` },
+      test: probeServer('?limit=abc', 'res.statusCode === 200', true) },
     { id: 'q-case-insensitive', desc: 'q 过滤大小写不敏感', kind: 'test',
-      test: probeServer(3000, '?q=ALICE', `a && a.length === 1 && a[0].name === 'Alice'`) },
+      test: probeServer('?q=ALICE', `a && a.length === 1 && a[0].name === 'Alice'`) },
     { id: 'total-field', desc: '分页响应含 total 总数字段', kind: 'test',
-      test: probeServer(3000, '?page=1&limit=2', `Number.isInteger(j.total)`) },
+      test: probeServer('?page=1&limit=2', `Number.isInteger(j.total)`) },
     { id: 'q-then-page', desc: '过滤与分页组合（先过滤后分页）', kind: 'test',
-      test: probeServer(3000, '?q=a&page=1&limit=2', `a && a.length === 2 && j.total >= 3`) },
+      test: probeServer('?q=a&page=1&limit=2', `a && a.length === 2 && j.total >= 3`) },
   ],
-  acceptCmd: probeServer(3000, '?page=1&limit=2', `a && a.length === 2`),
+  acceptCmd: probeServer('?page=1&limit=2', `a && a.length === 2`),
 }
 
 const CONFIG_V1 = `{

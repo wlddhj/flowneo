@@ -114,7 +114,7 @@ const server = http.createServer((req, res) => {
   res.statusCode = 404
   res.end()
 })
-server.listen(3000)
+server.listen(0, '127.0.0.1')
 `
 
 const BAD_SERVER = `const http = require('http')
@@ -135,7 +135,7 @@ const server = http.createServer((req, res) => {
   res.statusCode = 404
   res.end()
 })
-server.listen(3000)
+server.listen(0, '127.0.0.1')
 `
 
 export const REFS: Record<string, TaskRef> = {

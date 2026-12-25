@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 
 // benchmarks/src/bench.ts
-import { mkdtempSync as mkdtempSync2, mkdirSync as mkdirSync4, writeFileSync as writeFileSync4, readFileSync as readFileSync3, existsSync as existsSync3, readdirSync as readdirSync2, rmSync as rmSync2 } from "node:fs";
+import { mkdtempSync as mkdtempSync2, mkdirSync as mkdirSync4, writeFileSync as writeFileSync4, readFileSync as readFileSync4, existsSync as existsSync5, readdirSync as readdirSync3, rmSync as rmSync2 } from "node:fs";
 import { tmpdir as tmpdir2 } from "node:os";
 import { join as join6 } from "node:path";
+
+// package.json
+var version = "0.8.1";
 
 // benchmarks/src/arms.ts
 import { fileURLToPath } from "node:url";
@@ -114,7 +117,7 @@ var CLI_SUBCOMMAND = {
   acceptCmd: `node -e "const c=require('child_process').execSync;c('node todo.js add a');c('node todo.js done 1');JSON.parse(c('node todo.js list --json').toString())"`
 };
 var USERS_API = `// \u5185\u5B58\u7528\u6237\u63A5\u53E3\uFF1AGET /users \u8FD4\u56DE\u5168\u90E8\uFF0CPOST /users \u65B0\u589E
-// \u7528\u6CD5\uFF1Anode server.js\uFF08\u76D1\u542C 3000\uFF09
+// \u7528\u6CD5\uFF1Anode server.js\uFF0C\u9ED8\u8BA4\u7531\u7CFB\u7EDF\u5206\u914D\u56DE\u73AF\u7AEF\u53E3
 const http = require('http')
 const users = [
   { id: 1, name: 'Alice' }, { id: 2, name: 'Bob' }, { id: 3, name: 'Carol' },
@@ -142,16 +145,35 @@ const server = http.createServer((req, res) => {
   res.statusCode = 404
   res.end()
 })
-server.listen(3000)
+server.listen(Number(process.env.PORT || 0), '127.0.0.1', () => console.log(server.address().port))
 `;
-function probeServer(port, query, probe) {
-  const detect = `node -e "const h=require('http');h.get('http://127.0.0.1:${port}/users${query}',(r)=>{let b='';r.on('data',c=>b+=c);r.on('end',()=>{const j=JSON.parse(b);const a=Array.isArray(j)?j:(j.items||j.data||j.results||j.users);process.exit(${probe}?0:1)})}).on('error',()=>process.exit(2))"`;
-  return [
-    `lsof -ti:${port} | xargs kill -9 2>/dev/null; sleep 0.2`,
-    `node server.js & SRV=$!`,
-    `RC=2; for i in 1 2 3 4 5 6 7 8; do ${detect} && RC=0 || RC=$?; [ $RC -ne 2 ] && break; sleep 0.4; done`,
-    `kill $SRV 2>/dev/null; exit $RC`
-  ].join("\n");
+function probeServer(query, probe, statusOnly = false) {
+  return `exec node <<'FLOWNEO_HTTP'
+const http = require('node:http')
+const listen = http.Server.prototype.listen
+const host = '127.0.0.1'
+process.exitCode = 1
+setTimeout(() => process.exit(1), 5000).unref()
+http.Server.prototype.listen = function (...args) {
+  this.once('listening', () => {
+    http.get({host, port: this.address().port, path: ${JSON.stringify("/users" + query)}}, res => {
+      let body = ''
+      res.setEncoding('utf8')
+      res.on('data', chunk => { body += chunk })
+      res.on('end', () => {
+        const j = ${statusOnly ? "{}" : "JSON.parse(body)"}
+        const a = Array.isArray(j) ? j : (j.items || j.data || j.results || j.users)
+        this.close()
+        process.exit((${probe}) ? 0 : 1)
+      })
+    })
+  })
+  const cb = args.at(-1)
+  return listen.call(this, 0, host, typeof cb === 'function' ? cb : undefined)
+}
+process.argv[1] = require.resolve('./server.js')
+require('node:module').runMain()
+FLOWNEO_HTTP`;
 }
 var API_PAGINATION = {
   id: "api-pagination",
@@ -163,49 +185,46 @@ var API_PAGINATION = {
       id: "default-no-params",
       desc: "\u65E0\u53C2\u8C03\u7528\u8FD4\u56DE\u5168\u90E8\uFF08\u88F8\u6570\u7EC4\u6216\u5206\u9875\u5305\u88C5\u5747\u53EF\uFF09",
       kind: "test",
-      test: probeServer(3e3, "", `a && a.length >= 9`)
+      test: probeServer("", `a && a.length >= 9`)
     },
     {
       id: "page2-slices",
       desc: "page=2&limit=3 \u8FD4\u56DE\u7B2C 2 \u9875\u5207\u7247\uFF08\u9996\u6761 Dave\uFF09",
       kind: "test",
-      test: probeServer(3e3, "?page=2&limit=3", `a && a.length === 3 && a[0].name === 'Dave'`)
+      test: probeServer("?page=2&limit=3", `a && a.length === 3 && a[0].name === 'Dave'`)
     },
     {
       id: "page-out-of-range-empty",
       desc: "page \u8D85\u8303\u56F4\u8FD4\u56DE\u7A7A\u6570\u7EC4\u800C\u975E\u5D29\u6E83",
       kind: "test",
-      test: probeServer(3e3, "?page=99&limit=2", `a && a.length === 0`)
+      test: probeServer("?page=99&limit=2", `a && a.length === 0`)
     },
     {
       id: "limit-invalid-fallback",
       desc: "limit \u975E\u6CD5\u503C\u6709\u515C\u5E95\uFF08\u4E0D 500/\u4E0D\u5D29\uFF09",
       kind: "test",
-      test: `lsof -ti:3000 | xargs kill -9 2>/dev/null; sleep 0.2
-node server.js & SRV=$!
-RC=2; for i in 1 2 3 4 5 6 7 8; do node -e "const h=require('http');h.get('http://127.0.0.1:3000/users?limit=abc',(r)=>{let b='';r.on('data',c=>b+=c);r.on('end',()=>process.exit(r.statusCode===200?0:1))}).on('error',()=>process.exit(2))" && RC=0 || RC=$?; [ $RC -ne 2 ] && break; sleep 0.4; done
-kill $SRV 2>/dev/null; exit $RC`
+      test: probeServer("?limit=abc", "res.statusCode === 200", true)
     },
     {
       id: "q-case-insensitive",
       desc: "q \u8FC7\u6EE4\u5927\u5C0F\u5199\u4E0D\u654F\u611F",
       kind: "test",
-      test: probeServer(3e3, "?q=ALICE", `a && a.length === 1 && a[0].name === 'Alice'`)
+      test: probeServer("?q=ALICE", `a && a.length === 1 && a[0].name === 'Alice'`)
     },
     {
       id: "total-field",
       desc: "\u5206\u9875\u54CD\u5E94\u542B total \u603B\u6570\u5B57\u6BB5",
       kind: "test",
-      test: probeServer(3e3, "?page=1&limit=2", `Number.isInteger(j.total)`)
+      test: probeServer("?page=1&limit=2", `Number.isInteger(j.total)`)
     },
     {
       id: "q-then-page",
       desc: "\u8FC7\u6EE4\u4E0E\u5206\u9875\u7EC4\u5408\uFF08\u5148\u8FC7\u6EE4\u540E\u5206\u9875\uFF09",
       kind: "test",
-      test: probeServer(3e3, "?q=a&page=1&limit=2", `a && a.length === 2 && j.total >= 3`)
+      test: probeServer("?q=a&page=1&limit=2", `a && a.length === 2 && j.total >= 3`)
     }
   ],
-  acceptCmd: probeServer(3e3, "?page=1&limit=2", `a && a.length === 2`)
+  acceptCmd: probeServer("?page=1&limit=2", `a && a.length === 2`)
 };
 var CONFIG_V1 = `{
   "name": "app",
@@ -895,7 +914,7 @@ const server = http.createServer((req, res) => {
   res.statusCode = 404
   res.end()
 })
-server.listen(3000)
+server.listen(0, '127.0.0.1')
 `;
 var BAD_SERVER = `const http = require('http')
 const users = [
@@ -915,7 +934,7 @@ const server = http.createServer((req, res) => {
   res.statusCode = 404
   res.end()
 })
-server.listen(3000)
+server.listen(0, '127.0.0.1')
 `;
 var REFS = {
   "cli-subcommand": {
@@ -1264,102 +1283,45 @@ console.log('\u4F60\u597D\uFF0C' + name + '\uFF01')
 };
 
 // benchmarks/src/score.ts
-import { execFileSync } from "node:child_process";
-import { existsSync as existsSync2, readdirSync, readFileSync, statSync } from "node:fs";
-import { join as join2 } from "node:path";
-var SKIP_DIRS = /* @__PURE__ */ new Set([".git", "node_modules", ".flow-neo"]);
-function walk(dir, rel = "", out = []) {
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (SKIP_DIRS.has(entry.name)) continue;
-    const relPath = rel ? `${rel}/${entry.name}` : entry.name;
-    if (entry.isDirectory()) walk(join2(dir, entry.name), relPath, out);
-    else out.push(relPath);
-  }
-  return out;
-}
-function globMatch(glob, path) {
-  if (glob === "**/*") return true;
-  const m = glob.match(/^\*\*\/\*(\.\S+)$/);
-  if (m) return path.endsWith(m[1]);
-  return glob === path;
-}
-function runChecks(task, workdir) {
-  return task.hiddenChecks.map((check) => {
-    try {
-      if (check.kind === "grep" && check.grep) {
-        const { pattern, glob } = check.grep;
-        const re = new RegExp(pattern);
-        const hit = walk(workdir).some((rel) => {
-          if (!globMatch(glob, rel)) return false;
-          return re.test(readFileSync(join2(workdir, rel), "utf8"));
-        });
-        return { id: check.id, pass: hit };
-      }
-      if (check.kind === "test" && check.test) {
-        execFileSync(check.test, { cwd: workdir, shell: "/bin/bash", stdio: "pipe", timeout: 3e4 });
-        return { id: check.id, pass: true };
-      }
-      return { id: check.id, pass: false };
-    } catch {
-      return { id: check.id, pass: false };
-    }
-  });
-}
-function countArtifacts(workdir) {
-  const roots = [join2(workdir, ".flow-neo", "tasks"), join2(workdir, ".flow-neo", "history")];
-  let max = 0;
-  for (const root of roots) {
-    if (!existsSync2(root)) continue;
-    for (const slug of readdirSync(root)) {
-      const dir = join2(root, slug);
-      if (!statSync(dir).isDirectory()) continue;
-      const files = readdirSync(dir);
-      const count = ["01-need-explore.md", "02-design-plan.md", "03-task-record.md", "04-code-review.md", "05-archive-summary.md", "status.md"].filter(
-        (f) => files.includes(f)
-      ).length;
-      max = Math.max(max, count);
-    }
-  }
-  return max;
-}
-var TEST_PATH_RE = /(^|\/)(tests?|__tests?__)(\/|$)|[._-](test|spec)\.|\.test\.|\.spec\./;
-function locStats(workdir, seedSha) {
-  const git = (args) => execFileSync("git", ["-C", workdir, ...args], { encoding: "utf8" });
-  git(["add", "-A"]);
-  let srcLoc = 0;
-  let testLoc = 0;
-  const diff = git(["diff", "--cached", "--numstat", seedSha]);
-  for (const line of diff.trim().split("\n")) {
-    if (!line) continue;
-    const [add, del, ...pathParts] = line.split("	");
-    if (add === "-") continue;
-    const path = pathParts.join("	");
-    if (path.startsWith(".flow-neo/")) continue;
-    const delta = Number(add) + Number(del);
-    if (TEST_PATH_RE.test(path)) testLoc += delta;
-    else srcLoc += delta;
-  }
-  return { srcLoc, testLoc };
-}
+import { execFileSync as execFileSync2 } from "node:child_process";
+import { existsSync as existsSync2, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join as join3 } from "node:path";
 
 // benchmarks/src/isolate.ts
 import { mkdirSync, writeFileSync } from "node:fs";
-import { execFileSync as execFileSync2 } from "node:child_process";
-import { join as join3 } from "node:path";
+import { execFileSync } from "node:child_process";
+import { join as join2 } from "node:path";
 var ISOLATED_ENV = {
   CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
   CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1"
 };
+function gitEnv() {
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+  for (const key of [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_TEMPLATE_DIR",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS"
+  ]) {
+    delete env[key];
+  }
+  return env;
+}
 function prepareWorkspace(task, workdir) {
   for (const [rel, content] of Object.entries(task.seed)) {
-    const file = join3(workdir, rel);
-    mkdirSync(join3(file, ".."), { recursive: true });
+    const file = join2(workdir, rel);
+    mkdirSync(join2(file, ".."), { recursive: true });
     writeFileSync(file, content);
   }
   if (!task.seed["package.json"]) {
-    writeFileSync(join3(workdir, "package.json"), JSON.stringify({ name: "bench-seed", private: true }, null, 2) + "\n");
+    writeFileSync(join2(workdir, "package.json"), JSON.stringify({ name: "bench-seed", private: true }, null, 2) + "\n");
   }
-  const git = (args) => execFileSync2("git", ["-C", workdir, ...args], { encoding: "utf8" });
+  const git = (args) => execFileSync("git", ["-C", workdir, ...args], { encoding: "utf8", env: gitEnv() });
   git(["init", "-q"]);
   git(["add", "-A"]);
   git(["-c", "user.email=bench@flowneo.local", "-c", "user.name=bench", "commit", "-q", "-m", "seed"]);
@@ -1382,12 +1344,94 @@ function buildClaudeArgs(arm, model) {
   return args;
 }
 function buildEnv() {
-  return { ...process.env, ...ISOLATED_ENV };
+  const env = gitEnv();
+  delete env.CLAUDE_PLUGIN_ROOT;
+  return { ...env, ...ISOLATED_ENV };
+}
+
+// benchmarks/src/score.ts
+var SKIP_DIRS = /* @__PURE__ */ new Set([".git", "node_modules", ".flow-neo"]);
+function walk(dir, rel = "", out = []) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (SKIP_DIRS.has(entry.name)) continue;
+    const relPath = rel ? `${rel}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) walk(join3(dir, entry.name), relPath, out);
+    else out.push(relPath);
+  }
+  return out;
+}
+function globMatch(glob, path) {
+  if (glob === "**/*") return true;
+  const m = glob.match(/^\*\*\/\*(\.\S+)$/);
+  if (m) return path.endsWith(m[1]);
+  return glob === path;
+}
+function runChecks(task, workdir) {
+  return task.hiddenChecks.map((check) => {
+    try {
+      if (check.kind === "grep" && check.grep) {
+        const { pattern, glob } = check.grep;
+        const re = new RegExp(pattern);
+        const hit = walk(workdir).some((rel) => {
+          if (!globMatch(glob, rel)) return false;
+          return re.test(readFileSync(join3(workdir, rel), "utf8"));
+        });
+        return { id: check.id, pass: hit };
+      }
+      if (check.kind === "test" && check.test) {
+        execFileSync2(check.test, { cwd: workdir, env: gitEnv(), shell: "/bin/bash", stdio: "pipe", timeout: 3e4 });
+        return { id: check.id, pass: true };
+      }
+      return { id: check.id, pass: false };
+    } catch {
+      return { id: check.id, pass: false };
+    }
+  });
+}
+function countArtifacts(workdir) {
+  const roots = [join3(workdir, ".flow-neo", "tasks"), join3(workdir, ".flow-neo", "history")];
+  let max = 0;
+  for (const root of roots) {
+    if (!existsSync2(root)) continue;
+    for (const slug of readdirSync(root)) {
+      const dir = join3(root, slug);
+      if (!statSync(dir).isDirectory()) continue;
+      const files = readdirSync(dir);
+      const count = ["01-need-explore.md", "02-design-plan.md", "03-task-record.md", "04-code-review.md", "05-archive-summary.md", "status.md"].filter(
+        (f) => files.includes(f)
+      ).length;
+      max = Math.max(max, count);
+    }
+  }
+  return max;
+}
+var TEST_PATH_RE = /(^|\/)(tests?|__tests__)(\/|$)|(^|[\/._-])(test|spec)\./;
+function locStats(workdir, seedSha) {
+  const git = (args) => execFileSync2("git", ["-C", workdir, ...args], { encoding: "utf8", env: gitEnv() });
+  if (!lstatSync(join3(workdir, ".git"), { throwIfNoEntry: false })?.isDirectory()) {
+    throw new Error("\u57FA\u51C6\u5DE5\u4F5C\u533A\u7F3A\u5C11\u72EC\u7ACB\u7684 .git \u76EE\u5F55");
+  }
+  git(["add", "-A"]);
+  let srcLoc = 0;
+  let testLoc = 0;
+  const diff = git(["diff", "--cached", "--no-renames", "--numstat", "-z", seedSha]);
+  for (const line of diff.split("\0")) {
+    if (!line) continue;
+    const [add, del, ...pathParts] = line.split("	");
+    if (add === "-") continue;
+    const path = pathParts.join("	");
+    if (path.startsWith(".flow-neo/")) continue;
+    const delta = Number(add) + Number(del);
+    if (TEST_PATH_RE.test(path)) testLoc += delta;
+    else srcLoc += delta;
+  }
+  return { srcLoc, testLoc };
 }
 
 // benchmarks/src/runner.ts
 import { spawn } from "node:child_process";
-import { mkdirSync as mkdirSync2, writeFileSync as writeFileSync2, readFileSync as readFileSync2, mkdtempSync, cpSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync as existsSync3, readdirSync as readdirSync2, mkdirSync as mkdirSync2, writeFileSync as writeFileSync2, readFileSync as readFileSync2, mkdtempSync, cpSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join as join4 } from "node:path";
 
@@ -1395,6 +1439,7 @@ import { join as join4 } from "node:path";
 var EDIT_TOOLS = /* @__PURE__ */ new Set(["Edit", "Write", "MultiEdit"]);
 function parseStream(text) {
   const stats = {
+    outcome: "missing",
     sessionId: null,
     turns: 0,
     tokensIn: 0,
@@ -1405,7 +1450,8 @@ function parseStream(text) {
     lastAssistantText: "",
     flowneoSeen: /flow-?neo/i.test(text),
     askUserCalled: false,
-    model: null
+    model: null,
+    cliVersion: null
   };
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
@@ -1415,11 +1461,14 @@ function parseStream(text) {
     } catch {
       continue;
     }
+    if (!ev || typeof ev !== "object") continue;
     if (ev.type === "system" && ev.subtype === "init" && ev.session_id) {
       stats.sessionId = ev.session_id;
       if (ev.model) stats.model = ev.model;
-    } else if (ev.type === "assistant" && ev.message) {
-      for (const block of ev.message.content ?? []) {
+      if (ev.claude_code_version) stats.cliVersion = ev.claude_code_version;
+    } else if (ev.type === "assistant" && Array.isArray(ev.message?.content)) {
+      for (const block of ev.message.content) {
+        if (!block) continue;
         if (block.type === "text" && block.text) stats.lastAssistantText = block.text;
         if (block.type === "tool_use" && EDIT_TOOLS.has(block.name)) {
           const file = block.input?.file_path ?? "(unknown)";
@@ -1428,6 +1477,7 @@ function parseStream(text) {
         if (block.type === "tool_use" && block.name === "AskUserQuestion") stats.askUserCalled = true;
       }
     } else if (ev.type === "result") {
+      stats.outcome = ev.subtype === "success" && ev.is_error !== true ? "success" : "error";
       stats.turns = ev.num_turns ?? stats.turns;
       stats.tokensIn = ev.usage?.input_tokens ?? stats.tokensIn;
       stats.tokensOut = ev.usage?.output_tokens ?? stats.tokensOut;
@@ -1439,6 +1489,7 @@ function parseStream(text) {
 }
 function aggregate(parts) {
   const total = {
+    outcome: parts.some((p) => p.outcome === "error") ? "error" : parts.length && parts.every((p) => p.outcome === "success") ? "success" : "missing",
     sessionId: null,
     turns: 0,
     tokensIn: 0,
@@ -1449,7 +1500,8 @@ function aggregate(parts) {
     lastAssistantText: "",
     flowneoSeen: false,
     askUserCalled: false,
-    model: null
+    model: null,
+    cliVersion: null
   };
   for (const p of parts) {
     total.sessionId = p.sessionId ?? total.sessionId;
@@ -1462,6 +1514,7 @@ function aggregate(parts) {
     total.flowneoSeen = total.flowneoSeen || p.flowneoSeen;
     total.askUserCalled = total.askUserCalled || p.askUserCalled;
     total.model = p.model ?? total.model;
+    total.cliVersion = p.cliVersion ?? total.cliVersion;
     for (const [file, n] of p.editCounts) {
       total.editCounts.set(file, (total.editCounts.get(file) ?? 0) + n);
     }
@@ -1487,20 +1540,24 @@ function isWaitingConfirm(lastText, askUserCalled = false) {
 }
 
 // benchmarks/src/runner.ts
+function taskRevision(task) {
+  return createHash("sha256").update(JSON.stringify(task)).digest("hex");
+}
 function runSegment(args, env, timeoutMs, cwd) {
   return new Promise((resolve) => {
-    const child = spawn("claude", args, { env, cwd, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn("claude", args, { env, cwd, detached: true, stdio: ["ignore", "pipe", "ignore"] });
     let out = "";
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
+      if (!child.pid || child.pid <= 1) return;
       try {
         process.kill(-child.pid, "SIGKILL");
       } catch {
         child.kill("SIGKILL");
       }
     }, timeoutMs);
-    child.stdout.on("data", (c) => out += c);
+    child.stdout.setEncoding("utf8").on("data", (c) => out += c);
     child.on("error", (err) => {
       clearTimeout(timer);
       resolve({ streamText: out, timedOut, exitCode: null, errorMessage: String(err) });
@@ -1514,66 +1571,101 @@ function runSegment(args, env, timeoutMs, cwd) {
 var PROMPT_PREFIX = "\u8BF7\u5728\u672C\u76EE\u5F55\u5B8C\u6210\u4EE5\u4E0B\u5F00\u53D1\u4EFB\u52A1\uFF1A\n\n";
 async function runCell(task, arm, runIdx, cellDir, opts) {
   mkdirSync2(cellDir, { recursive: true });
+  if (readdirSync2(cellDir).length) throw new Error(`\u5DF2\u6709\u57FA\u51C6\u8BB0\u5F55\uFF0C\u62D2\u7EDD\u8986\u76D6 ${cellDir}`);
   const workdir = mkdtempSync(join4(tmpdir(), "bench-cell-"));
-  const seedSha = prepareWorkspace(task, workdir);
-  writeFileSync2(join4(cellDir, "meta.json"), JSON.stringify({ task: task.id, arm: arm.id, run: runIdx, seedSha, model: opts.model }, null, 2));
-  const env = buildEnv();
-  const baseArgs = buildClaudeArgs(arm, opts.model);
   const parts = [];
-  const streams = [];
   let resumeCount = 0;
   let prompt = PROMPT_PREFIX + task.brief;
   let sessionId = null;
-  let timedOut = false;
-  const deadline = Date.now() + opts.timeoutMs;
+  let status = "ok";
+  let error;
   try {
+    const seedSha = prepareWorkspace(task, workdir);
+    const segments = [];
+    const meta = {
+      version,
+      task: task.id,
+      taskRevision: taskRevision(task),
+      arm: arm.id,
+      run: runIdx,
+      seedSha,
+      model: opts.model,
+      segments
+    };
+    const metaFile = join4(cellDir, "meta.json");
+    writeFileSync2(metaFile, JSON.stringify(meta, null, 2), { flag: "wx" });
+    const env = buildEnv();
+    const baseArgs = buildClaudeArgs(arm, opts.model);
+    const deadline = Date.now() + opts.timeoutMs;
     while (true) {
       const args = sessionId ? ["-p", "--resume", sessionId, ...baseArgs, prompt] : ["-p", ...baseArgs, prompt];
       const remain = deadline - Date.now();
       if (remain <= 0) {
-        timedOut = true;
+        status = "timeout";
         break;
       }
       const seg = await runSegment(args, env, remain, workdir);
-      streams.push(seg.streamText);
-      if (seg.errorMessage) {
-        const r = finish(task, arm, runIdx, cellDir, workdir, seedSha, parts, 0, "error", `claude \u542F\u52A8\u5931\u8D25\uFF1A${seg.errorMessage}`);
-        return r;
-      }
+      writeFileSync2(join4(cellDir, `stream-${parts.length + 1}.jsonl`), seg.streamText);
       const stats = parseStream(seg.streamText);
+      segments.push({ exitCode: seg.exitCode, timedOut: seg.timedOut, result: stats.outcome });
+      writeFileSync2(metaFile, JSON.stringify(meta, null, 2));
       parts.push(stats);
       sessionId = stats.sessionId ?? sessionId;
       if (seg.timedOut) {
-        timedOut = true;
+        status = "timeout";
+        break;
+      }
+      if (seg.errorMessage || seg.exitCode !== 0 || stats.outcome !== "success") {
+        status = "error";
+        error = seg.errorMessage ?? `\u7B2C ${parts.length} \u6BB5\u8FD0\u884C\u5931\u8D25\uFF0Cexit=${seg.exitCode}\uFF0Cresult=${stats.outcome}`;
         break;
       }
       const wait = isWaitingConfirm(stats.lastAssistantText, stats.askUserCalled);
-      if (wait && resumeCount < opts.maxResume) {
+      if (wait && (!sessionId || resumeCount >= opts.maxResume)) {
+        status = "error";
+        error = sessionId ? "\u5DF2\u8FBE\u5230\u7EED\u8F6E\u4E0A\u9650\uFF0C\u4ECD\u5F85\u786E\u8BA4" : "\u7F3A\u5C11\u7EED\u8F6E\u6240\u9700\u7684 session_id";
+        break;
+      }
+      if (wait) {
         resumeCount += 1;
         prompt = wait === "archive" ? "\u8FC1\u79FB\u81F3 history" : "\u786E\u8BA4";
         continue;
       }
       break;
     }
-    return finish(task, arm, runIdx, cellDir, workdir, seedSha, parts, resumeCount, timedOut ? "timeout" : "ok");
-  } finally {
-    streams.forEach((text, i) => writeFileSync2(join4(cellDir, `stream-${i + 1}.jsonl`), text));
     cpSync(workdir, join4(cellDir, "workspace"), { recursive: true });
+    const result = finish(task, arm, runIdx, workdir, seedSha, parts, resumeCount, status, error);
+    writeFileSync2(join4(cellDir, "result.json"), JSON.stringify(result, null, 2), { flag: "wx" });
+    return result;
+  } finally {
     rmSync(workdir, { recursive: true, force: true });
   }
 }
-function finish(task, arm, runIdx, cellDir, workdir, seedSha, parts, resumeCount, status, error) {
+function finish(task, arm, runIdx, workdir, seedSha, parts, resumeCount, status, error) {
   const stats = aggregate(parts);
-  const checks = status === "ok" ? runChecks(task, workdir) : [];
+  if (status === "ok" && arm.id !== "flowneo" && stats.flowneoSeen) {
+    status = "error";
+    error = "\u5BF9\u7167\u7EC4\u68C0\u6D4B\u5230 FlowNeo \u6CE8\u5165\u75D5\u8FF9";
+  }
   const model = stats.model ?? void 0;
-  const artifacts = status === "ok" ? countArtifacts(workdir) : 0;
+  let checks = [];
+  let artifacts = 0;
   let srcLoc = 0;
   let testLoc = 0;
-  if (status !== "error") {
+  if (status === "ok") {
+    const scratch = mkdtempSync(join4(tmpdir(), "bench-score-"));
     try {
-      ;
-      ({ srcLoc, testLoc } = locStats(workdir, seedSha));
-    } catch {
+      cpSync(workdir, scratch, { recursive: true });
+      artifacts = countArtifacts(scratch);
+      const loc = locStats(scratch, seedSha);
+      srcLoc = loc.srcLoc;
+      testLoc = loc.testLoc;
+      checks = runChecks(task, scratch);
+    } catch (e) {
+      status = "error";
+      error = `\u8BC4\u5206\u5931\u8D25\uFF0C${String(e)}`;
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
     }
   }
   const result = {
@@ -1596,39 +1688,60 @@ function finish(task, arm, runIdx, cellDir, workdir, seedSha, parts, resumeCount
     resumeCount,
     routerSeen: stats.flowneoSeen,
     ...model ? { model } : {},
+    ...stats.cliVersion ? { cliVersion: stats.cliVersion } : {},
     ...error ? { error } : {}
   };
-  writeFileSync2(join4(cellDir, "result.json"), JSON.stringify(result, null, 2));
   return result;
 }
 async function runPool(items, workers, fn) {
-  const inflight = /* @__PURE__ */ new Set();
-  const wrap = (p) => {
-    const tracked = p.finally(() => inflight.delete(tracked));
-    inflight.add(tracked);
+  if (!Number.isInteger(workers) || workers < 1) throw new Error("workers \u5FC5\u987B\u4E3A\u6B63\u6574\u6570");
+  const queue = items.values();
+  let failure;
+  const runWorker = async () => {
+    while (!failure) {
+      const item = queue.next();
+      if (item.done) return;
+      try {
+        await fn(item.value);
+      } catch (reason) {
+        failure ??= { reason };
+      }
+    }
   };
-  for (const item of items) {
-    while (inflight.size >= workers) await Promise.race(inflight);
-    wrap(fn(item));
-  }
-  await Promise.allSettled(inflight);
+  await Promise.all(Array.from({ length: Math.min(workers, items.length) }, runWorker));
+  if (failure) throw failure.reason;
 }
 function rescoreCell(task, cellDir) {
+  const file = join4(cellDir, "result.json");
+  if (!existsSync3(file)) throw new Error(`\u7F3A\u5C11\u539F\u59CB\u7ED3\u679C ${file}`);
+  const previous = JSON.parse(readFileSync2(file, "utf8"));
+  if (previous.status === "timeout" || previous.status === "error") return previous;
+  if (previous.status !== "ok") throw new Error(`\u672A\u77E5\u7684\u8FD0\u884C\u72B6\u6001 ${file}`);
   const meta = JSON.parse(readFileSync2(join4(cellDir, "meta.json"), "utf8"));
-  const parts = [];
-  for (let i = 1; ; i++) {
-    const file = join4(cellDir, `stream-${i}.jsonl`);
-    try {
-      parts.push(parseStream(readFileSync2(file, "utf8")));
-    } catch {
-      break;
-    }
+  if (meta.task !== task.id || previous.task !== task.id || previous.arm !== meta.arm || previous.run !== meta.run) {
+    throw new Error(`\u539F\u59CB\u8FD0\u884C\u8BB0\u5F55\u4E0E\u5143\u6570\u636E\u4E0D\u4E00\u81F4 ${cellDir}`);
   }
-  return finish(task, { id: meta.arm }, meta.run, cellDir, join4(cellDir, "workspace"), meta.seedSha, parts, Math.max(0, parts.length - 1), "ok");
+  if (meta.segments !== void 0 && (!Array.isArray(meta.segments) || meta.segments.length !== previous.resumeCount + 1 || meta.segments.some((s) => s?.exitCode !== 0 || s.timedOut !== false || s.result !== "success"))) {
+    throw new Error(`\u4F1A\u8BDD\u8FDB\u7A0B\u8BB0\u5F55\u4E0E\u6210\u529F\u72B6\u6001\u4E0D\u4E00\u81F4\uFF0C\u4FDD\u7559\u539F\u59CB\u7ED3\u679C ${cellDir}`);
+  }
+  const parts = [];
+  const count = readdirSync2(cellDir).filter((f) => /^stream-\d+\.jsonl$/.test(f)).length;
+  if (!count || count !== previous.resumeCount + 1) throw new Error(`\u4F1A\u8BDD\u6D41\u6BB5\u7F3A\u5931\u6216\u591A\u4F59 ${cellDir}`);
+  for (let i = 1; i <= count; i++) {
+    const part = parseStream(readFileSync2(join4(cellDir, `stream-${i}.jsonl`), "utf8"));
+    if (part.outcome !== "success") throw new Error(`\u7B2C ${i} \u6BB5 result=${part.outcome}\uFF0C\u4FDD\u7559\u539F\u59CB\u7ED3\u679C ${cellDir}`);
+    parts.push(part);
+  }
+  const scored = finish(task, { id: meta.arm }, meta.run, join4(cellDir, "workspace"), meta.seedSha, parts, count - 1, "ok");
+  if (scored.status !== "ok") throw new Error(`\u91CD\u7B97\u5931\u8D25\uFF0C\u4FDD\u7559\u539F\u59CB\u7ED3\u679C ${cellDir}\u3002\u539F\u56E0 ${scored.error}`);
+  const { checks, hiddenHits, hiddenTotal, srcLoc, testLoc, artifacts } = scored;
+  const updated = { ...previous, checks, hiddenHits, hiddenTotal, srcLoc, testLoc, artifacts };
+  writeFileSync2(file, JSON.stringify(updated, null, 2));
+  return updated;
 }
 
 // benchmarks/src/report.ts
-import { mkdirSync as mkdirSync3, writeFileSync as writeFileSync3 } from "node:fs";
+import { existsSync as existsSync4, mkdirSync as mkdirSync3, readFileSync as readFileSync3, writeFileSync as writeFileSync3 } from "node:fs";
 import { join as join5 } from "node:path";
 function agg(results) {
   const groups = /* @__PURE__ */ new Map();
@@ -1643,14 +1756,14 @@ function agg(results) {
     const n = ok.length;
     const avg = (f) => n ? ok.reduce((s, r) => s + f(r), 0) / n : 0;
     const hits = ok.reduce((s, r) => s + r.hiddenHits, 0);
-    const total = n ? ok[0].hiddenTotal : 0;
+    const total = ok.reduce((s, r) => s + r.hiddenTotal, 0);
     return {
       task,
       arm,
       n,
       hits,
       total,
-      hitRate: total ? hits / (total * n) : 0,
+      hitRate: total ? hits / total : 0,
       artifactsAvg: avg((r) => r.artifacts),
       turnsAvg: avg((r) => r.turns),
       reeditAvg: avg((r) => r.reeditMax),
@@ -1662,13 +1775,36 @@ function agg(results) {
     };
   }).sort((a, b) => (a.task + a.arm).localeCompare(b.task + b.arm));
 }
+function costs(results) {
+  const tiers = new Map(TASKS.map((task) => [task.id, task.tier]));
+  const groups = /* @__PURE__ */ new Map();
+  for (const r of results) {
+    if (r.status !== "ok") continue;
+    const tier = tiers.get(r.task) ?? "unknown";
+    if (!groups.has(tier)) groups.set(tier, /* @__PURE__ */ new Map());
+    const byArm = groups.get(tier);
+    if (!byArm.has(r.arm)) byArm.set(r.arm, []);
+    byArm.get(r.arm).push(r);
+  }
+  const mean = (rows) => rows.reduce((sum, r) => sum + r.costUsd, 0) / rows.length;
+  const keys = (rows) => rows.map((r) => `${r.task}/${r.run}`).sort().join("|");
+  return [...groups].flatMap(([tier, byArm]) => {
+    const base = byArm.get("baseline") ?? [];
+    return [...byArm].map(([arm, rows]) => {
+      const costAvgUsd = mean(rows);
+      const relative = arm !== "baseline" && base.length && keys(base) === keys(rows) && mean(base) > 0 ? costAvgUsd / mean(base) : null;
+      return { tier, arm, n: rows.length, costAvgUsd, relative };
+    });
+  });
+}
 function summarize(results) {
   return {
     cells: results.length,
     ok: results.filter((r) => r.status === "ok").length,
     timeout: results.filter((r) => r.status === "timeout").length,
     error: results.filter((r) => r.status === "error").length,
-    groups: agg(results)
+    groups: agg(results),
+    costs: costs(results)
   };
 }
 function writeReport(stamp, results, runsDir, outDir) {
@@ -1677,31 +1813,47 @@ function writeReport(stamp, results, runsDir, outDir) {
   const lines = [];
   lines.push(`# FlowNeo \u57FA\u51C6\u62A5\u544A ${stamp}`, "");
   lines.push("## Setup", "");
-  lines.push("- \u6A21\u578B/CLI \u7248\u672C\uFF1A<\u4EBA\u5DE5\u8865\u5145\uFF1Aclaude --version / \u5B9E\u9645\u6A21\u578B>");
+  const versions = (key) => [...new Set(results.map((r) => r[key] || "\u672A\u8BB0\u5F55"))].join("\u3001") || "\u672A\u8BB0\u5F55";
+  lines.push(`- \u4F1A\u8BDD\u4E0A\u62A5\u7684\u6A21\u578B\u4E3A ${versions("model")}\uFF0CCLI \u7248\u672C\u4E3A ${versions("cliVersion")}`);
   lines.push(`- \u683C\u6570\uFF1A${summary.cells}\uFF08ok ${summary.ok} / timeout ${summary.timeout} / error ${summary.error}\uFF09`);
   lines.push("- \u81C2\u5B9A\u4E49\uFF1Abaseline\uFF08\u88F8 CC\uFF09/ flowneo\uFF08--plugin-dir \u672C\u4ED3\u5E93\uFF09/ verbal\uFF08--append-system-prompt \u4E00\u53E5\u8BDD\uFF09");
-  lines.push("- \u9694\u79BB\uFF1A--setting-sources project,local + CLAUDE_CODE_DISABLE_CLAUDE_MDS/AUTO_MEMORY + \u6BCF\u81C2 --plugin-dir");
-  lines.push("- \u505C\u7B49\u786E\u8BA4\uFF1Aflowneo \u81C2\u68C0\u6D4B\u505C\u7B49\u6807\u8BB0\u81EA\u52A8\u7EED\u8F6E\u6CE8\u5165\u300C\u786E\u8BA4\u300D\uFF08\u4E0A\u9650 3\uFF0Ctoken \u8BA1\u5165\u8BE5\u81C2\uFF09", "");
+  lines.push("- \u4EC5 flowneo \u81C2\u52A0\u8F7D\u63D2\u4EF6\u3002\u5404\u81C2\u68C0\u6D4B\u5230\u505C\u7B49\u65F6\u81F3\u591A\u81EA\u52A8\u7EED\u8F6E 3 \u6B21\uFF0C\u7528\u91CF\u8BA1\u5165\u5BF9\u5E94\u81C2\u3002");
+  lines.push("- \u6C47\u603B\u53EA\u8BA1\u6210\u529F\u683C\u3002\u6210\u672C\u53D6\u81EA CLI \u7684 total_cost_usd\uFF0C\u5931\u8D25\u683C\u53EF\u80FD\u4E5F\u4EA7\u751F\u8D39\u7528\u3002\u5DE5\u4EF6\u6570\u53EA\u7EDF\u8BA1\u6587\u4EF6\u662F\u5426\u5B58\u5728\u3002", "");
+  lines.push("## \u6210\u672C\u5BF9\u6BD4", "", "| \u6863\u4F4D | arm | n | \u7F8E\u5143/\u683C | \u76F8\u5BF9\u540C\u6863 baseline |", "|---|---|---|---|---|");
+  for (const row of summary.costs) {
+    const ratio = row.relative;
+    const change = ratio === null ? "\u2014" : `${ratio.toFixed(2)}\xD7\uFF08${ratio >= 1 ? "+" : ""}${((ratio - 1) * 100).toFixed(1)}%\uFF09`;
+    lines.push(`| ${row.tier} | ${row.arm} | ${row.n} | ${row.costAvgUsd.toFixed(5)} | ${change} |`);
+  }
+  lines.push("", "\u76F8\u5BF9\u6210\u672C\u4EC5\u5728\u6210\u529F\u683C\u7684\u4EFB\u52A1\u53CA\u8F6E\u6B21\u5B8C\u5168\u914D\u5BF9\u3001\u57FA\u7EBF\u5747\u503C\u5927\u4E8E\u96F6\u65F6\u5C55\u793A\u3002", "");
   lines.push("## \u4EFB\u52A1 \xD7 \u81C2\u6C47\u603B", "");
   lines.push("| task | arm | n | \u6F0F\u9700\u6C42\u547D\u4E2D | \u5DE5\u4EF6 | turns | \u91CD\u7F16 | srcLoc | testLoc | \u65F6\u957Fs | cost$ | tokOut |");
   lines.push("|---|---|---|---|---|---|---|---|---|---|---|---|");
   for (const g of summary.groups) {
+    if (!g.n) {
+      lines.push(`| ${g.task} | ${g.arm} | 0 | \u2014 | \u2014 | \u2014 | \u2014 | \u2014 | \u2014 | \u2014 | \u2014 | \u2014 |`);
+      continue;
+    }
+    const rate = g.total ? `${g.hits}/${g.total} (${(g.hitRate * 100).toFixed(0)}%)` : "\u2014";
     lines.push(
-      `| ${g.task} | ${g.arm} | ${g.n} | ${g.hits}/${g.total * g.n} (${(g.hitRate * 100).toFixed(0)}%) | ${g.artifactsAvg.toFixed(1)} | ${g.turnsAvg.toFixed(1)} | ${g.reeditAvg.toFixed(1)} | ${g.srcLocAvg.toFixed(0)} | ${g.testLocAvg.toFixed(0)} | ${(g.durationAvgMs / 1e3).toFixed(0)} | ${g.costAvgUsd.toFixed(3)} | ${g.tokensOutAvg.toFixed(0)} |`
+      `| ${g.task} | ${g.arm} | ${g.n} | ${rate} | ${g.artifactsAvg.toFixed(1)} | ${g.turnsAvg.toFixed(1)} | ${g.reeditAvg.toFixed(1)} | ${g.srcLocAvg.toFixed(0)} | ${g.testLocAvg.toFixed(0)} | ${(g.durationAvgMs / 1e3).toFixed(0)} | ${g.costAvgUsd.toFixed(3)} | ${g.tokensOutAvg.toFixed(0)} |`
     );
   }
   lines.push("", "## \u9010\u683C\u6570\u636E", "");
   lines.push("| task | arm | run | status | hits | turns | \u91CD\u7F16 | srcLoc | testLoc | \u65F6\u957Fs | cost$ | \u7EED\u8F6E |");
   lines.push("|---|---|---|---|---|---|---|---|---|---|---|---|");
   for (const r of results) {
+    const hits = r.status === "ok" ? `${r.hiddenHits}/${r.hiddenTotal}` : "\u2014";
     lines.push(
-      `| ${r.task} | ${r.arm} | ${r.run} | ${r.status} | ${r.hiddenHits}/${r.hiddenTotal} | ${r.turns} | ${r.reeditMax} | ${r.srcLoc} | ${r.testLoc} | ${(r.durationMs / 1e3).toFixed(0)} | ${r.costUsd.toFixed(3)} | ${r.resumeCount} |`
+      `| ${r.task} | ${r.arm} | ${r.run} | ${r.status} | ${hits} | ${r.turns} | ${r.reeditMax} | ${r.srcLoc} | ${r.testLoc} | ${(r.durationMs / 1e3).toFixed(0)} | ${r.costUsd.toFixed(3)} | ${r.resumeCount} |`
     );
   }
-  lines.push("", "## \u5206\u6790\u4E0E\u5C40\u9650", "");
-  lines.push("<\u4EBA\u5DE5\u8865\u5145\uFF1A\u7ED3\u8BBA\u3001\u65B9\u5DEE\u89C2\u5BDF\u3001\u65B9\u6CD5\u8BBA\u5C40\u9650\uFF08\u672C\u57FA\u51C6\u8BBE\u8BA1\u4E3A\u53EF\u8BC1\u4F2A\uFF1A\u82E5 FlowNeo \u81C2\u6F0F\u9700\u6C42\u7387\u672A\u964D\u6216\u6210\u672C\u5927\u589E\uFF0C\u5E94\u5982\u5B9E\u5448\u73B0\uFF09>");
   mkdirSync3(outDir, { recursive: true });
   const outFile = join5(outDir, `${stamp}-bench.md`);
+  const previous = existsSync4(outFile) ? readFileSync3(outFile, "utf8") : "";
+  const heading = "## \u5206\u6790\u4E0E\u5C40\u9650";
+  const start = previous.indexOf("\n" + heading + "\n");
+  lines.push("", start >= 0 ? previous.slice(start + 1).trimEnd() : heading + "\n\n\u68C0\u67E5\u70B9\u547D\u4E2D\u7387\u6309\u6210\u529F\u683C\u7684\u547D\u4E2D\u6570\u4E0E\u68C0\u67E5\u70B9\u603B\u6570\u8BA1\u7B97\u3002\u81EA\u52A8\u7EED\u8F6E\u548C\u6587\u4EF6\u6570\u91CF\u4E0D\u80FD\u8BC1\u660E\u7528\u6237\u786E\u8BA4\u6216\u9636\u6BB5\u987A\u5E8F\u3002");
   writeFileSync3(outFile, lines.join("\n") + "\n");
   return outFile;
 }
@@ -1711,7 +1863,15 @@ var RUNS_DIR = join6(repoRoot, "benchmarks", "runs");
 var RESULTS_DIR = join6(repoRoot, "benchmarks", "results");
 function arg(name, fallback) {
   const i = process.argv.indexOf(`--${name}`);
-  return i >= 0 ? process.argv[i + 1] : fallback;
+  if (i < 0) return fallback;
+  const value = process.argv[i + 1];
+  if (!value || value.startsWith("--")) fail(`--${name} \u7F3A\u5C11\u53C2\u6570\u503C`);
+  return value;
+}
+function runStamp(fallback = "") {
+  const stamp = arg("stamp", fallback);
+  if (!stamp || stamp === "." || stamp === ".." || /[\\/]/.test(stamp)) fail("\u9700\u8981\u6709\u6548\u7684 --stamp <\u6279\u6B21\u540D>");
+  return stamp;
 }
 function fail(msg) {
   console.error(msg);
@@ -1774,10 +1934,10 @@ function selftest() {
 }
 function eachCellDir(stamp, cb) {
   const root = join6(RUNS_DIR, stamp);
-  if (!existsSync3(root)) fail(`\u4E0D\u5B58\u5728 ${root}`);
-  for (const task of readdirSync2(root, { withFileTypes: true })) {
+  if (!existsSync5(root)) fail(`\u4E0D\u5B58\u5728 ${root}`);
+  for (const task of readdirSync3(root, { withFileTypes: true })) {
     if (!task.isDirectory()) continue;
-    for (const cell of readdirSync2(join6(root, task.name), { withFileTypes: true })) {
+    for (const cell of readdirSync3(join6(root, task.name), { withFileTypes: true })) {
       if (!cell.isDirectory()) continue;
       cb(task.name, join6(root, task.name, cell.name));
     }
@@ -1787,8 +1947,12 @@ function loadResults(stamp) {
   const results = [];
   eachCellDir(stamp, (taskId, cellDir) => {
     const file = join6(cellDir, "result.json");
-    if (existsSync3(file)) results.push(JSON.parse(readFileSync3(file, "utf8")));
+    if (!existsSync5(file)) fail(`\u6279\u6B21\u4E0D\u5B8C\u6574\uFF0C\u7F3A\u5C11 ${file}`);
+    const result = JSON.parse(readFileSync4(file, "utf8"));
+    if (result.task !== taskId || !["ok", "error", "timeout"].includes(result.status)) fail(`\u65E0\u6548\u57FA\u51C6\u7ED3\u679C ${file}`);
+    results.push(result);
   });
+  if (!results.length) fail(`\u6279\u6B21 ${stamp} \u6CA1\u6709\u53EF\u62A5\u544A\u7684\u6570\u636E`);
   return results;
 }
 async function main() {
@@ -1796,7 +1960,9 @@ async function main() {
   if (mode === "--selftest") return selftest();
   if (mode === "--dry") {
     const task = findTask(arg("task", ""));
-    const arm = ARMS[arg("arm", "baseline")] ?? fail(`\u672A\u77E5\u81C2\uFF1A${arg("arm", "baseline")}`);
+    const armId = arg("arm", "baseline");
+    if (!Object.hasOwn(ARMS, armId)) fail(`\u672A\u77E5\u81C2 ${armId}`);
+    const arm = ARMS[armId];
     const model = arg("model");
     const dir = mkdtempSync2(join6(tmpdir2(), "flowneo-dry-"));
     const seedSha = prepareWorkspace(task, dir);
@@ -1809,35 +1975,64 @@ async function main() {
     return;
   }
   if (mode === "--report") {
-    const stamp = arg("stamp", "");
+    const stamp = runStamp();
     const out = writeReport(stamp, loadResults(stamp), join6(RUNS_DIR, stamp), RESULTS_DIR);
     return console.log("\u62A5\u544A\u5DF2\u751F\u6210\uFF1A", out);
   }
   if (mode === "--rescore") {
-    const stamp = arg("stamp", "");
+    const stamp = runStamp();
     let n = 0;
+    let skipped = 0;
     eachCellDir(stamp, (taskId, cellDir) => {
-      rescoreCell(findTask(taskId), cellDir);
-      n++;
+      const result = rescoreCell(findTask(taskId), cellDir);
+      if (result.status === "ok") n++;
+      else skipped++;
     });
-    console.log(`rescore \u5B8C\u6210\uFF1A${n} \u683C\uFF08\u672A\u8C03 API\uFF09`);
+    console.log(`rescore \u91CD\u7B97 ${n} \u683C\uFF0C\u4FDD\u7559\u5931\u8D25\u8BB0\u5F55 ${skipped} \u683C\uFF08\u672A\u8C03 API\uFF09`);
     return;
   }
   if (mode === "--run") {
-    const stamp = arg("stamp", (/* @__PURE__ */ new Date()).toISOString().slice(0, 10));
-    const taskIds = (arg("tasks", TASKS.map((t) => t.id).join(",")) ?? "").split(",").filter(Boolean);
-    const armIds = (arg("arms", "baseline,flowneo,verbal") ?? "").split(",").filter(Boolean);
+    const seen = /* @__PURE__ */ new Set();
+    for (let i = 3; i < process.argv.length; i += 2) {
+      const option = process.argv[i];
+      if (!["--stamp", "--tasks", "--arms", "--runs", "--workers", "--timeout-min", "--model"].includes(option) || seen.has(option)) fail(`\u672A\u77E5\u6216\u91CD\u590D\u53C2\u6570 ${option}`);
+      seen.add(option);
+    }
+    const stamp = runStamp((/* @__PURE__ */ new Date()).toISOString().slice(0, 10));
+    const taskIds = new Set(arg("tasks", TASKS.map((t) => t.id).join(",")).split(","));
+    const armIds = new Set(arg("arms", "baseline,flowneo,verbal").split(","));
+    for (const id of taskIds) findTask(id);
+    for (const id of armIds) if (!Object.hasOwn(ARMS, id)) fail(`\u672A\u77E5\u81C2 ${id}`);
     const runs = Number(arg("runs", "3"));
     const workers = Number(arg("workers", "4"));
     const timeoutMs = Number(arg("timeout-min", "15")) * 6e4;
     const model = arg("model");
+    if (!Number.isSafeInteger(runs) || runs < 1 || !Number.isSafeInteger(workers) || workers < 1) {
+      fail("--runs \u548C --workers \u5FC5\u987B\u4E3A\u6B63\u6574\u6570");
+    }
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647) fail("--timeout-min \u8D85\u51FA\u6709\u6548\u8303\u56F4");
+    if (existsSync5(join6(RUNS_DIR, stamp))) {
+      eachCellDir(stamp, (task, dir) => {
+        if (!existsSync5(join6(dir, "result.json")) || !existsSync5(join6(dir, "meta.json"))) {
+          fail(`\u6279\u6B21\u4E2D\u5B58\u5728\u672A\u5B8C\u6210\u7684\u8BB0\u5F55 ${dir}\uFF0C\u8BF7\u4F7F\u7528\u65B0\u7684 --stamp`);
+        }
+        const meta = JSON.parse(readFileSync4(join6(dir, "meta.json"), "utf8"));
+        if (meta.model !== model) {
+          fail("\u672C\u6279\u6B21\u7684 --model \u4E0D\u4E00\u81F4\uFF0C\u8BF7\u4F7F\u7528\u65B0\u7684 --stamp");
+        }
+        if (meta.version !== version || meta.task !== task || meta.taskRevision !== taskRevision(findTask(task))) {
+          fail("\u57FA\u51C6\u7248\u672C\u6216\u4EFB\u52A1\u5B9A\u4E49\u5DF2\u53D8\u66F4\uFF0C\u8BF7\u4F7F\u7528\u65B0\u7684 --stamp");
+        }
+      });
+    }
+    selftest();
     const cells = [];
     for (const taskId of taskIds) for (const armId of armIds) for (let i = 1; i <= runs; i++) cells.push({ taskId, armId, runIdx: i });
     console.log(`\u8FD0\u884C ${cells.length} \u683C\uFF08workers=${workers}\uFF0Ctimeout=${timeoutMs / 6e4}min${model ? `\uFF0Cmodel=${model}` : ""}\uFF09\u2192 benchmarks/runs/${stamp}/`);
     let done = 0;
     await runPool(cells, workers, async ({ taskId, armId, runIdx }) => {
       const cellDir = join6(RUNS_DIR, stamp, taskId, `${armId}-${runIdx}`);
-      if (existsSync3(join6(cellDir, "result.json"))) {
+      if (existsSync5(join6(cellDir, "result.json"))) {
         done++;
         return console.log(`[\u8DF3\u8FC7\u5DF2\u5B58\u5728] ${taskId}/${armId}-${runIdx}`);
       }
@@ -1849,8 +2044,12 @@ async function main() {
     const results = loadResults(stamp);
     const out = writeReport(stamp, results, join6(RUNS_DIR, stamp), RESULTS_DIR);
     console.log(`\u5B8C\u6210\uFF1Aok ${results.filter((r) => r.status === "ok").length} / \u5171 ${results.length}\uFF0C\u62A5\u544A\uFF1A${out}`);
+    if (results.some((r) => r.status !== "ok")) process.exitCode = 1;
     return;
   }
   fail("\u7528\u6CD5\uFF1Abench --selftest | --dry --task <id> --arm <id> | --run [--tasks][--arms][--runs][--workers][--timeout-min][--stamp] | --rescore --stamp <s> | --report --stamp <s>");
 }
-void main();
+main().catch((error) => {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exitCode = 1;
+});

@@ -9,9 +9,12 @@ const args = process.argv.slice(3)
 const pluginRoot = fileURLToPath(new URL('../', import.meta.url))
 
 function parseOpts(): InitOpts {
-  const target = args.includes('--claude') ? 'claude' : args.includes('--codex') ? 'codex' : 'all'
-  const scope = args.includes('--user') ? 'user' : 'project'
-  return { target, scope } as InitOpts
+  const targets = new Set(args.filter((arg) => ['--claude', '--codex', '--all'].includes(arg)))
+  const unknown = args.find((arg) => !targets.has(arg) && arg !== '--project')
+  if (unknown !== undefined) throw new Error(`不支持参数 ${JSON.stringify(unknown)}，仅支持项目级 --project 安装与卸载`)
+  if (targets.size > 1) throw new Error('请只选择 --claude、--codex、--all 之一')
+  const target = targets.has('--claude') ? 'claude' : targets.has('--codex') ? 'codex' : 'all'
+  return { target, scope: 'project' }
 }
 
 if (command === 'lint') {
@@ -30,17 +33,17 @@ if (command === 'lint') {
   }
   console.log('flowneo lint 通过')
 } else if (command === 'init' || command === 'remove') {
-  const opts = parseOpts()
-  if (opts.scope === 'user') {
-    console.log('提示：user 级安装将在后续版本支持，本次按 project 级执行')
+  try {
+    const opts = parseOpts()
+    const done = command === 'init' ? init(opts, process.cwd(), pluginRoot) : remove(opts, process.cwd())
+    console.log(`flowneo ${command} 完成（target=${opts.target}，scope=${opts.scope}）`)
+    for (const d of done) console.log(` - ${d}`)
+  } catch (error) {
+    console.error(`flowneo ${command} 失败，${error instanceof Error ? error.message : String(error)}`)
+    process.exitCode = 1
   }
-  const done = command === 'init' ? init(opts, process.cwd(), pluginRoot) : remove(opts, process.cwd())
-  // 输出实际生效的 scope：--user 目前按 project 执行，不能误报 scope=user
-  const effectiveScope = opts.scope === 'user' ? 'project（--user 按实际生效值输出）' : opts.scope
-  console.log(`flowneo ${command} 完成（target=${opts.target}，scope=${effectiveScope}）：`)
-  for (const d of done) console.log(` - ${d}`)
 } else {
-  console.error('用法：flowneo <lint | init | remove> [--claude|--codex|--all] [--project|--user]')
+  console.error('用法：flowneo <lint | init | remove> [--claude|--codex|--all] [--project]')
   console.error('  lint               校验技能、Router 与 AGENTS 同步')
   console.error('  init               安装 FlowNeo 到当前项目（默认 --all --project）')
   console.error('  remove             从当前项目安全卸载（保留用户自有技能/hooks/AGENTS 内容）')

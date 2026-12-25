@@ -11,9 +11,9 @@
 
 | AI 编码的日常 | FlowNeo 的回答 |
 |---|---|
-| 需求没说清就开写，返工到天亮 | **设计确认门禁**：02 方案落盘后停等你确认，逐条问题清单亮出，确认记录落痕后才进编码 |
+| 需求没说清就开写，返工到天亮 | **设计确认**。技能要求 02 方案落盘后列出问题、等待确认并记录结论。当前 Hook 只作提醒，无法阻止提前编码 |
 | 「它刚才改了什么？」 | **五阶段工件**：需求 / 设计 / 编码记录 / 审查报告 / 归档总结全程落痕，`.flow-neo/history/` 永不覆盖 |
-| 小改一行也要走全流程 | **信号导向分流**：轻任务零文档零开销，重任务自动全流程，拿不准判重（A/B 实测重任务遵循度 30/30 满配） |
+| 小改一行也要走全流程 | **按需求信号分流**。轻任务可跳过文档，重任务按五阶段处理。会话提醒仍有少量开销 |
 | 多个任务改着改着串了 | **会话级绑定**：多任务并行互不干扰，`任务列表` / `继续 <名称>` 断点续作 |
 | 工作流插件只会讲故事 | **可复现基准**：三臂对照 + 隐藏检查点 + good/bad 参照评分，报告含证伪结论（详见下文数据） |
 
@@ -34,6 +34,12 @@ npm 方式（推荐）：
 npx flowneo init --all --project    # 或 --claude / --codex 单端安装
 npx flowneo remove --all --project  # 安全卸载
 ```
+
+项目级安装需要 Node.js 18 或更高版本。支持 `--claude`、`--codex`、`--all` 三选一，默认安装两端。传入 `--user`、未知参数或多个目标会直接退出。
+
+- `init` 先检查两端目标。遇到损坏的 Claude 设置、文件冲突或路径链接会说明位置并停止。项目 Hook 在自己的目录声明 ESM，兼容无 `package.json`、CommonJS 与 ESM 项目。
+- 保留 `.flow-neo/install/` 下的安装清单。卸载按清单和内容摘要清理文件，保留改过的文件、其他技能、混合 Hook 中的其他命令、项目配置与任务历史。
+- 从旧版升级时先用新版本执行一次 `init`。可识别 npm 已发布的 v0.4.0、v0.4.1、v0.5.0、v0.6.0、v0.7.2、v0.7.3 和本地 v0.8.0 安装。旧版文件和注册信息完整匹配时会建立清单。若缺少清单，直接 `remove` 会跳过该端。遇到自定义文件冲突时先核对差异，避免丢失本地改动。
 
 Claude Code marketplace：
 
@@ -116,12 +122,12 @@ $flowneo-multi-agent-discussion 管理员切换租户后，登录续期应该保
 
 | 结论 | 数据 |
 |---|---|
-| 流程遵循度（A/B 验证） | 信号导向分流后，重任务五阶段工件 **30/30 满配**（改造前均值 3.60/6、0 值格 12） |
-| 交付质量 | 三臂持平（baseline / flowneo / 一句话排伪，修订口径 93.5% 逐字相同）——**不宣称质量提升** |
-| 档位无关 | GLM-5.3 与 5.3-Flash 裸跑仅差 1pp；「弱模型护栏」假设经检验证伪 |
-| 代价 | 重任务成本 +43%（$1.26→$1.80/格）——用确定性成本换全程可追溯 |
+| 工件文件数 | 调整分流后，30/30 格重任务有六份文件。其中 15 格首段已有业务 JS 写入，文件齐全无法证明已获确认 |
+| 检查点命中 | 首轮三组各命中 202/216（93.5%）。分流调整后重任务命中 187/192，期间也修改了缓存任务说明 |
+| GLM-5.3 成本 | 重任务均价相对旧分流增加 43.3%（$1.25749 → $1.80205）。首轮轻任务相对基线增加 10.1% |
+| GLM-5.3-Flash | 重任务命中从 176/192 到 178/192，均价从 $0.40558 到 $1.95835，约为同批基线的 4.83 倍 |
 
-报告：[首轮 117 格](./benchmarks/results/2026-11-20-bench.md) · [分流 A/B](./benchmarks/results/2026-11-20-router-ab.md) · [护栏证伪](./benchmarks/results/2026-11-20-flash-guardrail.md)；复现：`npm run bench -- --selftest|--run`（见 [benchmarks/README](./benchmarks/README.md)）。
+详见[首轮 117 格](./benchmarks/results/2026-11-20-bench.md)、[分流对照](./benchmarks/results/2026-11-20-router-ab.md)、[Flash 对照](./benchmarks/results/2026-11-20-flash-guardrail.md)和[复现说明](./benchmarks/README.md)。成本为 CLI 上报的估算值。以上是历史会话数据，v0.8.1 校正了统计口径。
 
 ## 与 Superpowers 的差异
 
@@ -161,9 +167,13 @@ $flowneo-multi-agent-discussion 管理员切换租户后，登录续期应该保
 ## 工程自检（贡献者）
 
 ```bash
-npx flowneo lint                        # 插件结构 / Router token ≤1500 / 双端同步 / manifest 版本与 URI 一致性
+npm run typecheck                       # 插件、基准程序和测试
+npm test                                # 离线回归
+npm run lint                            # 插件结构、Router 上限、双端同步、manifest URI
+npm run bump-version -- --check          # 五处版本一致性
+npm run test:package                    # 离线打包、安装、执行 Hook、卸载与基准 CLI 验收
 npm run bench -- --selftest             # 基准评分器参照自检（good 必过 / bad 必抓，无 API 消耗）
-npm run bench -- --run --stamp <日期>   # 完整基准矩阵（见 benchmarks/README.md）
+npm run bench -- --run --stamp my-run   # 调用真实模型，会产生费用，详见 benchmarks/README.md
 ```
 
 ## 许可证

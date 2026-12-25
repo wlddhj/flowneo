@@ -1,21 +1,33 @@
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { version } from '../../package.json'
 import { ARMS, repoRoot } from './arms.ts'
 import { TASKS, findTask } from './tasks/index.ts'
 import { REFS } from './refs.ts'
 import { runChecks } from './score.ts'
 import { buildClaudeArgs, buildEnv, prepareWorkspace } from './isolate.ts'
-import { runCell, runPool, rescoreCell } from './runner.ts'
+import { runCell, runPool, rescoreCell, taskRevision } from './runner.ts'
 import { writeReport } from './report.ts'
 import type { CellResult } from './types.ts'
 
 const RUNS_DIR = join(repoRoot, 'benchmarks', 'runs')
 const RESULTS_DIR = join(repoRoot, 'benchmarks', 'results')
 
+function arg(name: string, fallback: string): string
+function arg(name: string): string | undefined
 function arg(name: string, fallback?: string): string | undefined {
   const i = process.argv.indexOf(`--${name}`)
-  return i >= 0 ? process.argv[i + 1] : fallback
+  if (i < 0) return fallback
+  const value = process.argv[i + 1]
+  if (!value || value.startsWith('--')) fail(`--${name} 缺少参数值`)
+  return value
+}
+
+function runStamp(fallback = ''): string {
+  const stamp = arg('stamp', fallback)
+  if (!stamp || stamp === '.' || stamp === '..' || /[\\/]/.test(stamp)) fail('需要有效的 --stamp <批次名>')
+  return stamp
 }
 
 function fail(msg: string): never {
@@ -100,8 +112,12 @@ function loadResults(stamp: string): CellResult[] {
   const results: CellResult[] = []
   eachCellDir(stamp, (taskId, cellDir) => {
     const file = join(cellDir, 'result.json')
-    if (existsSync(file)) results.push(JSON.parse(readFileSync(file, 'utf8')))
+    if (!existsSync(file)) fail(`批次不完整，缺少 ${file}`)
+    const result: CellResult = JSON.parse(readFileSync(file, 'utf8'))
+    if (result.task !== taskId || !['ok', 'error', 'timeout'].includes(result.status)) fail(`无效基准结果 ${file}`)
+    results.push(result)
   })
+  if (!results.length) fail(`批次 ${stamp} 没有可报告的数据`)
   return results
 }
 
@@ -109,8 +125,10 @@ async function main(): Promise<void> {
   const mode = process.argv[2]
   if (mode === '--selftest') return selftest()
   if (mode === '--dry') {
-    const task = findTask(arg('task', '')!)
-    const arm = ARMS[arg('arm', 'baseline')!] ?? fail(`未知臂：${arg('arm', 'baseline')}`)
+    const task = findTask(arg('task', ''))
+    const armId = arg('arm', 'baseline')
+    if (!Object.hasOwn(ARMS, armId)) fail(`未知臂 ${armId}`)
+    const arm = ARMS[armId]
     const model = arg('model')
     const dir = mkdtempSync(join(tmpdir(), 'flowneo-dry-'))
     const seedSha = prepareWorkspace(task, dir)
@@ -123,28 +141,59 @@ async function main(): Promise<void> {
     return
   }
   if (mode === '--report') {
-    const stamp = arg('stamp', '')!
+    const stamp = runStamp()
     const out = writeReport(stamp, loadResults(stamp), join(RUNS_DIR, stamp), RESULTS_DIR)
     return console.log('报告已生成：', out)
   }
   if (mode === '--rescore') {
-    const stamp = arg('stamp', '')!
+    const stamp = runStamp()
     let n = 0
+    let skipped = 0
     eachCellDir(stamp, (taskId, cellDir) => {
-      rescoreCell(findTask(taskId), cellDir)
-      n++
+      const result = rescoreCell(findTask(taskId), cellDir)
+      if (result.status === 'ok') n++
+      else skipped++
     })
-    console.log(`rescore 完成：${n} 格（未调 API）`)
+    console.log(`rescore 重算 ${n} 格，保留失败记录 ${skipped} 格（未调 API）`)
     return
   }
   if (mode === '--run') {
-    const stamp = arg('stamp', new Date().toISOString().slice(0, 10))
-    const taskIds = (arg('tasks', TASKS.map((t) => t.id).join(',')) ?? '').split(',').filter(Boolean)
-    const armIds = (arg('arms', 'baseline,flowneo,verbal') ?? '').split(',').filter(Boolean)
+    // 避免参数拼写错误（如 --task）意外触发整批付费会话。
+    const seen = new Set<string>()
+    for (let i = 3; i < process.argv.length; i += 2) {
+      const option = process.argv[i]
+      if (!['--stamp', '--tasks', '--arms', '--runs', '--workers', '--timeout-min', '--model'].includes(option)
+        || seen.has(option)) fail(`未知或重复参数 ${option}`)
+      seen.add(option)
+    }
+    const stamp = runStamp(new Date().toISOString().slice(0, 10))
+    const taskIds = new Set(arg('tasks', TASKS.map((t) => t.id).join(',')).split(','))
+    const armIds = new Set(arg('arms', 'baseline,flowneo,verbal').split(','))
+    for (const id of taskIds) findTask(id)
+    for (const id of armIds) if (!Object.hasOwn(ARMS, id)) fail(`未知臂 ${id}`)
     const runs = Number(arg('runs', '3'))
     const workers = Number(arg('workers', '4'))
     const timeoutMs = Number(arg('timeout-min', '15')) * 60_000
     const model = arg('model')
+    if (!Number.isSafeInteger(runs) || runs < 1 || !Number.isSafeInteger(workers) || workers < 1) {
+      fail('--runs 和 --workers 必须为正整数')
+    }
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) fail('--timeout-min 超出有效范围')
+    if (existsSync(join(RUNS_DIR, stamp))) {
+      eachCellDir(stamp, (task, dir) => {
+        if (!existsSync(join(dir, 'result.json')) || !existsSync(join(dir, 'meta.json'))) {
+          fail(`批次中存在未完成的记录 ${dir}，请使用新的 --stamp`)
+        }
+        const meta = JSON.parse(readFileSync(join(dir, 'meta.json'), 'utf8'))
+        if (meta.model !== model) {
+          fail('本批次的 --model 不一致，请使用新的 --stamp')
+        }
+        if (meta.version !== version || meta.task !== task || meta.taskRevision !== taskRevision(findTask(task))) {
+          fail('基准版本或任务定义已变更，请使用新的 --stamp')
+        }
+      })
+    }
+    selftest()
     const cells: Array<{ taskId: string; armId: string; runIdx: number }> = []
     for (const taskId of taskIds) for (const armId of armIds) for (let i = 1; i <= runs; i++) cells.push({ taskId, armId, runIdx: i })
     console.log(`运行 ${cells.length} 格（workers=${workers}，timeout=${timeoutMs / 60000}min${model ? `，model=${model}` : ''}）→ benchmarks/runs/${stamp}/`)
@@ -163,9 +212,13 @@ async function main(): Promise<void> {
     const results = loadResults(stamp)
     const out = writeReport(stamp, results, join(RUNS_DIR, stamp), RESULTS_DIR)
     console.log(`完成：ok ${results.filter((r) => r.status === 'ok').length} / 共 ${results.length}，报告：${out}`)
+    if (results.some((r) => r.status !== 'ok')) process.exitCode = 1
     return
   }
   fail('用法：bench --selftest | --dry --task <id> --arm <id> | --run [--tasks][--arms][--runs][--workers][--timeout-min][--stamp] | --rescore --stamp <s> | --report --stamp <s>')
 }
 
-void main()
+main().catch((error) => {
+  console.error(error instanceof Error ? error.message : String(error))
+  process.exitCode = 1
+})
