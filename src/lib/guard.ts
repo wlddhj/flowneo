@@ -5,8 +5,9 @@ import { randomUUID } from 'node:crypto'
 import { register, locate, receive, unassigned, alreadyUnassigned } from './observations.ts'
 export type { Observation } from './observations.ts'
 import { contains, files, overlaps, projectPath } from './design.ts'
-import { conflict, refresh, writable } from './engine.ts'
-import { readBinding } from './tasks.ts'
+import { claims, stopping } from './claims.ts'
+import { refresh, writable } from './engine.ts'
+import { readBinding, touchBinding } from './tasks.ts'
 import { done, requireFlow, stageOf, type Workflow } from './workflow.ts'
 import {
   projectLock,
@@ -205,7 +206,7 @@ function check(cwd: string, w: Workflow, sid: string, op: Operation, tool: strin
   requireFlow(matches(cwd, w, sid), 'BINDING_CONFLICT')
   const active = JSON.parse(read(cwd, guardPath(sid)) ?? '{}')
   requireFlow(!active.conflict, 'GUARD_UNAVAILABLE 检测到多个写前入口')
-  requireFlow(!w.holds.length && !done(w), 'PAUSED ' + w.state)
+  requireFlow(!stopping(cwd, w) && !w.holds.length && !done(w), 'PAUSED ' + w.state)
   checkedConfig(cwd)
   const n = stageOf(w)
   const artifact = taskRoot(w.slug) + '/' + files[n - 1]
@@ -222,7 +223,7 @@ function check(cwd: string, w: Workflow, sid: string, op: Operation, tool: strin
     return
   }
   requireFlow(
-    op.paths.every((p) => !/^\.flow-neo\//i.test(p) && contains(w.design!.scope, p)) && !conflict(cwd, w, op.paths),
+    op.paths.every((p) => !/^\.flow-neo\//i.test(p) && contains(w.design!.scope, p)),
     'OUT_OF_SCOPE 补丁含范围外文件',
   )
 }
@@ -235,6 +236,9 @@ function unbound(cwd: string, sid: string | null, op: Operation) {
       if (String(e).includes('MIGRATION_REQUIRED')) continue
       throw e
     }
+    const held = claims(cwd, w)
+    requireFlow(!held.unknown, 'CLAIM_UNKNOWN ' + slug)
+    if (overlaps(held.paths, op.paths)) throw Error('BINDING_CONFLICT ' + slug)
     if (done(w)) continue
     if (
       !sid &&
@@ -277,17 +281,19 @@ export function preTool(cwd: string, sid: string | null, input: ToolInput, entry
       return 'FLOWNEO_PROBE 已拒绝探测写入'
     }
     if (!slug || !sid) {
-      unbound(cwd, sid, op)
+      projectLock(cwd, () => unbound(cwd, sid, op))
       return
     }
     return projectLock(cwd, () =>
       taskLock(cwd, slug, () => {
         const w = load(cwd, slug)
+        touchBinding(cwd, w, sid)
         if (done(w)) return 'PAUSED ' + w.state
         refresh(cwd, w)
         let reason: string | undefined
         try {
           check(cwd, w, sid, op, input.tool_name ?? '')
+          requireFlow(!stopping(cwd, w), 'PAUSED 待处理停止请求')
           if (
             w.policy.guard === 'required' &&
             op.kind === 'write' &&
@@ -329,6 +335,7 @@ export function postTool(cwd: string, sid: string | null, input: ToolInput) {
     if (read(cwd, root + '/workflow.json') === undefined) return
     return taskLock(cwd, slug, () => {
       const w = load(cwd, slug, root)
+      if (root === taskRoot(slug)) touchBinding(cwd, w, sid)
       if (found) requireFlow(found.owner.taskId === w.taskId, 'RECOVERY_REQUIRED 原任务不存在')
       if (!found) {
         const current = taskRoot(slug) + '/' + files[stageOf(w) - 1]

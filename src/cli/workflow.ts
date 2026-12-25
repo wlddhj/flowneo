@@ -2,6 +2,7 @@ import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { randomUUID } from 'node:crypto'
+import { reviewView } from '../lib/review-view.ts'
 import { diagnose } from '../lib/diagnostics.ts'
 import { guardPath, resetProbe, verifyGuard } from '../lib/guard.ts'
 import { listTasks } from '../lib/tasks.ts'
@@ -9,7 +10,8 @@ import { code, parseIntent, type Intent } from '../lib/approval.ts'
 import { command, execute, inspect, refresh, reconciliation } from '../lib/engine.ts'
 import { archive } from '../lib/archive.ts'
 import { migrate } from '../lib/migrate.ts'
-import { files, revisionDir } from '../lib/design.ts'
+import { revision } from '../lib/design.ts'
+import { receiptDir } from '../lib/observations.ts'
 import { create, hash, json, load, matches, pastTasks, read, taskLock } from '../lib/workflow-store.ts'
 import { actions, requireFlow, type Action, type Workflow } from '../lib/workflow.ts'
 
@@ -31,16 +33,6 @@ const commands: Record<string, Action> = {
   'archive keep': 'keep',
   'archive move': 'move',
 }
-function revision(cwd: string, w: Workflow, n: number) {
-  requireFlow(Number.isInteger(n) && n > 0 && n <= w.revision, 'INVALID_REVISION')
-  const dir = revisionDir(w, n)
-  return {
-    revision: n,
-    need: read(cwd, dir + '/' + files[0]),
-    plan: read(cwd, dir + '/' + files[1]),
-    manifest: JSON.parse(read(cwd, dir + '/manifest.json')!),
-  }
-}
 function difference(before: string, after: string) {
   const a = before.split('\n'),
     b = after.split('\n')
@@ -60,6 +52,7 @@ async function ask(cwd: string, w: Workflow, action: Action): Promise<Intent> {
     process.stderr.write(json({ cwd, ...inspect(cwd, w), digest: w.design?.digest, scope: w.design?.scope }))
     if (action === 'reconcile') {
       const preview = reconciliation(cwd, w)
+      process.stderr.write('请先确认原操作已经停止，不会再次写入。若无法确认，请退出并保留路径保护。\n')
       process.stderr.write(json(preview))
       requireFlow(
         (await rl.question('核对现场后仍保留未知记录，不批准、不启动、不归档。请输入 核对 ' + id + '\n')) ===
@@ -108,6 +101,10 @@ export async function runWorkflow(cwd: string, group: string, args: string[]) {
     requireFlow(
       !flags.has(arg) &&
         [
+          '--group',
+          '--limit',
+          '--cursor',
+          '--run-id',
           '--session',
           '--seq',
           '--id',
@@ -130,11 +127,32 @@ export async function runWorkflow(cwd: string, group: string, args: string[]) {
   const [verb, slug] = rest
   const session = flags.get('--session') ?? null
   const key = group + ' ' + verb
+  if (key === 'review inspect') {
+    requireFlow(
+      slug &&
+        rest.length === 2 &&
+        [...flags.keys()].every((f) => ['--limit', '--cursor', '--run-id', '--session'].includes(f)),
+      'INVALID_ARGUMENT review inspect',
+    )
+    return reviewView(cwd, slug, session, flags)
+  }
+  requireFlow(
+    !flags.has('--limit') &&
+      !flags.has('--cursor') &&
+      !flags.has('--run-id') &&
+      (!flags.has('--group') || key === 'task list'),
+    'INVALID_ARGUMENT',
+  )
   if (group === 'doctor') {
     requireFlow(
       !rest.length && (!flags.has('--repair-summary') || (flags.has('--task') && !flags.has('--verify-tool'))),
       'INVALID_ARGUMENT doctor',
     )
+    if (flags.has('--revision'))
+      requireFlow(
+        flags.has('--task') && !flags.has('--repair-summary') && !flags.has('--verify-tool'),
+        'INVALID_ARGUMENT --revision',
+      )
     if (flags.has('--verify-tool')) {
       requireFlow(session && process.stdin.isTTY && process.stderr.isTTY, 'INTERACTIVE_REQUIRED')
       const rl = createInterface({ input: process.stdin, output: process.stderr })
@@ -165,13 +183,27 @@ export async function runWorkflow(cwd: string, group: string, args: string[]) {
         rl.close()
       }
     }
-    return diagnose(cwd, session, flags.get('--task'), flags.has('--repair-summary'))
+    return diagnose(
+      cwd,
+      session,
+      flags.get('--task'),
+      flags.has('--repair-summary'),
+      flags.has('--revision') ? Number(flags.get('--revision')) : undefined,
+    )
   }
   requireFlow(
     !flags.has('--task') && !flags.has('--repair-summary') && !flags.has('--verify-tool'),
     'INVALID_ARGUMENT 仅 doctor 支持',
   )
-  if (key === 'task list') return listTasks(cwd)
+  if (key === 'task list') {
+    const group = flags.get('--group')
+    requireFlow(
+      rest.length === 1 &&
+        (!group || ['active', 'paused', 'closed', 'legacy', 'invalid', 'awaiting'].includes(group)),
+      'INVALID_ARGUMENT --group',
+    )
+    return listTasks(cwd).filter((t) => !group || t.group === group)
+  }
   requireFlow(slug && rest.length === 2, '用法 flowneo ' + group + ' <动作> <任务名或 slug> [--session ID]')
   if (key === 'task new') {
     const options = [...flags]
@@ -209,6 +241,9 @@ export async function runWorkflow(cwd: string, group: string, args: string[]) {
       to: current.revision,
       need: difference(old.need!, current.need!),
       plan: difference(old.plan ?? '', current.plan ?? ''),
+      decisions: { old: old.decisions, current: current.decisions },
+      integrity: { old: old.integrity, current: current.integrity },
+      carriedFrom: { old: old.carriedFrom, current: current.carriedFrom },
       old: old.manifest,
       current: current.manifest,
     }
@@ -224,6 +259,18 @@ export async function runWorkflow(cwd: string, group: string, args: string[]) {
     requireFlow(actions(w).includes(action), 'INVALID_TRANSITION ' + w.state)
   // 相同终端命令重试只读回执，不再要求输入已过期的核对编号，也不重放副作用。
   if (actionId && (action !== 'bind' || w.ownerSession !== session || matches(cwd, w, session))) {
+    if (w.state === 'cancelled' && action === 'reconcile') {
+      requireFlow(!w.log.some((e) => e.actionId === actionId), 'ACTION_CONFLICT')
+      const saved = read(cwd, receiptDir(w) + '/' + hash(actionId) + '.json')
+      if (saved) {
+        const receipt = JSON.parse(saved)
+        requireFlow(
+          receipt.taskId === w.taskId && receipt.actionId === actionId && receipt.command === cliFingerprint,
+          'ACTION_CONFLICT',
+        )
+        return inspect(cwd, w, session)
+      }
+    }
     const events = w.log.filter((e) => e.actionId === actionId)
     if (events.length && events[0].cliFingerprint) {
       requireFlow(events[0].cliFingerprint === cliFingerprint, 'ACTION_CONFLICT')

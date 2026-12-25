@@ -43,9 +43,10 @@ describe('listTasks', () => {
       mkdirSync(join(dir, '.flow-neo/tasks', slug), { recursive: true })
       writeFileSync(join(dir, '.flow-neo/tasks', slug, 'status.md'), `task: ${task}\nslug: ${slug}\nstage: ${stage}\n`)
     }
+    const legacy = { state: 'legacy', group: 'legacy', paused: false, needsAttention: true }
     expect(listTasks(dir)).toEqual([
-      { slug: 'a-task', task: '任务A', stage: '1' },
-      { slug: 'b-task', task: '任务B', stage: '2' },
+      { slug: 'a-task', task: '任务A', stage: '1', ...legacy },
+      { slug: 'b-task', task: '任务B', stage: '2', ...legacy },
     ])
   })
   it('tasks 目录不存在返回空数组', () => {

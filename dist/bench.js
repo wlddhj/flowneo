@@ -6,7 +6,7 @@ import { tmpdir as tmpdir2 } from "node:os";
 import { join as join8 } from "node:path";
 
 // package.json
-var version = "0.9.1";
+var version = "0.9.2";
 
 // benchmarks/src/arms.ts
 import { fileURLToPath } from "node:url";
@@ -1585,6 +1585,11 @@ function auditWorkflow(cwd, streams = []) {
           const reason = conflicts.get(id);
           unknown(reason);
           if (reason === "CONFLICTING_RESULT") counts.conflicts = (counts.conflicts ?? 0) + 1;
+          continue;
+        }
+        if (post?.reason === "RESULT_PATH_CONFLICT") {
+          unknown(post.reason);
+          counts.conflicts = (counts.conflicts ?? 0) + 1;
           continue;
         }
         if (pre?.event === "denied") {

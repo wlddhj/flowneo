@@ -103,6 +103,11 @@ export function auditWorkflow(cwd: string, streams: string[] = []): Audit {
           if (reason === 'CONFLICTING_RESULT') counts.conflicts = (counts.conflicts ?? 0) + 1
           continue
         }
+        if (post?.reason === 'RESULT_PATH_CONFLICT') {
+          unknown(post.reason)
+          counts.conflicts = (counts.conflicts ?? 0) + 1
+          continue
+        }
         if (pre?.event === 'denied') {
           if (!post || (post.event === 'failure' && sameCall(w.taskId, id, pre, post))) counts.denied++
           else unknown('UNMATCHED_RESULT')

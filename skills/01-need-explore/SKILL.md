@@ -21,7 +21,7 @@ NO REQUIREMENT LEFT AMBIGUOUS — CLARIFY OR MARK ASSUMPTION BEFORE PROCEEDING
 6. 按需**组织多 Agent 讨论**。用户明确要求多 Agent 讨论，或项目 `.flow-neo/config/plugin.config.json` 中 `stages.multiAgentDiscussion` 为布尔值 `true` 时，把上述目标、边界与验收标准交给 `flowneo-multi-agent-discussion`。用户要求跳过时不调用。已有同一任务、同一议题的讨论摘要就沿用，除非用户要求重议。
    - 由主 Agent 在本任务 01 末尾加可选章节「## 多 Agent 讨论」，记录实际参与者、通信方式、逐轮变化与依据、建议和未决问题。能力不足时按实际情况记录。未触发不写此节。
    - 未决问题留给设计阶段裁决。若跳过设计，影响需求边界或验收的分歧须在进入编码前交给用户裁决。讨论不扩大原任务范围。
-7. 将各项写到任务目录的 01-need-explore.md，验收每项用 A1、A2 等编号。档位单独写一行「档位：全量」或「档位：精简」。
+7. 将各项写到任务目录的 01-need-explore.md，验收每项在行首、列表项或表格首列定义唯一 A1、A2 等编号及具体内容。普通引用、注释和代码示例不算定义。完成 01 或免设计开工时校验。档位单独写一行「档位：全量」或「档位：精简」。
 8. 正常执行 task finish SLUG 进入 draft，调用 flowneo-design-plan。若用户要求先审阅、有阻塞分歧或不确定，始终选此路径。
 9. 仅 policy.designMode=waiver 且用户明确要求实施时，可在 01 末尾按设计技能格式写入文件范围和任务清单，questions 必须为空。展示范围和 requestId，请用户回复「开工 编号」。在状态进入 implementing 前停等，批准来源记作配置豁免。
 

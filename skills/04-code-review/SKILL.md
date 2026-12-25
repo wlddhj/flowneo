@@ -33,6 +33,10 @@ description: FlowNeo 阶段四代码审查。只读核验已完成的变更和�
 ## shortcut 收割
 - <本次变更中 flowneo-shortcut 清单与登记核对结论，或「无」>
 
+## 送审现场
+
+使用 review inspect SLUG --session ID --run-id RUN_ID 核对本轮、累计、移出范围及未知项。truncated 为真时用 --cursor 加 nextCursor 继续，现场变化后从头读取。旧记录 digest-only 只证明整体是否一致。不得据此猜测逐行变化。遇到占用或未结项先核对，matchesSubmission 为假时退回 03 重测。查询不刷新状态，通过时重新核验。
+
 ## 流转
 
 - 代码缺陷用 review return SLUG --to 3 --reason BUG-1。退回 03 修复后重新测试送审。设计问题用 --to 2，范围问题用 --to 1。

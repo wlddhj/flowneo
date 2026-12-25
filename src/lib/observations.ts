@@ -20,6 +20,8 @@ export interface Observation {
   reason?: string
   session?: string
   result?: string
+  reportedPath?: string
+  outcome?: string
 }
 interface Owner {
   taskId: string
@@ -134,28 +136,7 @@ export function locate(cwd: string, sid: string, id: string) {
   if (matches.length || owner) throw Error('RECOVERY_REQUIRED 调用归属无法确认')
 }
 
-function resultOf(cwd: string, res: unknown, tool: string, paths: string[]) {
-  // Codex 的补丁回调是文本。只接受明确退出码及与本次补丁一致的结果清单。
-  if (tool === 'apply_patch' && typeof res === 'string') {
-    const lines = res.trimEnd().split(/\r?\n/)
-    if (/^Exit code: -?[1-9]\d*$/.test(lines[0])) return 'failure'
-    if (
-      lines[0] !== 'Exit code: 0' ||
-      !/^Wall time: \d+(?:\.\d+)? seconds$/.test(lines[1]) ||
-      lines[2] !== 'Output:' ||
-      lines[3] !== 'Success. Updated the following files:'
-    )
-      return 'unknown'
-    const reported = lines.slice(4)
-    if (!reported.length || reported.some((s) => !/^[AMD] .+/.test(s))) return 'unknown'
-    try {
-      return hash(reported.map((s) => projectPath(cwd, s.slice(2), true)).sort()) === hash([...paths].sort())
-        ? 'success'
-        : 'unknown'
-    } catch {
-      return 'unknown'
-    }
-  }
+function objectOutcome(res: unknown, tool: string) {
   if (!res || typeof res !== 'object' || Array.isArray(res)) return 'unknown'
   const r = res as Record<string, unknown>
   if (
@@ -165,21 +146,65 @@ function resultOf(cwd: string, res: unknown, tool: string, paths: string[]) {
     (typeof r.exit_code === 'number' && r.exit_code !== 0)
   )
     return 'failure'
-  if (typeof r.filePath === 'string') {
-    try {
-      if (!paths.includes(projectPath(cwd, r.filePath, true))) return 'unknown'
-    } catch {
-      return 'unknown'
-    }
-  }
   if (r.success === true || r.is_error === false || r.exit_code === 0) return 'success'
   if (
     ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(tool) &&
-    typeof r.filePath === 'string' &&
+    (typeof r.filePath === 'string' || typeof r.file_path === 'string') &&
     (r.type === 'create' || r.type === 'update' || Array.isArray(r.structuredPatch))
   )
     return 'success'
   return 'unknown'
+}
+
+function classifyResult(cwd: string, input: ToolInput, op: Operation) {
+  const res = input.tool_response
+  let originalOutcome: 'success' | 'failure' | 'unknown' = objectOutcome(res, input.tool_name ?? '')
+  const raw: unknown[] = []
+  let patchList = false
+  if (input.tool_name === 'apply_patch' && typeof res === 'string') {
+    // 只把明确的补丁结果清单当作路径证据，不提取诊断文本里的任意字符串。
+    const lines = res.trimEnd().split(/\r?\n/)
+    const failed = /^Exit code: -?[1-9]\d*$/.test(lines[0])
+    if (failed) originalOutcome = 'failure'
+    if (
+      (failed || lines[0] === 'Exit code: 0') &&
+      /^Wall time: \d+(?:\.\d+)? seconds$/.test(lines[1]) &&
+      lines[2] === 'Output:' &&
+      lines[3] === 'Success. Updated the following files:' &&
+      lines.length > 4 &&
+      lines.slice(4).every((line) => /^[AMD] .+/.test(line))
+    ) {
+      patchList = true
+      for (const line of lines.slice(4)) raw.push(line.slice(2))
+      if (!failed) originalOutcome = 'success'
+    }
+  } else if (op.kind === 'write' && res && typeof res === 'object') {
+    if ('filePath' in res) raw.push(res.filePath)
+    if ('file_path' in res) raw.push(res.file_path)
+  }
+  const reported: string[] = []
+  let conflictPath = false
+  for (const value of raw) {
+    try {
+      if (typeof value !== 'string') throw Error('INVALID_PATH')
+      reported.push(projectPath(cwd, value, true))
+    } catch {
+      conflictPath = true
+    }
+  }
+  if (patchList) {
+    if (originalOutcome === 'failure' || hash([...reported].sort()) !== hash([...op.paths].sort()))
+      conflictPath = true
+  } else if (reported.some((path) => !op.paths.includes(path))) conflictPath = true
+  const outcome = conflictPath ? 'unknown' : originalOutcome
+  const result = hash([
+    input.tool_name,
+    op.kind,
+    op.paths,
+    outcome,
+    ...(conflictPath ? [reported, raw.length, originalOutcome] : []),
+  ])
+  return { outcome, originalOutcome, result, reported, conflictPath } as const
 }
 
 function anomaly(cwd: string, taskId: string, id: string, o: Observation, reason: string) {
@@ -192,13 +217,13 @@ function anomaly(cwd: string, taskId: string, id: string, o: Observation, reason
 export function unassigned(cwd: string, sid: string, input: ToolInput, op: Operation) {
   const id = hash(input.tool_use_id || randomUUID())
   const path = unmatchedPath(sid, id)
-  const result = hash([
-    input.tool_name,
-    op.kind,
-    op.paths,
-    resultOf(cwd, input.tool_response, input.tool_name ?? '', op.paths),
-  ])
-  const value = { tool: input.tool_name, paths: op.paths, at: new Date().toISOString(), result }
+  const { result, reported } = classifyResult(cwd, input, op)
+  const value = {
+    tool: input.tool_name,
+    paths: [...new Set([...op.paths, ...reported])],
+    at: new Date().toISOString(),
+    result,
+  }
   const existing = read(cwd, path)
   if (existing === undefined) put(cwd, path, json({ id, ...value, event: 'unknown' }))
   else {
@@ -242,7 +267,7 @@ export function receive(
   const prefix = root + '/observations/' + id
   const pre = item(cwd, prefix + '.pre.json')
   const post = item(cwd, prefix + '.post.json')
-  const outcome = resultOf(cwd, input.tool_response, input.tool_name ?? '', op.paths)
+  const { outcome, originalOutcome, result, reported, conflictPath } = classifyResult(cwd, input, op)
   const link = read(cwd, index(sid, id))
   const owner: Owner | undefined = link ? JSON.parse(link) : undefined
   const indexed =
@@ -264,7 +289,6 @@ export function receive(
       : paired && pre?.event === 'allowed' && op.kind === 'write'
         ? outcome
         : 'unknown'
-  const result = hash([input.tool_name, op.kind, op.paths, outcome])
   if (
     post &&
     (post.result === result ||
@@ -285,6 +309,15 @@ export function receive(
           : input.tool_response == null
             ? 'EMPTY_RESULT'
             : 'UNKNOWN_RESULT'
+  if (!paired || conflictPath) {
+    o.outcome = originalOutcome
+    o.paths = [...new Set([...(pre?.paths ?? []), ...o.paths])]
+  }
+  if (conflictPath) {
+    o.reason = 'RESULT_PATH_CONFLICT'
+    if (reported.length === 1) o.reportedPath = reported[0]
+    o.paths = [...new Set([...o.paths, ...reported])]
+  }
   if (pre) {
     o.revision = pre.revision
     o.requestId = pre.requestId
@@ -295,7 +328,7 @@ export function receive(
     done(w) ||
     root !== taskRoot(w.slug) ||
     (!!pre && (pre.runId !== w.execution?.runId || pre.bindingEpoch !== w.bindingEpoch))
-  const conflict = !!post || !paired || pre?.event !== 'allowed'
+  const conflict = conflictPath || !!post || !paired || pre?.event !== 'allowed'
   if (late || post) {
     if (!anomaly(cwd, w.taskId, id, o, post ? 'CONFLICTING_RESULT' : 'LATE_RESULT')) return
     if (late) return 'FlowNeo 旧批次结果已独立保留，请核对原任务。'
@@ -327,11 +360,27 @@ export function legacyIssue(w: Workflow) {
   if (starts.length > 1 || (starts.length === 1 && !w.execution) || (w.execution && !w.checks.baseline))
     return 'LEGACY_BASELINE_UNKNOWN 旧任务缺少跨轮或本轮的起始依据'
 }
+export function receiptDir(w: Workflow) {
+  return '.flow-neo/runtime/cancelled/' + w.taskId
+}
 export function pendingEvidence(cwd: string, w: Workflow): PendingItem[] {
   const list: PendingItem[] = []
+  const resolved = new Set<string>()
+  if (w.state === 'cancelled')
+    for (const file of names(cwd, receiptDir(w))) {
+      if (!file.endsWith('.json')) continue
+      const receipt = JSON.parse(read(cwd, receiptDir(w) + '/' + file)!)
+      requireFlow(
+        receipt.taskId === w.taskId &&
+          receipt.source === 'local_interactive' &&
+          file === hash(receipt.actionId) + '.json',
+        'INVALID_STATE 取消核对',
+      )
+      for (const fp of receipt.fingerprints) resolved.add(fp)
+    }
   function add(id: string, reason: string, paths: string[], data: unknown, source?: Observation) {
     const fingerprint = hash(data)
-    if (w.reconciled?.[id] !== fingerprint)
+    if (!resolved.has(fingerprint) && w.reconciled?.[id] !== fingerprint)
       list.push({ id, reason, paths, fingerprint, runId: source?.runId, revision: source?.revision })
   }
   const dir = directory(w)
@@ -350,7 +399,7 @@ export function pendingEvidence(cwd: string, w: Workflow): PendingItem[] {
     add(
       id,
       post ? (post.reason ?? 'UNKNOWN_RESULT') : 'MISSING_RESULT',
-      post?.paths ?? pre?.paths ?? [],
+      [...new Set([...(pre?.paths ?? []), ...(post?.paths ?? [])])],
       [pre, post],
       pre ?? post,
     )

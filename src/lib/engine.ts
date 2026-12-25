@@ -1,6 +1,16 @@
+import { acceptanceIds } from './schema.ts'
+import { touchBinding } from './tasks.ts'
 import { version } from '../../package.json'
 import { randomUUID } from 'node:crypto'
-import { legacyIssue, pendingEvidence, requireSettled } from './observations.ts'
+import {
+  drainStops,
+  occupation,
+  occupationReason,
+  protectedStage,
+  requireFree,
+  stopping as stopPending,
+} from './claims.ts'
+import { legacyIssue, pendingEvidence, requireSettled, receiptDir } from './observations.ts'
 import { archive } from './archive.ts'
 import { checkedConfig } from './config.ts'
 import {
@@ -29,7 +39,6 @@ import {
   artifact,
   drift,
   files,
-  overlaps,
   proof,
   submit,
   tree,
@@ -41,7 +50,8 @@ import {
   hash,
   load,
   matches,
-  names,
+  put,
+  json,
   projectLock,
   read,
   save,
@@ -71,19 +81,6 @@ export function coverage(cwd: string, sid: string | null) {
   if (info.protocol !== 1 || info.conflict || (info.version && info.version !== version)) return 'conflict'
   return info.version === version && info.probe && info.expires > Date.now() ? 'verified' : 'partial'
 }
-export function conflict(cwd: string, w: Workflow, ranges = w.design?.scope ?? []) {
-  for (const slug of names(cwd, '.flow-neo/tasks')) {
-    if (slug === w.slug) continue
-    let other
-    try {
-      other = load(cwd, slug)
-    } catch {
-      continue
-    }
-    if (other.state === 'implementing' && !other.holds.length && overlaps(ranges, other.design?.scope ?? []))
-      return slug
-  }
-}
 export function guardCheck(cwd: string, w: Workflow) {
   const g = coverage(cwd, w.ownerSession)
   requireFlow(g !== 'conflict' && (w.policy.guard !== 'required' || g === 'verified'), 'GUARD_UNAVAILABLE ' + g)
@@ -96,12 +93,12 @@ export function guardCheck(cwd: string, w: Workflow) {
   )
 }
 
-export function checkStart(cwd: string, w: Workflow) {
+export function checkStart(cwd: string, w: Workflow, acquiring = true) {
+  requireFlow(!stopPending(cwd, w), 'PAUSED 待处理停止请求')
   requireFlow(!w.holds.length && validDecision(w) && !drift(cwd, w), 'APPROVAL_REQUIRED')
   requireFlow(w.ownerSession && matches(cwd, w, w.ownerSession), 'BINDING_CONFLICT')
   guardCheck(cwd, w)
-  const owner = conflict(cwd, w)
-  requireFlow(!owner, 'OUT_OF_SCOPE 路径已被占用 ' + owner)
+  requireFree(cwd, w, acquiring)
 }
 function start(cwd: string, w: Workflow, op: Operation, evidence: Evidence, rework = false) {
   checkStart(cwd, w)
@@ -127,7 +124,7 @@ export function writable(cwd: string, w: Workflow, validated = false) {
       w.log[w.execution.startSeq - 1]?.runId === w.execution.runId,
     'START_REQUIRED ' + w.state,
   )
-  checkStart(cwd, w)
+  checkStart(cwd, w, false)
   if (validated) return
   if (w.batches?.length) changeSet(cwd, w)
   else tree(cwd, w.design!.scope)
@@ -159,23 +156,24 @@ function stopContext(cwd: string, w: Workflow, pendingPaths: string[] = []) {
 }
 export function reconciliation(cwd: string, w: Workflow) {
   const items = pendingEvidence(cwd, w)
-  const context = done(w)
-    ? {
-        runId: w.execution?.runId,
-        holds: w.holds,
-        sealed: {
-          execution: w.checks[3],
-          review: w.policy.reviewMode === 'waiver' ? 'waiver' : w.checks[4],
-          summary: w.checks[5],
-          delivery: w.checks.delivery,
-        },
-        directory: taskRoot(w.slug) + '/runs/' + w.execution?.runId,
-      }
-    : stopContext(
-        cwd,
-        w,
-        items.flatMap((item) => item.paths),
-      )
+  const context =
+    done(w) && w.state !== 'cancelled'
+      ? {
+          runId: w.execution?.runId,
+          holds: w.holds,
+          sealed: {
+            execution: w.checks[3],
+            review: w.policy.reviewMode === 'waiver' ? 'waiver' : w.checks[4],
+            summary: w.checks[5],
+            delivery: w.checks.delivery,
+          },
+          directory: taskRoot(w.slug) + '/runs/' + w.execution?.runId,
+        }
+      : stopContext(
+          cwd,
+          w,
+          items.flatMap((item) => item.paths),
+        )
   const digest = hash([w.taskId, w.seq, w.bindingEpoch, w.state, w.execution?.runId, w.holds, context, items])
   return { items, context, digest }
 }
@@ -228,18 +226,33 @@ function rememberRun(cwd: string, w: Workflow) {
 
 export function inspect(cwd: string, w: Workflow, viewer: string | null = w.ownerSession) {
   const blockers = [...w.holds]
+  if (!done(w) && stopPending(cwd, w)) blockers.push('STOP_PENDING')
   const bound = viewer === w.ownerSession && (!viewer || matches(cwd, w, viewer))
   if (!done(w) && !bound) blockers.push('BINDING_CONFLICT')
   let guardCoverage: ReturnType<typeof coverage> = 'workflow-only'
+  let matchesSubmission: boolean | undefined
   let changes: ReturnType<typeof changeSet> | undefined
   let pending: ReturnType<typeof pendingEvidence> = []
   const reasons: string[] = []
   try {
     guardCoverage = coverage(cwd, w.ownerSession)
     if (!['archived', 'archiving', 'cancelled'].includes(w.state) && drift(cwd, w)) blockers.push('STALE_REQUEST')
+    if (!['archived', 'archiving'].includes(w.state)) pending = pendingEvidence(cwd, w)
     if (['archive_pending', 'retained'].includes(w.state)) verifyProofs(cwd, w)
-    if (!done(w) && w.execution && w.design && w.checks.baseline) changes = changeSet(cwd, w)
-    else if (
+    if (!done(w) && w.execution && w.design && w.checks.baseline) {
+      const live = tree(cwd, w.design.scope)
+      changes = changeSet(cwd, w, live)
+      if (['reviewing', 'delivering'].includes(w.state)) {
+        matchesSubmission = hash(live) === w.checks.tree && !w.checks.reviewChanged
+        if (!matchesSubmission) blockers.push('RESULT_CHANGED')
+        else
+          try {
+            verifyProofs(cwd, w, live)
+          } catch (e) {
+            blockers.push('PROOF_INVALID ' + String(e))
+          }
+      }
+    } else if (
       !done(w) &&
       w.design &&
       w.checks.pending &&
@@ -247,17 +260,18 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
       !w.holds.includes('unverified-write')
     )
       blockers.push('STALE_REQUEST')
-    if (!['archived', 'archiving'].includes(w.state)) pending = pendingEvidence(cwd, w)
   } catch (e) {
     blockers.push('WORKTREE_UNAVAILABLE ' + String(e))
   }
   if (!done(w) && guardCoverage === 'conflict') blockers.push('GUARD_UNAVAILABLE conflict')
   if (!done(w) && w.policy.guard === 'required' && guardCoverage !== 'verified')
     blockers.push('GUARD_UNAVAILABLE ' + guardCoverage)
-  if (!done(w) && w.design && ['approved', 'implementing', 'pending'].includes(w.state)) {
-    const owner = conflict(cwd, w)
-    if (owner) blockers.push('OUT_OF_SCOPE 路径已被占用 ' + owner)
-  }
+  const invalidProof = blockers.some((b) => b.startsWith('PROOF_INVALID'))
+  const owner =
+    w.design && (protectedStage(w) || ['approved', 'pending'].includes(w.state))
+      ? occupation(cwd, w, undefined, !protectedStage(w) || !!w.holds.length)
+      : undefined
+  if (owner) blockers.push(occupationReason(owner))
   if (w.state === 'pending') blockers.push('APPROVAL_REQUIRED')
   if (w.state === 'approved') blockers.push('START_REQUIRED')
   if (w.state === 'implementing' || w.state === 'approved') {
@@ -268,17 +282,27 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
         else checkStart(cwd, w)
       }
     } catch (e) {
-      blockers.push(String(e))
+      blockers.push(e instanceof Error ? e.message : String(e))
     }
   }
   const needsReview = !!pending.length || (done(w) && w.holds.includes('unverified-write'))
   if (needsReview) reasons.push('RECONCILE_REQUIRED')
   const available = actions(w)
-  if (needsReview && !available.includes('reconcile') && !['archived', 'archiving', 'cancelled'].includes(w.state))
+  if (needsReview && !available.includes('reconcile') && !['archived', 'archiving'].includes(w.state))
     available.push('reconcile')
   const guarded = blockers.some((b) => /GUARD_UNAVAILABLE|INVALID_CONFIG/.test(b))
   const damaged = blockers.some((b) => b.includes('WORKTREE_UNAVAILABLE'))
+  const reworkOwner = available.includes('return') && !owner ? occupation(cwd, w) : undefined
   const executable = available.filter((action) => {
+    if (
+      (matchesSubmission === false || invalidProof || blockers.includes('STALE_REQUEST')) &&
+      ['pass', 'finish', 'approve', 'approve-start', 'start'].includes(action)
+    )
+      return false
+    if (blockers.includes('STOP_PENDING')) return false
+    if (owner && ['approve-start', 'start', 'resume', 'return', 'pass', 'finish', 'bind'].includes(action))
+      return false
+    if ((guarded || reworkOwner) && action === 'return') return false
     if (damaged && !['pause', 'cancel', 'revoke', 'revise', 'rescope'].includes(action)) return false
     if (!bound && !done(w) && !['bind', 'reconcile', 'cancel', 'revoke'].includes(action)) return false
     if (
@@ -314,19 +338,22 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
     if (action === 'start' && blockers.some((b) => b !== 'START_REQUIRED')) return false
     return true
   })
-  const nextAction = damaged
-    ? '现场无法核验，请检查目录和文件类型，运行 doctor --task ' + w.slug
-    : !bound && !done(w)
-      ? '绑定失效，请运行 doctor --task ' + w.slug + ' 并核对交接'
-      : needsReview
-        ? '请在独立终端执行 task reconcile ' + w.slug + ' 核对差异'
-        : w.holds.length && !guarded
-          ? '请核对暂停原因和文件变化，恢复 ' + code(w)
-          : guarded
-            ? '请先运行 doctor --session ' + (w.ownerSession ?? 'ID') + ' 核对入口和探测结果'
-            : blockers.some((b) => b.includes('OUT_OF_SCOPE'))
-              ? '请先解决范围占用冲突'
-              : nextSteps[w.state]
+  function guidance() {
+    if (blockers.includes('STOP_PENDING')) return '停写已登记，请稍后查询任务状态'
+    if (damaged || w.pause?.unavailable) return '现场无法核验，请检查目录和文件类型，运行 doctor --task ' + w.slug
+    if (!bound && !done(w)) return '绑定失效，请运行 doctor --task ' + w.slug + ' 并核对交接'
+    if (needsReview) return '确认原操作已经停止后，请在独立终端执行 task reconcile ' + w.slug + ' 核对差异'
+    if (owner) return occupationReason(owner)
+    if (guarded) return '请先运行 doctor --session ' + (w.ownerSession ?? 'ID') + ' 核对入口和探测结果'
+    if (w.holds.length && executable.includes('resume')) return '请核对暂停原因和文件变化，恢复 ' + code(w)
+    if (blockers.includes('STALE_REQUEST')) return '现场已改变，请先执行 task status ' + w.slug + ' 刷新状态'
+    if (invalidProof || matchesSubmission === false) {
+      if (reworkOwner) return occupationReason(reworkOwner)
+      return invalidProof ? '送审凭据损坏，请核对后退回 03 重新送审' : '成果改变，请退回 03 重新验证'
+    }
+    if (blockers.some((b) => b.includes('OUT_OF_SCOPE'))) return '请先解决范围占用冲突'
+    return nextSteps[w.state]
+  }
   return {
     task: w.task,
     slug: w.slug,
@@ -347,14 +374,43 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
     answers: w.design?.answers,
     decision: w.decision,
     openQuestions: openQuestions(w.design),
+    waitingFor: Object.fromEntries(
+      (w.design?.questions ?? []).flatMap((q) => {
+        const missing = q.depends?.filter((id) => !w.design?.answers[id])
+        return missing?.length ? [[q.id, missing]] : []
+      }),
+    ),
     canImplement: w.state === 'implementing' && !blockers.length,
     allowedActions: available,
     executableActions: executable,
+    userRequired: executable.filter(
+      (a) =>
+        [
+          'approve',
+          'approve-start',
+          'answer',
+          'start',
+          'cancel',
+          'revoke',
+          'reconcile',
+          'resume',
+          'keep',
+          'move',
+        ].includes(a) ||
+        (a === 'bind' && !!w.ownerSession && !bound),
+    ),
+    occupation: owner,
+    reworkBlockedBy: reworkOwner,
     blockers: [...new Set(blockers)],
     guardCoverage,
-    nextAction,
+    guardGuidance:
+      guardCoverage === 'workflow-only'
+        ? '本会话尚未观察到有效写前检查，请核对 doctor --session 和 Hook 入口。授权由用户在独立终端完成。'
+        : undefined,
+    nextAction: guidance(),
     pause: w.pause,
     changes,
+    matchesSubmission,
     legacyGap: legacyIssue(w),
     reviewedEvidence: Object.keys(w.reconciled ?? {}),
     pendingEvidence: pending,
@@ -367,6 +423,12 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
 export function refresh(cwd: string, w: Workflow) {
   if (done(w)) return
   const seq = w.seq
+  const clear = drainStops(cwd, w)
+  if (w.seq !== seq) {
+    updatePause(cwd, w)
+    save(cwd, w)
+  }
+  clear()
   let stage
   try {
     stage = drift(cwd, w)
@@ -427,6 +489,42 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
     taskLock(cwd, slug, () => {
       const w = load(cwd, slug)
       const { action, actionId, reason = '', session, evidence } = c
+      if (w.state === 'cancelled' && action === 'reconcile') {
+        const fp = receiptDir(w) + '/' + hash(actionId) + '.json'
+        const saved = read(cwd, fp)
+        requireFlow(c.taskId === w.taskId && actionId, 'STALE_REQUEST')
+        requireFlow(!w.log.some((e) => e.actionId === actionId), 'ACTION_CONFLICT')
+        if (saved) {
+          const receipt = JSON.parse(saved)
+          requireFlow(receipt.command === (c.cliFingerprint ?? hash(c)), 'ACTION_CONFLICT')
+          return w
+        }
+        const preview = reconciliation(cwd, w)
+        requireFlow(
+          evidence?.source === 'local_interactive' &&
+            c.expected === w.seq &&
+            c.request === code(w) &&
+            c.reviewDigest === preview.digest &&
+            preview.items.length &&
+            !('unavailable' in preview.context),
+          'STALE_REQUEST 核对已取消任务',
+        )
+        put(
+          cwd,
+          fp,
+          json({
+            taskId: w.taskId,
+            actionId,
+            command: c.cliFingerprint ?? hash(c),
+            source: evidence.source,
+            ref: evidence.ref,
+            at: new Date().toISOString(),
+            digest: preview.digest,
+            fingerprints: preview.items.map((i) => i.fingerprint),
+          }),
+        )
+        return w
+      }
       const previous = action === 'bind' ? structuredClone(w) : null
       const op = {
         actionId,
@@ -509,18 +607,22 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
         )
       }
       if (!['pause', 'cancel', 'revoke'].includes(action)) checkedConfig(cwd)
+      touchBinding(cwd, w, session)
       if (!stopping && !done(w)) adoptBatch(cwd, w)
       const user = () => {
         checkUser(w, evidence)
         return evidence
       }
       const event = (state = w.state) => record(w, op, action, state, reason, evidence)
+      if (!stopping) requireFlow(!stopPending(cwd, w), 'PAUSED 待处理停止请求')
+      if (['finish', 'pass'].includes(action) && protectedStage(w)) requireFree(cwd, w, false)
       switch (action) {
         case 'bind': {
           requireFlow(session, 'BINDING_CONFLICT')
           if (w.ownerSession && !matches(cwd, w, session)) user()
           requireFlow(canSwitch(cwd, session, slug), 'BINDING_CONFLICT 请先暂停当前任务')
           if (matches(cwd, w, session)) return w
+          if (protectedStage(w) && !w.holds.length) requireFree(cwd, w)
           w.bindingEpoch++
           w.requestId = requestCode()
           w.ownerSession = session
@@ -584,6 +686,9 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
             checkStart(cwd, w)
             w.checks.guard = coverage(cwd, w.ownerSession)
           }
+          if (protectedStage(w) && !w.holds.length) requireFree(cwd, w)
+          if (['reviewing', 'delivering'].includes(w.state) && w.pause.treeDigest !== w.checks.tree)
+            w.checks.reviewChanged = 'true'
           event()
           w.log.at(-1)!.checkpoint = checkpoint
           break
@@ -611,6 +716,7 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
         case 'submit':
           submit(cwd, w, false)
           event('pending')
+          w.log.at(-1)!.snapshotDigest = hash(w.design)
           break
         case 'answer':
         case 'approve':
@@ -631,12 +737,13 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
           if (w.state === 'exploring') {
             submit(cwd, w, true)
             authorize(w, op, user(), true)
+            w.log.at(-1)!.snapshotDigest = hash(w.design)
           }
           start(cwd, w, op, user())
           break
         case 'finish':
           if (w.state === 'exploring') {
-            artifact(cwd, w, 1)
+            acceptanceIds(artifact(cwd, w, 1))
             w.artifacts = [files[0]]
             w.policy.designMode = 'required'
             event('draft')
@@ -675,6 +782,7 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
         case 'recover':
           throw Error('RECOVERY_REQUIRED 请使用归档事务')
       }
+      if (!stopping) requireFlow(!stopPending(cwd, w), 'PAUSED 待处理停止请求')
       updatePause(cwd, w)
       save(cwd, w)
       if (previous) {

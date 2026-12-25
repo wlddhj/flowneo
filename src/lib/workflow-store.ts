@@ -244,6 +244,8 @@ export function canSwitch(cwd: string, sid: string, slug?: string) {
     return true
   }
   const w = load(cwd, active)
+  requireFlow(w.state !== 'archive_pending', 'BINDING_CONFLICT ' + active + ' 已交付，请先选择保留或归档')
+  requireFlow(w.state !== 'archiving', 'RECOVERY_REQUIRED 请先恢复归档 ' + active)
   requireSettled(cwd, w)
   return w.holds.length > 0 || w.state === 'cancelled' || w.state === 'retained'
 }

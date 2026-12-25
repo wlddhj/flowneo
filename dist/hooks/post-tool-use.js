@@ -2,7 +2,7 @@
 import { readFileSync as readFileSync3, existsSync as existsSync5 } from "node:fs";
 
 // src/lib/guard.ts
-import { join as join5 } from "node:path";
+import { join as join6 } from "node:path";
 import { existsSync as existsSync4 } from "node:fs";
 import { randomUUID as randomUUID6 } from "node:crypto";
 
@@ -226,6 +226,12 @@ function readBinding(cwd, sessionId) {
 }
 function managedTraces(cwd, root) {
   return ["revisions", "runs", "observations", "legacy"].some((name) => existsSync(join2(cwd, root, name))) || !!readProjectFile(cwd, root.replace(/\/$/, "") + "/status.md")?.toString().includes(" \xB7 seq ");
+}
+function touchBinding(cwd, w, sid) {
+  if (!sid || !matches(cwd, w, sid)) return;
+  const path = join2(cwd, bindingFile(sid));
+  const stat = lstatSync2(path, { throwIfNoEntry: false });
+  if (stat?.isFile() && Date.now() - stat.mtimeMs >= 6e4) utimesSync(path, /* @__PURE__ */ new Date(), /* @__PURE__ */ new Date());
 }
 function parseSessionId(input2) {
   try {
@@ -534,7 +540,7 @@ function drift(cwd, w) {
   } catch {
     throw Error("INVALID_STATE \u8BBE\u8BA1\u6E05\u5355\u65E0\u6CD5\u89E3\u6790");
   }
-  if (!frozen || frozen.digest !== d.digest || d.revision !== w.revision || [d, frozen].some((m) => identity(w, m, m.revision, m.inputDigest, m.designDigest) !== d.digest) || w.decision && w.decision.approvedDigest !== approvalHash(d))
+  if (!frozen || frozen.digest !== d.digest || !!w.log[d.submittedSeq - 1]?.snapshotDigest && hash(frozen) !== w.log[d.submittedSeq - 1].snapshotDigest || d.revision !== w.revision || [d, frozen].some((m) => identity(w, m, m.revision, m.inputDigest, m.designDigest) !== d.digest) || w.decision && w.decision.approvedDigest !== approvalHash(d))
     throw Error("INVALID_STATE \u8BBE\u8BA1\u6E05\u5355\u6216\u6279\u51C6\u4F9D\u636E\u4E0D\u7B26");
   return null;
 }
@@ -598,35 +604,57 @@ function locate(cwd, sid, id) {
   if (matches2.length === 1) return matches2[0];
   if (matches2.length || owner) throw Error("RECOVERY_REQUIRED \u8C03\u7528\u5F52\u5C5E\u65E0\u6CD5\u786E\u8BA4");
 }
-function resultOf(cwd, res, tool, paths) {
-  if (tool === "apply_patch" && typeof res === "string") {
-    const lines = res.trimEnd().split(/\r?\n/);
-    if (/^Exit code: -?[1-9]\d*$/.test(lines[0])) return "failure";
-    if (lines[0] !== "Exit code: 0" || !/^Wall time: \d+(?:\.\d+)? seconds$/.test(lines[1]) || lines[2] !== "Output:" || lines[3] !== "Success. Updated the following files:")
-      return "unknown";
-    const reported = lines.slice(4);
-    if (!reported.length || reported.some((s) => !/^[AMD] .+/.test(s))) return "unknown";
-    try {
-      return hash(reported.map((s) => projectPath(cwd, s.slice(2), true)).sort()) === hash([...paths].sort()) ? "success" : "unknown";
-    } catch {
-      return "unknown";
-    }
-  }
+function objectOutcome(res, tool) {
   if (!res || typeof res !== "object" || Array.isArray(res)) return "unknown";
   const r = res;
   if (r.success === false || r.is_error === true || r.error || typeof r.exit_code === "number" && r.exit_code !== 0)
     return "failure";
-  if (typeof r.filePath === "string") {
-    try {
-      if (!paths.includes(projectPath(cwd, r.filePath, true))) return "unknown";
-    } catch {
-      return "unknown";
-    }
-  }
   if (r.success === true || r.is_error === false || r.exit_code === 0) return "success";
-  if (["Write", "Edit", "MultiEdit", "NotebookEdit"].includes(tool) && typeof r.filePath === "string" && (r.type === "create" || r.type === "update" || Array.isArray(r.structuredPatch)))
+  if (["Write", "Edit", "MultiEdit", "NotebookEdit"].includes(tool) && (typeof r.filePath === "string" || typeof r.file_path === "string") && (r.type === "create" || r.type === "update" || Array.isArray(r.structuredPatch)))
     return "success";
   return "unknown";
+}
+function classifyResult(cwd, input2, op) {
+  const res = input2.tool_response;
+  let originalOutcome = objectOutcome(res, input2.tool_name ?? "");
+  const raw = [];
+  let patchList = false;
+  if (input2.tool_name === "apply_patch" && typeof res === "string") {
+    const lines = res.trimEnd().split(/\r?\n/);
+    const failed = /^Exit code: -?[1-9]\d*$/.test(lines[0]);
+    if (failed) originalOutcome = "failure";
+    if ((failed || lines[0] === "Exit code: 0") && /^Wall time: \d+(?:\.\d+)? seconds$/.test(lines[1]) && lines[2] === "Output:" && lines[3] === "Success. Updated the following files:" && lines.length > 4 && lines.slice(4).every((line) => /^[AMD] .+/.test(line))) {
+      patchList = true;
+      for (const line of lines.slice(4)) raw.push(line.slice(2));
+      if (!failed) originalOutcome = "success";
+    }
+  } else if (op.kind === "write" && res && typeof res === "object") {
+    if ("filePath" in res) raw.push(res.filePath);
+    if ("file_path" in res) raw.push(res.file_path);
+  }
+  const reported = [];
+  let conflictPath = false;
+  for (const value of raw) {
+    try {
+      if (typeof value !== "string") throw Error("INVALID_PATH");
+      reported.push(projectPath(cwd, value, true));
+    } catch {
+      conflictPath = true;
+    }
+  }
+  if (patchList) {
+    if (originalOutcome === "failure" || hash([...reported].sort()) !== hash([...op.paths].sort()))
+      conflictPath = true;
+  } else if (reported.some((path) => !op.paths.includes(path))) conflictPath = true;
+  const outcome = conflictPath ? "unknown" : originalOutcome;
+  const result = hash([
+    input2.tool_name,
+    op.kind,
+    op.paths,
+    outcome,
+    ...conflictPath ? [reported, raw.length, originalOutcome] : []
+  ]);
+  return { outcome, originalOutcome, result, reported, conflictPath };
 }
 function anomaly(cwd, taskId, id, o, reason) {
   const body = { ...o, event: "unknown", reason };
@@ -638,13 +666,13 @@ function anomaly(cwd, taskId, id, o, reason) {
 function unassigned(cwd, sid, input2, op) {
   const id = hash(input2.tool_use_id || randomUUID4());
   const path = unmatchedPath(sid, id);
-  const result = hash([
-    input2.tool_name,
-    op.kind,
-    op.paths,
-    resultOf(cwd, input2.tool_response, input2.tool_name ?? "", op.paths)
-  ]);
-  const value = { tool: input2.tool_name, paths: op.paths, at: (/* @__PURE__ */ new Date()).toISOString(), result };
+  const { result, reported } = classifyResult(cwd, input2, op);
+  const value = {
+    tool: input2.tool_name,
+    paths: [.../* @__PURE__ */ new Set([...op.paths, ...reported])],
+    at: (/* @__PURE__ */ new Date()).toISOString(),
+    result
+  };
   const existing = read(cwd, path);
   if (existing === void 0) put(cwd, path, json({ id, ...value, event: "unknown" }));
   else {
@@ -662,18 +690,26 @@ function receive(cwd, root, w, sid, input2, op, id) {
   const prefix = root + "/observations/" + id;
   const pre = item(cwd, prefix + ".pre.json");
   const post = item(cwd, prefix + ".post.json");
-  const outcome = resultOf(cwd, input2.tool_response, input2.tool_name ?? "", op.paths);
+  const { outcome, originalOutcome, result, reported, conflictPath } = classifyResult(cwd, input2, op);
   const link = read(cwd, index(sid, id));
   const owner = link ? JSON.parse(link) : void 0;
   const indexed = owner?.taskId === w.taskId && owner.id === id && owner.bindingEpoch === pre?.bindingEpoch && owner.runId === pre?.runId;
   const paired = (!pre?.session || indexed) && pre?.taskId === w.taskId && pre.id === id && (!pre.session || pre.session === hash(sid)) && pre.tool === input2.tool_name && pre.kind === op.kind && hash(pre.paths) === hash(op.paths);
   const event = paired && outcome === "failure" ? "failure" : paired && pre?.event === "allowed" && op.kind === "write" ? outcome : "unknown";
-  const result = hash([input2.tool_name, op.kind, op.paths, outcome]);
   if (post && (post.result === result || !post.result && paired && post.event === event && hash(post.paths) === hash(op.paths) && post.tool === input2.tool_name))
     return;
   const o = { ...observation(w, sid, input2, op, id, event), result };
   if (event === "unknown")
     o.reason = op.kind !== "write" ? "UNVERIFIED_TOOL" : !paired ? "UNMATCHED_RESULT" : input2.tool_response == null ? "EMPTY_RESULT" : "UNKNOWN_RESULT";
+  if (!paired || conflictPath) {
+    o.outcome = originalOutcome;
+    o.paths = [.../* @__PURE__ */ new Set([...pre?.paths ?? [], ...o.paths])];
+  }
+  if (conflictPath) {
+    o.reason = "RESULT_PATH_CONFLICT";
+    if (reported.length === 1) o.reportedPath = reported[0];
+    o.paths = [.../* @__PURE__ */ new Set([...o.paths, ...reported])];
+  }
   if (pre) {
     o.revision = pre.revision;
     o.requestId = pre.requestId;
@@ -681,7 +717,7 @@ function receive(cwd, root, w, sid, input2, op, id) {
     o.bindingEpoch = pre.bindingEpoch;
   }
   const late = done(w) || root !== taskRoot(w.slug) || !!pre && (pre.runId !== w.execution?.runId || pre.bindingEpoch !== w.bindingEpoch);
-  const conflict2 = !!post || !paired || pre?.event !== "allowed";
+  const conflict = conflictPath || !!post || !paired || pre?.event !== "allowed";
   if (late || post) {
     if (!anomaly(cwd, w.taskId, id, o, post ? "CONFLICTING_RESULT" : "LATE_RESULT")) return;
     if (late) return "FlowNeo \u65E7\u6279\u6B21\u7ED3\u679C\u5DF2\u72EC\u7ACB\u4FDD\u7559\uFF0C\u8BF7\u6838\u5BF9\u539F\u4EFB\u52A1\u3002";
@@ -694,7 +730,7 @@ function receive(cwd, root, w, sid, input2, op, id) {
   } else put(cwd, prefix + ".post.json", json(o));
   if (!post && event === "failure") return;
   if (!post && pre?.session && !indexed) return "FlowNeo \u7F3A\u5C11\u5B8C\u6574\u5199\u524D\u7D22\u5F15\uFF0C\u5DF2\u4FDD\u7559\u539F\u4EFB\u52A1\u4E0E\u5F85\u6838\u5BF9\u8BB0\u5F55\u3002";
-  if (conflict2 || w.state !== "implementing") {
+  if (conflict || w.state !== "implementing") {
     if (!w.holds.includes("unverified-write")) {
       w.holds.push("unverified-write");
       record(w, { actionId: randomUUID4(), fingerprint: result }, "hold", w.state, "\u5DE5\u5177\u7ED3\u679C\u5F52\u5C5E\u51B2\u7A81");
@@ -711,11 +747,25 @@ function legacyIssue(w) {
   if (starts.length > 1 || starts.length === 1 && !w.execution || w.execution && !w.checks.baseline)
     return "LEGACY_BASELINE_UNKNOWN \u65E7\u4EFB\u52A1\u7F3A\u5C11\u8DE8\u8F6E\u6216\u672C\u8F6E\u7684\u8D77\u59CB\u4F9D\u636E";
 }
+function receiptDir(w) {
+  return ".flow-neo/runtime/cancelled/" + w.taskId;
+}
 function pendingEvidence(cwd, w) {
   const list = [];
+  const resolved = /* @__PURE__ */ new Set();
+  if (w.state === "cancelled")
+    for (const file of names(cwd, receiptDir(w))) {
+      if (!file.endsWith(".json")) continue;
+      const receipt = JSON.parse(read(cwd, receiptDir(w) + "/" + file));
+      requireFlow(
+        receipt.taskId === w.taskId && receipt.source === "local_interactive" && file === hash(receipt.actionId) + ".json",
+        "INVALID_STATE \u53D6\u6D88\u6838\u5BF9"
+      );
+      for (const fp of receipt.fingerprints) resolved.add(fp);
+    }
   function add(id, reason, paths, data, source) {
     const fingerprint = hash(data);
-    if (w.reconciled?.[id] !== fingerprint)
+    if (!resolved.has(fingerprint) && w.reconciled?.[id] !== fingerprint)
       list.push({ id, reason, paths, fingerprint, runId: source?.runId, revision: source?.revision });
   }
   const dir = directory(w);
@@ -728,7 +778,7 @@ function pendingEvidence(cwd, w) {
     add(
       id,
       post ? post.reason ?? "UNKNOWN_RESULT" : "MISSING_RESULT",
-      post?.paths ?? pre?.paths ?? [],
+      [.../* @__PURE__ */ new Set([...pre?.paths ?? [], ...post?.paths ?? []])],
       [pre, post],
       pre ?? post
     );
@@ -740,6 +790,38 @@ function pendingEvidence(cwd, w) {
   const gap = legacyIssue(w);
   if (gap) add("legacy", gap, [], gap);
   return list;
+}
+
+// src/lib/claims.ts
+import { rmSync as rmSync5 } from "node:fs";
+import { join as join5 } from "node:path";
+var stopDir = (w) => ".flow-neo/runtime/stops/" + w.taskId;
+function stops(cwd, w) {
+  return names(cwd, stopDir(w)).filter((f) => f.endsWith(".json"));
+}
+function drainStops(cwd, w) {
+  const paths = [];
+  for (const file of stops(cwd, w)) {
+    const path = stopDir(w) + "/" + file;
+    const raw = read(cwd, path);
+    if (!raw) throw Error("INVALID_STATE \u505C\u5199\u8BB0\u5F55");
+    const item2 = JSON.parse(raw);
+    requireFlow(
+      item2.taskId === w.taskId && item2.projectId === w.projectId && item2.epoch <= w.bindingEpoch && typeof item2.ref === "string" && file === hash(item2.ref) + ".json",
+      "INVALID_STATE \u505C\u5199\u8BB0\u5F55"
+    );
+    if (!done(w) && !w.log.some((e) => e.actionId === item2.ref)) {
+      if (!w.holds.length) w.holds.push("paused");
+      record(w, { actionId: item2.ref, fingerprint: "stop" }, "pause", w.state, "\u7528\u6237\u8BF7\u6C42\u505C\u5199", {
+        source: w.context === "simulation" ? "simulation" : "host_input",
+        ref: item2.ref
+      });
+    }
+    paths.push(path);
+  }
+  return () => {
+    for (const path of paths) rmSync5(join5(cwd, path), { force: true });
+  };
 }
 
 // src/lib/engine.ts
@@ -811,6 +893,12 @@ function rememberRun(cwd, w) {
 function refresh(cwd, w) {
   if (done(w)) return;
   const seq = w.seq;
+  const clear = drainStops(cwd, w);
+  if (w.seq !== seq) {
+    updatePause(cwd, w);
+    save(cwd, w);
+  }
+  clear();
   let stage;
   try {
     stage = drift(cwd, w);
@@ -860,7 +948,7 @@ var writeTools = /* @__PURE__ */ new Set(["Write", "Edit", "MultiEdit", "Noteboo
 function safeCommand(command) {
   if (/[\r\n\0]/.test(command)) return false;
   const root = process.env.CLAUDE_PLUGIN_ROOT ?? process.env.PLUGIN_ROOT;
-  const prefix = root && !/[$\x60"\\]/.test(root) ? 'node "' + join5(root, "dist/cli.js") + '" ' : "";
+  const prefix = root && !/[$\x60"\\]/.test(root) ? 'node "' + join6(root, "dist/cli.js") + '" ' : "";
   const cli = ["node .flow-neo/runtime/flowneo.mjs ", "flowneo ", ...prefix ? [prefix] : []].find(
     (p) => command.startsWith(p)
   );
@@ -898,7 +986,7 @@ function classify(cwd, input2) {
   return { kind: "write", paths: raw.map((path) => projectPath(cwd, path, true)) };
 }
 function postTool(cwd, sid, input2) {
-  if (!sid || !existsSync4(join5(cwd, ".flow-neo"))) return;
+  if (!sid || !existsSync4(join6(cwd, ".flow-neo"))) return;
   const op = classify(cwd, input2);
   if (op.kind === "read") return;
   return projectLock(cwd, () => {
@@ -917,6 +1005,7 @@ function postTool(cwd, sid, input2) {
     if (read(cwd, root + "/workflow.json") === void 0) return;
     return taskLock(cwd, slug, () => {
       const w = load(cwd, slug, root);
+      if (root === taskRoot(slug)) touchBinding(cwd, w, sid);
       if (found) requireFlow(found.owner.taskId === w.taskId, "RECOVERY_REQUIRED \u539F\u4EFB\u52A1\u4E0D\u5B58\u5728");
       if (!found) {
         const current = taskRoot(slug) + "/" + files[stageOf(w) - 1];

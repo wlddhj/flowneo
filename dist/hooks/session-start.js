@@ -9,17 +9,19 @@ function hookContext(event, context2) {
 }
 
 // src/lib/router.ts
-import { existsSync as existsSync2, readFileSync as readFileSync2 } from "node:fs";
+import { existsSync as existsSync3, readFileSync as readFileSync2 } from "node:fs";
 import { join as join4 } from "node:path";
 
 // src/lib/workflow-store.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
+import { existsSync as existsSync2, mkdirSync as mkdirSync3, readdirSync as readdirSync2, rmSync as rmSync3, writeFileSync as writeFileSync3, renameSync as renameSync2 } from "node:fs";
 import { join as join3, resolve } from "node:path";
 
 // src/lib/install-files.ts
 import { randomUUID, createHash } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+var digest = (data) => createHash("sha256").update(data).digest("hex");
 function readProjectFile(cwd2, rel) {
   const parts = rel.split("/");
   if (parts.some((part) => !part || part === "." || part === ".." || /[\\:]/.test(part))) {
@@ -60,6 +62,28 @@ function replaceFile(path, data, mode) {
 import { existsSync, mkdirSync as mkdirSync2, readdirSync, rmSync as rmSync2, lstatSync as lstatSync2, utimesSync, writeFileSync as writeFileSync2 } from "node:fs";
 import { join as join2 } from "node:path";
 
+// src/lib/schema.ts
+var ARTIFACT_SCHEMAS = {
+  "01-need-explore.md": [
+    "## \u7528\u6237\u539F\u59CB\u9700\u6C42",
+    "## \u6838\u5FC3\u5F00\u53D1\u76EE\u6807",
+    "## \u9700\u6C42\u8FB9\u754C\u4E0E\u4E0D\u505A\u4E8B\u9879",
+    "## \u8FD0\u884C\u73AF\u5883\u4E0E\u517C\u5BB9\u8981\u6C42",
+    "## \u9A8C\u6536\u6807\u51C6",
+    "## \u5F85\u786E\u8BA4\u95EE\u9898\u4E0E\u7ED3\u8BBA"
+  ],
+  "02-design-plan.md": ["## \u4E00\u3001\u9700\u6C42\u89C4\u683C", "## \u4E8C\u3001\u529F\u80FD\u8BBE\u8BA1", "## \u4E09\u3001\u67B6\u6784/\u6570\u636E\u8BBE\u8BA1", "## \u56DB\u3001\u4EFB\u52A1\u62C6\u89E3"],
+  "03-task-record.md": ["## \u81EA\u6D4B\u7ED3\u679C"],
+  "04-code-review.md": ["## \u5BA1\u67E5\u8303\u56F4", "## \u5BA1\u67E5\u7ED3\u679C", "## \u8BBE\u8BA1\u4E00\u81F4\u6027\u6BD4\u5BF9"],
+  "05-archive-summary.md": [
+    "## \u529F\u80FD\u603B\u7ED3",
+    "## \u53D8\u66F4\u6587\u4EF6\u6E05\u5355",
+    "## \u6838\u5FC3\u5B9E\u73B0\u590D\u76D8",
+    "## \u9057\u7559\u95EE\u9898\u4E0E\u8FED\u4EE3\u5EFA\u8BAE",
+    "## \u5DE5\u4EF6\u7D22\u5F15"
+  ]
+};
+
 // src/lib/workflow.ts
 var stages = {
   exploring: 1,
@@ -80,6 +104,7 @@ function requireFlow(condition, message) {
 }
 var stageOf = (w) => stages[w.cancelledFrom ?? w.state];
 var openQuestions = (d) => d?.questions.filter((q) => !d.answers[q.id]).map((q) => q.id) ?? [];
+var done = (w) => ["cancelled", "archived", "retained", "archive_pending", "archiving"].includes(w.state);
 var nextSteps = {
   exploring: "\u5B8C\u6210 01 \u540E\u8FDB\u5165\u8BBE\u8BA1\uFF0C\u8C41\u514D\u4ECD\u9700\u7528\u6237\u5B9E\u65BD\u6307\u4EE4",
   draft: "\u51C6\u5907\u5E76\u63D0\u4EA4 02 \u65B9\u6848",
@@ -94,6 +119,71 @@ var nextSteps = {
   archived: "\u5DF2\u5F52\u6863\uFF0C\u53EA\u8BFB",
   cancelled: "\u5DF2\u53D6\u6D88\uFF0C\u53EA\u8BFB"
 };
+
+// src/lib/design.ts
+var files = Object.keys(ARTIFACT_SCHEMAS);
+
+// src/lib/observations.ts
+var directory = (w) => taskRoot(w.slug) + "/observations/";
+var exceptions = (taskId) => ".flow-neo/runtime/exceptions/" + hash(taskId);
+var item = (cwd2, path) => {
+  const raw = read(cwd2, path);
+  return raw === void 0 ? void 0 : JSON.parse(raw);
+};
+function sameCall(taskId, id, pre, post) {
+  return pre.id === id && post.id === id && pre.taskId === taskId && post.taskId === taskId && pre.runId === post.runId && pre.revision === post.revision && pre.requestId === post.requestId && pre.bindingEpoch === post.bindingEpoch && pre.session === post.session && pre.kind === post.kind && pre.seq <= post.seq && pre.tool === post.tool && JSON.stringify(pre.paths) === JSON.stringify(post.paths);
+}
+function legacyIssue(w) {
+  if (w.legacyGap) return w.legacyGap;
+  if (w.batches !== void 0 || done(w)) return;
+  const starts = w.log.filter((e) => e.event === "start" || e.event === "rework");
+  if (starts.length > 1 || starts.length === 1 && !w.execution || w.execution && !w.checks.baseline)
+    return "LEGACY_BASELINE_UNKNOWN \u65E7\u4EFB\u52A1\u7F3A\u5C11\u8DE8\u8F6E\u6216\u672C\u8F6E\u7684\u8D77\u59CB\u4F9D\u636E";
+}
+function receiptDir(w) {
+  return ".flow-neo/runtime/cancelled/" + w.taskId;
+}
+function pendingEvidence(cwd2, w) {
+  const list = [];
+  const resolved = /* @__PURE__ */ new Set();
+  if (w.state === "cancelled")
+    for (const file of names(cwd2, receiptDir(w))) {
+      if (!file.endsWith(".json")) continue;
+      const receipt = JSON.parse(read(cwd2, receiptDir(w) + "/" + file));
+      requireFlow(
+        receipt.taskId === w.taskId && receipt.source === "local_interactive" && file === hash(receipt.actionId) + ".json",
+        "INVALID_STATE \u53D6\u6D88\u6838\u5BF9"
+      );
+      for (const fp of receipt.fingerprints) resolved.add(fp);
+    }
+  function add(id, reason, paths, data, source) {
+    const fingerprint = hash(data);
+    if (!resolved.has(fingerprint) && w.reconciled?.[id] !== fingerprint)
+      list.push({ id, reason, paths, fingerprint, runId: source?.runId, revision: source?.revision });
+  }
+  const dir = directory(w);
+  for (const id of new Set(names(cwd2, dir.slice(0, -1)).map((f) => f.split(".")[0]))) {
+    const pre = item(cwd2, dir + id + ".pre.json"), post = item(cwd2, dir + id + ".post.json");
+    if ((pre ?? post)?.kind !== "write") continue;
+    if (!post && pre?.event === "denied") continue;
+    if (pre && post && sameCall(w.taskId, id, pre, post) && (post.event === "failure" || post.event === "success" && pre.event === "allowed"))
+      continue;
+    add(
+      id,
+      post ? post.reason ?? "UNKNOWN_RESULT" : "MISSING_RESULT",
+      [.../* @__PURE__ */ new Set([...pre?.paths ?? [], ...post?.paths ?? []])],
+      [pre, post],
+      pre ?? post
+    );
+  }
+  for (const file of names(cwd2, exceptions(w.taskId))) {
+    const o = item(cwd2, exceptions(w.taskId) + "/" + file);
+    if (o) add(file, o.reason ?? "CONFLICTING_RESULT", o.paths, o, o);
+  }
+  const gap = legacyIssue(w);
+  if (gap) add("legacy", gap, [], gap);
+  return list;
+}
 
 // src/lib/tasks.ts
 function safeName(s) {
@@ -126,9 +216,19 @@ function listTasks(cwd2) {
       const root = ".flow-neo/tasks/" + safeName(entry.name) + "/";
       const current = readProjectFile(cwd2, root + "workflow.json");
       if (current) {
-        const w = JSON.parse(current.toString());
-        if (!w.taskId || !stageOf(w)) throw Error("INVALID_STATE");
-        out.push({ slug: entry.name, task: w.task, stage: String(stageOf(w)) });
+        const w = load(cwd2, entry.name);
+        const paused = !!w.holds.length;
+        const group = ["retained", "cancelled", "archived"].includes(w.state) ? "closed" : paused ? "paused" : ["pending", "approved", "archive_pending", "archiving"].includes(w.state) ? "awaiting" : "active";
+        const needsAttention = paused || group === "awaiting" || !!pendingEvidence(cwd2, w).length;
+        out.push({
+          slug: entry.name,
+          task: w.task,
+          stage: String(stageOf(w)),
+          state: w.state,
+          group,
+          paused,
+          needsAttention
+        });
         continue;
       }
       if (managedTraces(cwd2, root)) throw Error("INVALID_STATE");
@@ -136,14 +236,32 @@ function listTasks(cwd2) {
       if (raw)
         out.push({
           slug: entry.name,
+          state: "legacy",
+          group: "legacy",
+          paused: false,
+          needsAttention: true,
           task: raw.match(RE_TASK)?.[1]?.trim() ?? "",
           stage: raw.match(RE_STAGE)?.[1]?.trim() ?? ""
         });
     } catch {
-      out.push({ slug: entry.name, task: "\u72B6\u6001\u635F\u574F\uFF0C\u8BF7\u8BCA\u65AD", stage: "?" });
+      out.push({
+        slug: entry.name,
+        task: "\u72B6\u6001\u635F\u574F\uFF0C\u8BF7\u8BCA\u65AD",
+        stage: "?",
+        state: "invalid",
+        group: "invalid",
+        paused: false,
+        needsAttention: true
+      });
     }
   }
   return out.sort((a, b) => a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0);
+}
+function touchBinding(cwd2, w, sid) {
+  if (!sid || !matches(cwd2, w, sid)) return;
+  const path = join2(cwd2, bindingFile(sid));
+  const stat = lstatSync2(path, { throwIfNoEntry: false });
+  if (stat?.isFile() && Date.now() - stat.mtimeMs >= 6e4) utimesSync(path, /* @__PURE__ */ new Date(), /* @__PURE__ */ new Date());
 }
 function cleanSessions(cwd2, maxAgeMs, active) {
   readProjectFile(cwd2, ".flow-neo/sessions/.flowneo-check");
@@ -156,11 +274,33 @@ function cleanSessions(cwd2, maxAgeMs, active) {
     const file = join2(dir, f);
     const stat = lstatSync2(file, { throwIfNoEntry: false });
     if (!stat?.isFile()) continue;
-    if (f === active + ".md" && active) {
-      utimesSync(file, /* @__PURE__ */ new Date(), /* @__PURE__ */ new Date());
-    } else if (stat.mtimeMs < cutoff) {
-      rmSync2(file);
-      removed++;
+    const sid = f.slice(0, -3);
+    if (sid !== active && stat.mtimeMs >= cutoff) continue;
+    try {
+      projectLock(cwd2, () => {
+        const current = lstatSync2(file, { throwIfNoEntry: false });
+        if (!current?.isFile() || current.ino !== stat.ino || current.mtimeMs !== stat.mtimeMs) return;
+        const slug = readBinding(cwd2, sid);
+        if (!slug) return;
+        const raw = read(cwd2, bindingFile(sid));
+        const root = ".flow-neo/tasks/" + slug + "/";
+        if (read(cwd2, root + "workflow.json") !== void 0) {
+          const w = load(cwd2, slug);
+          if (!matches(cwd2, w, sid)) return;
+          if (sid === active) {
+            touchBinding(cwd2, w, sid);
+            return;
+          }
+          if (!["retained", "cancelled", "archived"].includes(w.state) || pendingEvidence(cwd2, w).length) return;
+        } else if (!raw || !/^task: [^\n]+\n?$/.test(raw) || read(cwd2, root + "status.md") !== void 0 || managedTraces(cwd2, root))
+          return;
+        if (sid !== active && current.mtimeMs < cutoff) {
+          rmSync2(file);
+          removed++;
+        }
+      });
+    } catch (e) {
+      if (String(e).includes("LOCK_BUSY")) break;
     }
   }
   return removed;
@@ -175,33 +315,10 @@ function parseSessionId(input) {
   }
 }
 
-// src/lib/schema.ts
-var ARTIFACT_SCHEMAS = {
-  "01-need-explore.md": [
-    "## \u7528\u6237\u539F\u59CB\u9700\u6C42",
-    "## \u6838\u5FC3\u5F00\u53D1\u76EE\u6807",
-    "## \u9700\u6C42\u8FB9\u754C\u4E0E\u4E0D\u505A\u4E8B\u9879",
-    "## \u8FD0\u884C\u73AF\u5883\u4E0E\u517C\u5BB9\u8981\u6C42",
-    "## \u9A8C\u6536\u6807\u51C6",
-    "## \u5F85\u786E\u8BA4\u95EE\u9898\u4E0E\u7ED3\u8BBA"
-  ],
-  "02-design-plan.md": ["## \u4E00\u3001\u9700\u6C42\u89C4\u683C", "## \u4E8C\u3001\u529F\u80FD\u8BBE\u8BA1", "## \u4E09\u3001\u67B6\u6784/\u6570\u636E\u8BBE\u8BA1", "## \u56DB\u3001\u4EFB\u52A1\u62C6\u89E3"],
-  "03-task-record.md": ["## \u81EA\u6D4B\u7ED3\u679C"],
-  "04-code-review.md": ["## \u5BA1\u67E5\u8303\u56F4", "## \u5BA1\u67E5\u7ED3\u679C", "## \u8BBE\u8BA1\u4E00\u81F4\u6027\u6BD4\u5BF9"],
-  "05-archive-summary.md": [
-    "## \u529F\u80FD\u603B\u7ED3",
-    "## \u53D8\u66F4\u6587\u4EF6\u6E05\u5355",
-    "## \u6838\u5FC3\u5B9E\u73B0\u590D\u76D8",
-    "## \u9057\u7559\u95EE\u9898\u4E0E\u8FED\u4EE3\u5EFA\u8BAE",
-    "## \u5DE5\u4EF6\u7D22\u5F15"
-  ]
-};
-
-// src/lib/design.ts
-var files = Object.keys(ARTIFACT_SCHEMAS);
-
 // src/lib/workflow-store.ts
 var taskRoot = (slug) => ".flow-neo/tasks/" + safeName(slug);
+var json = (x) => JSON.stringify(x, null, 2) + "\n";
+var hash = (x) => digest(JSON.stringify(x));
 function put(cwd2, path, data) {
   readProjectFile(cwd2, path);
   replaceFile(join3(cwd2, path), Buffer.from(data), 384);
@@ -209,6 +326,51 @@ function put(cwd2, path, data) {
 function read(cwd2, path) {
   return readProjectFile(cwd2, path)?.toString("utf8");
 }
+function names(cwd2, relative) {
+  read(cwd2, relative + "/.flowneo-check");
+  const path = join3(cwd2, relative);
+  return existsSync2(path) ? readdirSync2(path).sort() : [];
+}
+function lock(cwd2, name, run) {
+  const rel = ".flow-neo/runtime/" + name + ".lock";
+  const path = join3(cwd2, rel);
+  const body = json({ pid: process.pid, id: randomUUID2() });
+  const start = Date.now();
+  for (; ; ) {
+    requireFlow(Date.now() - start < 1200, "LOCK_BUSY " + name);
+    const old = read(cwd2, rel);
+    if (old !== void 0) {
+      try {
+        const { pid } = JSON.parse(old);
+        if (Number.isSafeInteger(pid) && pid > 0) process.kill(pid, 0);
+      } catch (error) {
+        if (error.code === "ESRCH" && read(cwd2, rel) === old) {
+          try {
+            renameSync2(path, path + "." + randomUUID2() + ".stale");
+          } catch (e) {
+            if (e.code !== "ENOENT") throw e;
+          }
+          continue;
+        }
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      continue;
+    }
+    mkdirSync3(join3(cwd2, ".flow-neo/runtime"), { recursive: true });
+    try {
+      writeFileSync3(path, body, { flag: "wx", mode: 384 });
+      break;
+    } catch (e) {
+      if (e.code !== "EEXIST") throw e;
+    }
+  }
+  try {
+    return run();
+  } finally {
+    if (read(cwd2, rel) === body) rmSync3(path);
+  }
+}
+var projectLock = (cwd2, run) => lock(cwd2, "project", run);
 function projectId(cwd2, create = false) {
   const rel = ".flow-neo/runtime/project-id";
   const id = read(cwd2, rel);
@@ -261,11 +423,23 @@ function summary(w) {
     ] : []
   ].join("\n") + "\n";
 }
+var bindingFile = (s) => {
+  assertSessionId(s);
+  return ".flow-neo/sessions/" + s + ".md";
+};
+function matches(cwd2, w, sid) {
+  if (!sid || sid !== w.ownerSession) return false;
+  const raw = read(cwd2, bindingFile(sid));
+  return raw?.split("\n").slice(0, 3).join("\n") === bindingText(w).trim();
+}
+function bindingText(w) {
+  return "task: " + w.slug + "\ntaskId: " + w.taskId + "\nepoch: " + w.bindingEpoch + "\n";
+}
 
 // src/lib/router.ts
 function routerPath(cwd2, pluginRoot) {
   const candidates = pluginRoot ? [join4(pluginRoot, "skills/_router/router.md"), join4(cwd2, ".claude/skills/_router/router.md")] : [join4(cwd2, ".claude/skills/_router/router.md"), join4(cwd2, ".codex/skills/_router/router.md")];
-  return candidates.find((p) => existsSync2(p)) ?? null;
+  return candidates.find((p) => existsSync3(p)) ?? null;
 }
 var RE_TASK2 = /^task:\s*(.*)$/m;
 var RE_STAGE2 = /^stage:\s*(.*)$/m;
@@ -284,9 +458,21 @@ function readStatus(cwd2, slug) {
   };
 }
 function formatTaskList(cwd2) {
-  const tasks = listTasks(cwd2);
+  const tasks = listTasks(cwd2).filter((t) => t.group !== "closed" || t.needsAttention);
   if (tasks.length === 0) return "\u65E0\u8FDB\u884C\u4E2D\u4EFB\u52A1";
-  return tasks.map((t) => `${t.slug}\uFF08\u9636\u6BB5 ${t.stage || "?"}\uFF09`).join("\u3001");
+  const titles = {
+    active: "\u8FDB\u884C\u4E2D",
+    awaiting: "\u5F85\u7528\u6237\u5904\u7406",
+    closed: "\u5DF2\u7ED3\u675F\u5F85\u6838\u5BF9",
+    paused: "\u6682\u505C",
+    legacy: "\u65E7\u5F0F\u4EFB\u52A1",
+    invalid: "\u72B6\u6001\u5F02\u5E38"
+  };
+  const visible = tasks.slice(0, 5);
+  return Object.keys(titles).map((g) => {
+    const rows = visible.filter((t) => t.group === g);
+    return rows.length ? titles[g] + "\uFF1A" + rows.map((t) => t.slug + "\uFF08\u9636\u6BB5 " + t.stage + "\uFF09").join("\u3001") : "";
+  }).filter(Boolean).join("\u3002") + (tasks.length > 5 ? "\u2026\u53CA " + (tasks.length - 5) + " \u4E2A" : "");
 }
 function buildSessionContext(cwd2, pluginRoot, sessionId2) {
   const rp = routerPath(cwd2, pluginRoot);

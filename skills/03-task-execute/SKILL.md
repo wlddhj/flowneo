@@ -35,6 +35,6 @@ description: FlowNeo 阶段三开发执行。按已批准快照或合法配置�
 {"runId":"替换为当前执行批次","tasks":["T1"],"changed":["src/export.ts"],"tests":"实际执行命令与结果","passed":false}
 ~~~
 
-tasks 逐项覆盖当前设计，每个编号仅一次。changed 使用 changes.cumulative，允许空清单。用户要求停写时立即停止并核对 pause.id、增删改路径和 pendingEvidence。缺失结果同批次可继续，切换、送审、返工前请用户在独立终端执行 task reconcile SLUG。冲突立即停写，不代用户核对、恢复或批准。
+tasks 逐项覆盖当前设计，每个编号仅一次。changed 使用 changes.cumulative，允许空清单。用户要求停写时立即停止并核对 pause.id、增删改路径和 pendingEvidence。锁忙待保存和未能登记都须停写。明确等待确认再写也需暂停。不得抢占其他实施、审查或交付任务的范围。主动暂停且证据已结清可让出范围，恢复时重新核对占用和变化。缺失结果同批次可继续，切换、送审、返工前确认原调用已经停止，再请用户在独立终端执行 task reconcile SLUG。路径矛盾按未知处理，取消后仍须单独核对未结调用。冲突立即停写，不代用户核对、恢复或批准。
 
 测试全部通过后才允许将 passed 改为 true。返工必须重新测试并更新 runId。

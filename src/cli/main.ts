@@ -12,15 +12,17 @@ const pluginRoot = fileURLToPath(new URL('../', import.meta.url))
 function parseOpts(): InitOpts {
   const targets = new Set(args.filter((arg) => ['--claude', '--codex', '--all'].includes(arg)))
   const unknown = args.find((arg) => !targets.has(arg) && arg !== '--project')
-  if (unknown !== undefined) throw new Error(`不支持参数 ${JSON.stringify(unknown)}，仅支持项目级 --project 安装与卸载`)
+  if (unknown !== undefined)
+    throw new Error(`不支持参数 ${JSON.stringify(unknown)}，仅支持项目级 --project 安装与卸载`)
   if (targets.size > 1) throw new Error('请只选择 --claude、--codex、--all 之一')
   const target = targets.has('--claude') ? 'claude' : targets.has('--codex') ? 'codex' : 'all'
   return { target, scope: 'project' }
 }
 
-if (['task','design','review','archive','doctor'].includes(command)) {
-  try { console.log(JSON.stringify(await runWorkflow(process.cwd(), command, args), null, 2)) }
-  catch (e) {
+if (['task', 'design', 'review', 'archive', 'doctor'].includes(command)) {
+  try {
+    console.log(JSON.stringify(await runWorkflow(process.cwd(), command, args), null, 2))
+  } catch (e) {
     console.error(JSON.stringify({ error: e instanceof Error ? e.message : String(e) }))
     process.exitCode = 1
   }
@@ -50,8 +52,16 @@ if (['task','design','review','archive','doctor'].includes(command)) {
     process.exitCode = 1
   }
 } else {
-  console.error('用法：flowneo <lint | init | remove | task | design | review | archive | doctor> [--claude|--codex|--all] [--project]')
-  console.error('  doctor             --session ID 或 --task SLUG 检查入口与任务，--repair-summary 修复摘要')
+  console.error(
+    '用法：flowneo <lint | init | remove | task | design | review | archive | doctor> [--claude|--codex|--all] [--project]',
+  )
+  console.error(
+    '  review inspect SLUG --session SID [--run-id ID] [--limit 1..500] [--cursor TOKEN] 只读核验送审变更',
+  )
+  console.error('  task list          [--group active|paused|awaiting|closed|legacy|invalid]')
+  console.error(
+    '  doctor             --session ID 或 --task SLUG [--revision N] 检查入口、任务与历史，--repair-summary 修复摘要',
+  )
   console.error('  task reconcile     在独立终端核对未闭合的文件调用和交付异常')
   console.error('  lint               校验技能、Router 与 AGENTS 同步')
   console.error('  init               安装 FlowNeo 到当前项目（默认 --all --project）')

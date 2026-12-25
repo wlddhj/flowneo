@@ -1,6 +1,8 @@
 import { existsSync, mkdirSync, readdirSync, rmSync, lstatSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { readProjectFile } from './install-files.ts'
+import { load, matches, projectLock, read, bindingFile } from './workflow-store.ts'
+import { pendingEvidence } from './observations.ts'
 import { stageOf, type Workflow } from './workflow.ts'
 
 export function safeName(s: string): string {
@@ -12,6 +14,10 @@ export interface TaskSummary {
   slug: string
   task: string
   stage: string
+  state: string
+  group: 'active' | 'awaiting' | 'closed' | 'paused' | 'legacy' | 'invalid'
+  paused: boolean
+  needsAttention: boolean
 }
 
 export function makeSlug(name: string, existing: string[]): string {
@@ -79,9 +85,25 @@ export function listTasks(cwd: string): TaskSummary[] {
       const root = '.flow-neo/tasks/' + safeName(entry.name) + '/'
       const current = readProjectFile(cwd, root + 'workflow.json')
       if (current) {
-        const w: Workflow = JSON.parse(current.toString())
-        if (!w.taskId || !stageOf(w)) throw Error('INVALID_STATE')
-        out.push({ slug: entry.name, task: w.task, stage: String(stageOf(w)) })
+        const w = load(cwd, entry.name)
+        const paused = !!w.holds.length
+        const group = ['retained', 'cancelled', 'archived'].includes(w.state)
+          ? 'closed'
+          : paused
+            ? 'paused'
+            : ['pending', 'approved', 'archive_pending', 'archiving'].includes(w.state)
+              ? 'awaiting'
+              : 'active'
+        const needsAttention = paused || group === 'awaiting' || !!pendingEvidence(cwd, w).length
+        out.push({
+          slug: entry.name,
+          task: w.task,
+          stage: String(stageOf(w)),
+          state: w.state,
+          group,
+          paused,
+          needsAttention,
+        })
         continue
       }
       if (managedTraces(cwd, root)) throw Error('INVALID_STATE')
@@ -89,14 +111,33 @@ export function listTasks(cwd: string): TaskSummary[] {
       if (raw)
         out.push({
           slug: entry.name,
+          state: 'legacy',
+          group: 'legacy',
+          paused: false,
+          needsAttention: true,
           task: raw.match(RE_TASK)?.[1]?.trim() ?? '',
           stage: raw.match(RE_STAGE)?.[1]?.trim() ?? '',
         })
     } catch {
-      out.push({ slug: entry.name, task: '状态损坏，请诊断', stage: '?' })
+      out.push({
+        slug: entry.name,
+        task: '状态损坏，请诊断',
+        stage: '?',
+        state: 'invalid',
+        group: 'invalid',
+        paused: false,
+        needsAttention: true,
+      })
     }
   }
   return out.sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
+}
+
+export function touchBinding(cwd: string, w: Workflow, sid: string | null) {
+  if (!sid || !matches(cwd, w, sid)) return
+  const path = join(cwd, bindingFile(sid))
+  const stat = lstatSync(path, { throwIfNoEntry: false })
+  if (stat?.isFile() && Date.now() - stat.mtimeMs >= 60000) utimesSync(path, new Date(), new Date())
 }
 
 export function cleanSessions(cwd: string, maxAgeMs: number, active?: string | null): number {
@@ -110,11 +151,39 @@ export function cleanSessions(cwd: string, maxAgeMs: number, active?: string | n
     const file = join(dir, f)
     const stat = lstatSync(file, { throwIfNoEntry: false })
     if (!stat?.isFile()) continue
-    if (f === active + '.md' && active) {
-      utimesSync(file, new Date(), new Date())
-    } else if (stat.mtimeMs < cutoff) {
-      rmSync(file)
-      removed++
+    const sid = f.slice(0, -3)
+    if (sid !== active && stat.mtimeMs >= cutoff) continue
+    try {
+      projectLock(cwd, () => {
+        const current = lstatSync(file, { throwIfNoEntry: false })
+        if (!current?.isFile() || current.ino !== stat.ino || current.mtimeMs !== stat.mtimeMs) return
+        const slug = readBinding(cwd, sid)
+        if (!slug) return
+        const raw = read(cwd, bindingFile(sid))
+        const root = '.flow-neo/tasks/' + slug + '/'
+        if (read(cwd, root + 'workflow.json') !== undefined) {
+          const w = load(cwd, slug)
+          if (!matches(cwd, w, sid)) return
+          if (sid === active) {
+            touchBinding(cwd, w, sid)
+            return
+          }
+          if (!['retained', 'cancelled', 'archived'].includes(w.state) || pendingEvidence(cwd, w).length) return
+        } else if (
+          !raw ||
+          !/^task: [^\n]+\n?$/.test(raw) ||
+          read(cwd, root + 'status.md') !== undefined ||
+          managedTraces(cwd, root)
+        )
+          return
+        if (sid !== active && current.mtimeMs < cutoff) {
+          rmSync(file)
+          removed++
+        }
+      })
+    } catch (e) {
+      if (String(e).includes('LOCK_BUSY')) break
+      /* 锁忙、损坏或归属不明时保留索引，稍后再检查。 */
     }
   }
   return removed

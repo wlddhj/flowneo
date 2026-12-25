@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { load, read, summary, taskRoot, taskLock, matches } from './workflow-store.ts'
 import { inspect, refresh } from './engine.ts'
 import { stageOf } from './workflow.ts'
-import { listTasks, readBinding, managedTraces } from './tasks.ts'
+import { touchBinding, listTasks, readBinding, managedTraces } from './tasks.ts'
 import { readConfig } from './config.ts'
 
 export interface TaskStatus {
@@ -39,13 +39,30 @@ export function readStatus(cwd: string, slug: string): TaskStatus | null {
 }
 
 function formatTaskList(cwd: string): string {
-  const tasks = listTasks(cwd)
+  const tasks = listTasks(cwd).filter((t) => t.group !== 'closed' || t.needsAttention)
   if (tasks.length === 0) return '无进行中任务'
-  return tasks.map((t) => `${t.slug}（阶段 ${t.stage || '?'}）`).join('、')
+  const titles: Record<string, string> = {
+    active: '进行中',
+    awaiting: '待用户处理',
+    closed: '已结束待核对',
+    paused: '暂停',
+    legacy: '旧式任务',
+    invalid: '状态异常',
+  }
+  const visible = tasks.slice(0, 5)
+  return (
+    Object.keys(titles)
+      .map((g) => {
+        const rows = visible.filter((t) => t.group === g)
+        return rows.length ? titles[g] + '：' + rows.map((t) => t.slug + '（阶段 ' + t.stage + '）').join('、') : ''
+      })
+      .filter(Boolean)
+      .join('。') + (tasks.length > 5 ? '…及 ' + (tasks.length - 5) + ' 个' : '')
+  )
 }
 
 function formatOtherTasks(cwd: string, exceptSlug: string): string {
-  const others = listTasks(cwd).filter((t) => t.slug !== exceptSlug)
+  const others = listTasks(cwd).filter((t) => t.slug !== exceptSlug && (t.group !== 'closed' || t.needsAttention))
   if (others.length === 0) return ''
   const MAX = 5
   const shown = others
@@ -84,6 +101,7 @@ export function buildTurnReminder(cwd: string, sessionId: string | null): string
       const w = load(cwd, slug)
       refresh(cwd, w)
       if (!matches(cwd, w, sessionId)) return 'FlowNeo 绑定失效。请重新交接。'
+      touchBinding(cwd, w, sessionId)
       const view = inspect(cwd, w)
       if (
         !config.reminders.perTurn &&
@@ -127,7 +145,7 @@ export function buildTurnReminder(cwd: string, sessionId: string | null): string
     return `【FlowNeo】完整任务 ${status.slug}（${status.task || '未命名'}），当前阶段 ${status.stage || '?'}：旧任务请先预览 task migrate，禁止根据阶段数字推测授权。${discussion}${otherPart}`
   }
   const tasks = formatTaskList(cwd)
-  const taskPart = tasks === '无进行中任务' ? '' : `进行中任务：${tasks}。`
+  const taskPart = tasks === '无进行中任务' ? '' : `${tasks}。`
   return `【FlowNeo】本会话未绑定任务：重任务→说「新任务 <名称>」创建并绑定；继续既有→说「继续 <名称或slug>」；轻任务→直接做，不留任何文件。${discussion}${taskPart}`
 }
 

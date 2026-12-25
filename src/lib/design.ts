@@ -2,7 +2,7 @@ import { existsSync, realpathSync, renameSync, readdirSync, lstatSync, readFileS
 import { join, relative, resolve, sep, isAbsolute } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { digest } from './install-files.ts'
-import { assertArtifact, ARTIFACT_SCHEMAS, liteTier, markdown, sections } from './schema.ts'
+import { acceptanceIds, assertArtifact, ARTIFACT_SCHEMAS, liteTier, markdown, sections } from './schema.ts'
 import { hash, json, put, read, taskRoot } from './workflow-store.ts'
 import { requestCode, requireFlow, type Manifest, type Workflow, type Design } from './workflow.ts'
 
@@ -256,18 +256,14 @@ export function manifest(cwd: string, body: string, need: string): Manifest {
       'VALIDATION_FAILED ' + q.id,
     )
   }
-  const ids = new Set(
-    sections(need)
-      .get('## 验收标准')
-      ?.join('\n')
-      .match(/\bA\d+\b/g),
-  )
-  requireFlow(
-    ids.size &&
-      m.tasks.every((t) => Array.isArray(t.checks) && t.checks.length && t.checks.every((c) => ids.has(c))) &&
-      [...ids].every((c) => m.tasks.some((t) => t.checks.includes(c))),
-    'VALIDATION_FAILED 验收项 A 编号未覆盖',
-  )
+  const ids = acceptanceIds(need)
+  for (const t of m.tasks) {
+    requireFlow(Array.isArray(t.checks) && t.checks.length, 'VALIDATION_FAILED 验收项 A 编号未覆盖 ' + t.id)
+    for (const id of t.checks)
+      requireFlow(ids.has(id), 'VALIDATION_FAILED 验收项 A 编号未覆盖 ' + t.id + ' 引用未定义 ' + id)
+  }
+  const missing = [...ids].filter((id) => !m.tasks.some((t) => t.checks.includes(id)))
+  requireFlow(!missing.length, 'VALIDATION_FAILED 验收项 A 编号未覆盖 ' + missing.join('、'))
   return m
 }
 function identity(w: Workflow, d: Manifest, revision: number, inputDigest: string, designDigest: string | null) {
@@ -327,6 +323,8 @@ export function submit(cwd: string, w: Workflow, waiver: boolean) {
     }
     for (const [id, answer] of Object.entries(old.answers)) if (same(id)) d.answers[id] = answer
   }
+  // 未获批准的旧版孤立子项不能沿用。
+  pruneAnswers(d)
   const dir = revisionDir(w, revision)
   const tmp = dir + '.' + randomUUID()
   try {
@@ -365,6 +363,7 @@ export function drift(cwd: string, w: Workflow): 1 | 2 | null {
   if (
     !frozen ||
     frozen.digest !== d.digest ||
+    (!!w.log[d.submittedSeq - 1]?.snapshotDigest && hash(frozen) !== w.log[d.submittedSeq - 1].snapshotDigest) ||
     d.revision !== w.revision ||
     [d, frozen].some((m) => identity(w, m, m.revision, m.inputDigest, m.designDigest) !== d.digest) ||
     (w.decision && w.decision.approvedDigest !== approvalHash(d))
@@ -397,6 +396,13 @@ export function proof(cwd: string, w: Workflow, n: 3 | 4 | 5) {
       'VALIDATION_FAILED 自测、任务或变更清单不符',
     )
     w.checks.tree = hash(current)
+    if (Object.keys(current).length <= 10000) {
+      const data = json(current)
+      if (Buffer.byteLength(data) <= 2 * 1024 * 1024) {
+        put(cwd, batchPath(w, w.execution!.runId) + 'submitted.json', data)
+        w.checks.submitted = digest(data)
+      }
+    }
     w.checks.changes = json(paths)
   } else if (n === 4) {
     const batches = markdown(body).lines.filter((line) => /^runId:/.test(line))
@@ -434,9 +440,16 @@ export function proof(cwd: string, w: Workflow, n: 3 | 4 | 5) {
   put(cwd, taskRoot(w.slug) + '/runs/' + w.execution!.runId + '/' + files[n - 1], body)
 }
 
-export function verifyProofs(cwd: string, w: Workflow) {
+export function submittedTree(cwd: string, w: Workflow) {
+  if (!w.checks.submitted) return
+  const data = snapshot<Tree>(cwd, batchPath(w, w.execution!.runId) + 'submitted.json', w.checks.submitted)
+  requireFlow(hash(data) === w.checks.tree, 'INVALID_STATE 03 文件清单异常')
+  return data
+}
+export function verifyProofs(cwd: string, w: Workflow, live?: Tree) {
   const delivered = w.state === 'retained' || w.state === 'archive_pending'
   requireFlow(w.execution && w.checks.tree, 'VALIDATION_FAILED 缺少执行记录')
+  if (!delivered) submittedTree(cwd, w)
   const required = [3]
   if (w.state !== 'reviewing' && w.policy.reviewMode !== 'waiver') required.push(4)
   if (delivered) required.push(5)
@@ -468,5 +481,122 @@ export function verifyProofs(cwd: string, w: Workflow) {
   } else if (delivered && w.batches?.length) throw Error('VALIDATION_FAILED 缺少交付关联')
   // 交付后工作树可能已有新任务的修改，归档只核验当时封存的证据。
   if (!delivered)
-    requireFlow(w.checks.tree === hash(tree(cwd, w.design!.scope)), 'VALIDATION_FAILED 成果改变，请退回 03')
+    requireFlow(
+      !w.checks.reviewChanged && w.checks.tree === hash(live ?? tree(cwd, w.design!.scope)),
+      'VALIDATION_FAILED 成果改变，请退回 03',
+    )
+}
+
+export function pruneAnswers(d: Design) {
+  let again = true
+  while (again) {
+    again = false
+    for (const q of d.questions) {
+      if (d.answers[q.id] && q.depends?.some((id) => !d.answers[id])) {
+        delete d.answers[q.id]
+        again = true
+      }
+    }
+  }
+}
+
+// 冻结清单记录提交时选择。批准、撤回及沿用来源只能从同一版本的事件取得。
+export function revision(cwd: string, w: Workflow, n: number) {
+  requireFlow(Number.isInteger(n) && n > 0 && n <= w.revision, 'INVALID_REVISION')
+  const dir = revisionDir(w, n)
+  const need = read(cwd, dir + '/' + files[0]),
+    plan = read(cwd, dir + '/' + files[1])
+  let d: Design
+  try {
+    d = JSON.parse(read(cwd, dir + '/manifest.json') ?? 'null')
+  } catch {
+    throw Error('INVALID_STATE 清单损坏 R' + n)
+  }
+  const error = 'INVALID_STATE 快照或裁决损坏 R' + n
+  // 免设计后切回强制设计时，沿用提交当时固定的项目策略校验旧版。
+  const policy: Workflow['policy'] =
+    d?.designDigest === null ? { ...w.policy, designMode: 'waiver', policySource: 'project' } : w.policy
+  requireFlow(
+    d?.revision === n &&
+      need &&
+      digest(need) === d.inputDigest &&
+      (d.designDigest === null ? plan === undefined : plan && digest(plan) === d.designDigest) &&
+      identity({ ...w, policy }, d, n, d.inputDigest, d.designDigest) === d.digest,
+    error,
+  )
+  const events = w.log.filter((e) => e.revision === n)
+  const first = events.find((e) => e.event === 'submit' || e.event === 'policy_waiver')
+  const approved = events.find((e) => e.decision)
+  const approvals = events.filter((e) => e.event === 'approve' || e.event === 'policy_waiver')
+  requireFlow(
+    approvals.length <= 1 &&
+      events.filter((e) => e.decision).length <= 1 &&
+      (!approved || approved === approvals[0]),
+    error,
+  )
+  for (const e of events) {
+    if (!e.answers) continue
+    requireFlow(
+      Object.entries(e.answers).every(([id, v]) => {
+        const q = d.questions.find((q) => q.id === id)
+        return q && Object.hasOwn(q.options, v)
+      }),
+      error,
+    )
+  }
+  const revoked = events.find((e) => e.revokedDecisionId)
+  if (first) {
+    requireFlow(
+      first.seq === d.submittedSeq &&
+        first.requestId === d.requestId &&
+        (!first.answers || hash(first.answers) === hash(d.answers)) &&
+        (!first.snapshotDigest || first.snapshotDigest === hash(d)),
+      error,
+    )
+  }
+  if (approved?.decision && approved.answers)
+    requireFlow(
+      approved.decision.seq === approved.seq &&
+        approved.requestId === approved.decision.requestId &&
+        approvalHash({ ...d, requestId: approved.decision.requestId, answers: approved.answers }) ===
+          approved.decision.approvedDigest,
+      error,
+    )
+  if (revoked && approved?.decision) requireFlow(revoked.revokedDecisionId === approved.decision.decisionId, error)
+  const latest = [...events].reverse().find((e) => e.answers)
+  if (approved?.answers && latest?.answers) requireFlow(hash(approved.answers) === hash(latest.answers), error)
+  const previous = [...w.log].reverse().find((e) => e.revision === n - 1 && e.answers)
+  const carriedFrom = Object.fromEntries(
+    Object.entries(d.answers).map(([id, value]) => [id, previous?.answers?.[id] === value ? n - 1 : null]),
+  )
+  const integrity =
+    first?.snapshotDigest &&
+    first.answers &&
+    (!approvals.length || approved?.answers) &&
+    (!revoked || approved?.decision) &&
+    events.filter((e) => e.event === 'answer').every((e) => e.answers)
+      ? 'verified'
+      : 'partial'
+  return {
+    revision: n,
+    need,
+    plan,
+    manifest: d,
+    integrity,
+    carriedFrom,
+    decisions: {
+      submitted: d.answers,
+      last: latest?.answers ?? null,
+      approved: approved?.answers ?? null,
+      status: revoked
+        ? 'revoked'
+        : approved
+          ? approved.event
+          : first && !approvals.length
+            ? 'not-approved'
+            : 'unknown',
+      decisionId: approved?.decision?.decisionId,
+      revokedAt: revoked?.seq,
+    },
+  }
 }

@@ -46,11 +46,11 @@ function oldWorkflows(dir, old, version) {
       assert.equal(read(file(base + state.legacy.backup + '/03-task-record.md')), 'legacy')
     }
   }
-  if (version !== '0.9.0') return () => {}
+  if (!['0.9.0', '0.9.1'].includes(version)) return () => {}
   const sections = (titles) => titles.map((s) => '## ' + s + '\nA1 文件变更检查\n').join('\n')
   const data = (value) => '\n~~~flowneo\n' + JSON.stringify(value) + '\n~~~\n'
   const samples = []
-  for (const name of ['running', 'sealed']) {
+  for (const name of ['running', 'sealed', 'paused', 'approved', 'retained']) {
     const base = '.flow-neo/tasks/' + name + '/'
     const call = (group, action) =>
       JSON.parse(run(dir, join(old, 'node_modules/.bin/flowneo'), [group, action, name, '--session', name]))
@@ -74,12 +74,17 @@ function oldWorkflows(dir, old, version) {
     )
     const pending = call('design', 'submit')
     run(dir, process.execPath, [file('.claude/flowneo/hooks/user-prompt-submit.js')], {
-      input: JSON.stringify({ session_id: name, turn_id: 'fixture', prompt: '批准并开工 ' + pending.requestId }),
+      input: JSON.stringify({
+        session_id: name,
+        turn_id: 'fixture',
+        prompt: (name === 'approved' ? '批准 ' : '批准并开工 ') + pending.requestId,
+      }),
     })
     const state = call('task', 'status')
-    assert.equal(state.state, 'implementing')
-    put(file(name + '.txt'), 'prior work')
-    if (name === 'sealed') {
+    assert.equal(state.state, name === 'approved' ? 'approved' : 'implementing')
+    if (name !== 'approved') put(file(name + '.txt'), 'prior work')
+    if (name === 'paused') call('task', 'pause')
+    if (name === 'sealed' || name === 'retained') {
       put(
         file(base + '03-task-record.md'),
         '## 自测结果\n检查通过\n' +
@@ -95,9 +100,15 @@ function oldWorkflows(dir, old, version) {
       call('review', 'pass')
       put(
         file(base + '05-archive-summary.md'),
-        sections(['功能总结', '变更文件清单', '核心实现复盘', '遗留问题与迭代建议', '工件索引']),
+        sections(['功能总结', '变更文件清单', '核心实现复盘', '遗留问题与迭代建议', '工件索引']) +
+          (version === '0.9.1' ? data({ runId: state.runId, changed: [name + '.txt'] }) : ''),
       )
-      assert.equal(call('task', 'finish').state, 'archive_pending')
+      const delivered = call('task', 'finish')
+      assert.equal(delivered.state, 'archive_pending')
+      if (name === 'retained')
+        run(dir, process.execPath, [file('.claude/flowneo/hooks/user-prompt-submit.js')], {
+          input: JSON.stringify({ session_id: name, turn_id: 'keep', prompt: '保留 ' + delivered.requestId }),
+        })
     }
     samples.push({
       name,
@@ -109,10 +120,27 @@ function oldWorkflows(dir, old, version) {
   return () => {
     for (const { name, base, raw, plan } of samples) {
       const state = cli('task', 'status', name, '--session', name)
-      assert.equal(read(file(base + 'workflow.json')), raw)
+      const after = read(file(base + 'workflow.json'))
+      if (version === '0.9.0' && name === 'paused') {
+        // 0.9.0 尚无暂停编号。首次查询补发编号，原有事件和实施依据必须保留。
+        const previous = JSON.parse(raw)
+        const updated = JSON.parse(after)
+        assert.equal(previous.pause, undefined)
+        assert.equal(updated.seq, previous.seq + 1)
+        assert.equal(updated.log.pop().event, 'checkpoint')
+        assert.deepEqual(updated.log, previous.log)
+        assert.deepEqual(updated.execution, previous.execution)
+        assert.deepEqual(updated.decision, previous.decision)
+        assert.equal(cli('task', 'status', name, '--session', name).pause.id, state.pause.id)
+        assert.equal(read(file(base + 'workflow.json')), after)
+      } else assert.equal(after, raw)
       assert.equal(read(file(base + 'revisions/R1/manifest.json')), plan)
       assert.equal(state.taskId, JSON.parse(raw).taskId)
-      if (name === 'running') {
+      if (['approved', 'paused', 'retained'].includes(name)) {
+        assert.equal(state.state, name === 'paused' ? 'implementing' : name)
+        assert.equal(state.canImplement, false)
+        if (name === 'paused') assert.ok(state.pause.id)
+      } else if (name === 'running') {
         assert.deepEqual(state.changes.cumulative, ['running.txt'])
         const args = ['task', 'pause', name, '--session', name, '--action-id', 'upgrade']
         const paused = cli(...args)

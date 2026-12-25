@@ -16,7 +16,7 @@
 
 项目安装使用 node .flow-neo/runtime/flowneo.mjs。插件安装使用 SessionStart 注入的同版 CLI 绝对路径，或已安装的 flowneo。禁止隐式下载。下文命令省略入口。先核对 doctor --session ID，未装或冲突时说明覆盖缺口。
 写操作带 --session ID --id TASK_ID --seq N --action-id 唯一值，参数来自当前任务，重试原样。无 ID 不绑定 unknown，允许显式选中草稿或用户终端确认。旧任务先 task migrate SLUG 预览，征得同意后加 --apply TOKEN。
-新任务 task new NAME --session ID --action-id 唯一值，切换先暂停原任务，再 task bind SLUG --session ID。交接须由用户确认。应用只修改本任务可编辑的 Markdown。禁止手改 workflow.json、status.md、绑定、快照、日志或历史。
+新任务 task new NAME --session ID --action-id 唯一值，切换先暂停原任务，archive_pending 先由用户保留或归档，再 task bind SLUG --session ID。交接须由用户确认。应用只修改本任务可编辑的 Markdown。禁止手改 workflow.json、status.md、绑定、快照、日志或历史。
 
 ## 五阶段
 
@@ -25,12 +25,12 @@
 | exploring | flowneo-need-explore | 01 需求与验收，task finish 进设计。豁免仍须用户开工 |
 | draft / pending / approved | flowneo-design-plan | 02 全量或精简设计，提交后展示全文，等待明确批准与开工 |
 | implementing | flowneo-task-execute | 仅 canImplement=true 时在 scope 内编码并自测 |
-| reviewing | flowneo-code-review | 04 只读，问题先退回再修改 |
+| reviewing | flowneo-code-review | 04 先用 review inspect 核对送审批次，问题退回再修改 |
 | delivering / archive_pending | flowneo-git-archive | 05 交付，按策略保留或归档 |
 
 ## 流转纪律
 
-- 明确停写立即暂停，展示 pause.id、增删改和未知项。仅用当前核对编号恢复，批准和开工另行处理。缺失回调同批次可继续，切换、返工、送审前有 pendingEvidence 请用户独立终端 task reconcile SLUG。归属冲突立即停写。异常查 doctor --task SLUG。
+- 明确停写或要求先确认再写时立即暂停，锁忙待落盘也禁止写入，展示 pause.id、增删改和未知项。仅用当前核对编号恢复，批准和开工另行处理。缺失回调同批次可继续，切换、返工、送审前有 pendingEvidence 确认原操作已停止后请用户独立终端 task reconcile SLUG，取消不释放未结路径。归属冲突立即停写。异常查 doctor --task SLUG。
 - 查询 task status SLUG --session ID 和 design show SLUG --session ID。任何拒绝均停下并说明原因。不得调用用户确认入口代答，不用模拟、代理、模板或口头转述代替用户。
 - 仅执行当前版本及已选选项。需求变化退回 01，方案变化退回 02。待答、撤回、暂停、失效时不改业务文件。通过 Hook 直接处理用户明确回复，未生效时请用户在独立终端操作。
 - 宿主可能未启用 Hook。仅在实测覆盖通道报告强制拦截。报告未核实的改动。设计通过不授权 Git 提交、推送、发布或部署。

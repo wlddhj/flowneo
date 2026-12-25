@@ -25,6 +25,8 @@ description: FlowNeo 阶段五交付与可恢复归档。核对经历的阶段�
 {"runId":"替换为当前执行批次","changed":["src/export.ts"]}
 ~~~
 
+交付前用 review inspect SLUG --session ID --run-id RUN_ID 比对送审成果。现场变化时退回 03 重测。05 成功封存才默认释放范围，归档时检查已封存的证据。archive_pending 须由用户明确保留或归档，不提示暂停，也不代用户选择。
+
 ## 完成条件
 
 明确告知用户实际交付状态、快照位置或待选项。

@@ -1,11 +1,11 @@
 import { validDecision } from './approval.ts'
-import { drift } from './design.ts'
+import { drift, revision } from './design.ts'
 import { randomUUID } from 'node:crypto'
 import { version } from '../../package.json'
 import { inspectConfig } from './config.ts'
 import { digest } from './install-files.ts'
 import { HOOKS } from './installer.ts'
-import { inspect } from './engine.ts'
+import { coverage, inspect } from './engine.ts'
 import { guardPath } from './guard.ts'
 import { listTasks, readBinding } from './tasks.ts'
 import { done, requireFlow } from './workflow.ts'
@@ -93,7 +93,13 @@ function taskDetails(cwd: string, slug: string, session: string | null, repair: 
   })
 }
 
-export function diagnose(cwd: string, session: string | null, slug?: string, repair = false) {
+export function diagnose(
+  cwd: string,
+  session: string | null,
+  slug?: string,
+  repair = false,
+  revisionNumber?: number,
+) {
   const issues: string[] = []
   const config = inspectConfig(cwd)
   const installations = []
@@ -117,7 +123,9 @@ export function diagnose(cwd: string, session: string | null, slug?: string, rep
     }
   }
   let guard
+  let guardCoverage: ReturnType<typeof coverage> = 'conflict'
   try {
+    guardCoverage = coverage(cwd, session)
     const raw = session && read(cwd, guardPath(session))
     guard = raw ? JSON.parse(raw) : undefined
     if (guard?.conflict || (guard && guard.protocol !== 1)) issues.push('GUARD_CONFLICT 请清理重复入口并重新探测')
@@ -149,8 +157,46 @@ export function diagnose(cwd: string, session: string | null, slug?: string, rep
       issues.push(String(e))
     }
   }
+  let history
+  if (slug && revisionNumber !== undefined) {
+    try {
+      const { integrity, decisions, carriedFrom } = revision(cwd, load(cwd, slug), revisionNumber)
+      history = { revision: revisionNumber, integrity, decisions, carriedFrom }
+    } catch (e) {
+      issues.push(String(e))
+      history = { revision: revisionNumber, integrity: 'invalid' }
+    }
+  }
   const tasks = listTasks(cwd)
   for (const t of tasks) if (t.stage === '?') issues.push('INVALID_STATE ' + t.slug)
+  const candidates: string[] = []
+  let bindingStatus = 'unbound'
+  if (session) {
+    let indexed: string | null = null
+    try {
+      indexed = readBinding(cwd, session)
+    } catch {
+      bindingStatus = 'invalid'
+    }
+    for (const item of tasks) {
+      if (['legacy', 'invalid', 'closed'].includes(item.group)) continue
+      try {
+        const current = load(cwd, item.slug)
+        if (current.ownerSession !== session) continue
+        candidates.push(item.slug)
+        if (item.slug === indexed) bindingStatus = matches(cwd, current, session) ? 'matched' : 'stale'
+      } catch {
+        issues.push('INVALID_STATE ' + item.slug)
+      }
+    }
+    if (indexed && bindingStatus === 'unbound') {
+      const group = tasks.find((t) => t.slug === indexed)?.group
+      bindingStatus = group === 'legacy' || group === 'invalid' ? group : 'switched'
+    }
+    if (!indexed && candidates.length) bindingStatus = candidates.length > 1 ? 'ambiguous' : 'missing'
+    if (!['unbound', 'matched'].includes(bindingStatus))
+      issues.push('BINDING_CONFLICT ' + bindingStatus + ' 请按任务核对并在独立终端确认交接')
+  }
   const historyAlerts = []
   for (const archived of pastTasks(cwd)) {
     const dir = '.flow-neo/runtime/exceptions/' + hash(archived.taskId)
@@ -171,6 +217,11 @@ export function diagnose(cwd: string, session: string | null, slug?: string, rep
     tasks,
     installations,
     historyAlerts,
+    history,
+    bindingStatus,
+    candidates,
+    coverage: guardCoverage,
+    guidance: !guard ? '本会话尚未观察到有效写前检查，请检查 Hook 入口，需要时由用户在独立终端确认。' : undefined,
     installed: installations.filter((i) => i.complete).map((i) => i.target),
     probeTarget: session ? '.flow-neo/runtime/probe-' + hash(session) : undefined,
     guard: guard ?? '未观察到写前检查，只有流程校验',

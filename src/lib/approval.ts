@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { approvalHash } from './design.ts'
+import { pruneAnswers, approvalHash } from './design.ts'
 import { hash } from './workflow-store.ts'
 import {
   openQuestions,
@@ -27,7 +27,10 @@ export function code(w: Workflow) {
 // 自然语言只收紧权限。引用、条件和功能讨论不能构成肯定操作。
 function instructions(text: string) {
   return text
-    .replace(/`{3}[\s\S]*?`{3}|‘[^’]*’|“[^”]*”|「[^」]*」|《[^》]*》|['"][^'"\n]*['"]|`[^`\n]*`/g, '')
+    .replace(
+      /~{3}[\s\S]*?~{3}|`{3}[\s\S]*?`{3}|‘[^’]*’|“[^”]*”|「[^」]*」|《[^》]*》|['"][^'"\n]*['"]|`[^`\n]*`/g,
+      '',
+    )
     .split(/[。！!；;\n]/u)
     .map((x) => x.trim())
     .filter((x) => !/^(?:如果|假如|假设|要是|示例|例如|比如|>|#)/u.test(x))
@@ -42,7 +45,17 @@ export function designRequested(text: string) {
   )
 }
 export function stopRequested(text: string) {
-  const prose = instructions(text).join('\n')
+  const parts = instructions(text)
+  if (
+    parts.some(
+      (p) =>
+        /(?:^|[，,])\s*(?:请|请你|麻烦|现在)?先(?:确认|核对|审阅|检查)[^，,?？]{0,18}[，,]?\s*再(?:写|改|修改|动|开发|实施|执行|编码|开工)/u.test(
+          p,
+        ) && !/[?？]$/.test(p),
+    )
+  )
+    return true
+  const prose = parts.join('\n')
   return prose.split(/[，,。！!；;\n]/u).some((part) => {
     const s = part.trim().replace(/^(?:但(?:是)?|不过|现在|请你|请|麻烦你?|先|暂时|立即|立刻|马上|务必)+/u, '')
     if (
@@ -52,6 +65,15 @@ export function stopRequested(text: string) {
     )
       return false
     return (
+      /^(?:please\s+)?(?:stop|pause)\s+(?:editing|coding|implementation|development|writing)(?:\s+(?:code|files))?[. ]*$/i.test(
+        s,
+      ) ||
+      /^(?:please\s+)?(?:do not|don't)\s+(?:modify|change|edit|write)(?:\s+any)?\s+(?:files?|code)[. ]*$/i.test(
+        s,
+      ) ||
+      /^(?:别|不要|不许|勿|禁止|暂不|不用|不)(?:再|继续|进行)?(?:修改|改动|更改|改|动|写|做任何改动|做任何修改)/u.test(
+        s,
+      ) ||
       /^(?:暂停|停止|停下|停写|停|撤回|取消任务)(?:一下|所有|一切|继续|当前|本次|这次|开发|实施|编码|写入|修改|执行|任务|授权|审批|批准|工作|代码|\s|$|了)/u.test(
         s,
       ) ||
@@ -100,11 +122,16 @@ export function checkUser(w: Workflow, evidence?: Evidence): asserts evidence is
 export function decide(w: Workflow, op: Operation, input: Intent, evidence: Evidence) {
   const d = w.design!
   requireFlow(d.requestId === input.request && w.bindingEpoch === d.issuedTo, 'STALE_REQUEST')
+  pruneAnswers(d)
   const before = hash(d.answers)
   for (const [id, choice] of Object.entries(input.answers ?? {})) {
     const q = d.questions.find((q) => q.id === id)
     requireFlow(q && Object.hasOwn(q.options, choice), 'INVALID_ANSWER ' + id)
-    if (d.answers[id] && d.answers[id] !== choice) {
+    requireFlow(
+      (q.depends ?? []).every((dep) => d.answers[dep]),
+      'INVALID_ANSWER 请先回答依赖问题 ' + id,
+    )
+    if (d.answers[id] !== choice) {
       const changed = new Set([id])
       for (let prev = 0; prev < changed.size; ) {
         prev = changed.size
@@ -124,7 +151,15 @@ export function decide(w: Workflow, op: Operation, input: Intent, evidence: Evid
     return
   }
   if (input.recommend) {
-    for (const q of d.questions) if (!d.answers[q.id] && !q.manual && q.recommended) d.answers[q.id] = q.recommended
+    let progress = true
+    while (progress) {
+      progress = false
+      for (const q of d.questions)
+        if (!d.answers[q.id] && !q.manual && q.recommended && (q.depends ?? []).every((dep) => d.answers[dep])) {
+          d.answers[q.id] = q.recommended
+          progress = true
+        }
+    }
   }
   requireFlow(!openQuestions(d).length, 'APPROVAL_REQUIRED 待答 ' + openQuestions(d).join(','))
   authorize(w, op, evidence, false)

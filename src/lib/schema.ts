@@ -108,3 +108,22 @@ export function assertArtifact(file: string, content: string) {
   }
   if (errors.length) throw Error('VALIDATION_FAILED ' + file + ' ' + errors.join(', '))
 }
+
+// 仅统计定义。正文引用、示例和注释不应扩充验收范围。
+export function acceptanceIds(body: string) {
+  const ids = new Set<string>()
+  for (const row of sections(body).get('## 验收标准') ?? []) {
+    const line = row
+      .trim()
+      .replace(/^(?:[-*+]|\d+[.)、])\s+/, '')
+      .replace(/^\|\s*/, '')
+    const match = line.match(/^(?:\*\*|\x60)?(A\d+)(?:\*\*|\x60)?(?=\s|[|.、：:）)]|$)/)
+    if (!match) continue
+    const id = match[1]
+    if (ids.has(id)) throw Error('VALIDATION_FAILED 验收编号重复 ' + id)
+    if (!/[\p{L}\p{N}]/u.test(line.slice(match[0].length))) throw Error('VALIDATION_FAILED 验收内容缺失 ' + id)
+    ids.add(id)
+  }
+  if (!ids.size) throw Error('VALIDATION_FAILED 验收章节需在行首、列表或表格首列定义 A 编号')
+  return ids
+}

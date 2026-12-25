@@ -88,6 +88,7 @@ export interface Event {
   reconciled?: string[]
   checkpoint?: string
   inputSeq?: number
+  snapshotDigest?: string
   cliFingerprint?: string
 }
 export interface Differences {

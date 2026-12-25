@@ -75,7 +75,7 @@ codex plugin marketplace upgrade flowneo-marketplace
 codex plugin list --marketplace flowneo-marketplace
 ```
 
-在 `flowneo@flowneo-marketplace` 这一行确认状态为 `installed, enabled`，版本号与目标版本一致。比如升级到 v0.9.1 后，`VERSION` 应显示 `0.9.1`。更新命令跟随市场配置的 Git 分支或标签，未固定版本时会获取最新提交。
+在 `flowneo@flowneo-marketplace` 这一行确认状态为 `installed, enabled`，版本号与目标版本一致。比如升级到 v0.9.2 后，`VERSION` 应显示 `0.9.2`。更新命令跟随市场配置的 Git 分支或标签，未固定版本时会获取最新提交。
 
 更新后新建 Codex 会话。若桌面客户端仍显示旧版，请完全退出后重新打开。在 `/hooks` 中核对 FlowNeo 的 Hook 定义，确认来源和命令后再信任。
 
@@ -181,9 +181,30 @@ flowneo design diff order-export --revision 1
 - `task list` 查看任务。没有会话 ID 时可显式选中任务查看或准备草稿，匿名工具不继承执行权。需要自动执行前用 `task bind SLUG --session SID` 明确绑定。交接需要用户确认。
 - `task pause SLUG --session SID` 暂停并保留断点。用户可用 `恢复 编号` 或交互终端的 `task resume SLUG` 恢复。
 - `doctor --task SLUG` 核对主状态、绑定、快照和生成摘要。先查看预览，确认后加 `--repair-summary` 备份旧摘要并重建。主状态损坏时保留现场，从可信副本比对，禁止从摘要推断批准。
-- 从 v0.9.0 升级时统一项目与插件入口，先核对 `doctor --session SID` 和任务状态。可验证的旧批准继续有效，缺失的跨轮依据须按提示核对。已交付的旧 05 沿用原规则，旧任务被重复回调卡住时先核对交付证据，再单独归档。
+- 从 v0.9.0 或 v0.9.1 升级时统一项目与插件入口，先核对 `doctor --session SID` 和任务状态。可验证的旧批准继续有效，缺失的跨轮依据须按提示核对。已交付的旧 05 沿用原规则，旧任务被重复回调卡住时先核对交付证据，再单独归档。
 - `task migrate SLUG` 只预览旧任务，核对后追加 `--apply TOKEN` 备份并迁移。已有 03 记录会保留，后续工作需重新授权。历史目录保持只读。
 - `archive move SLUG` 可稍后迁移已保留的任务。迁移中断用 `archive recover SLUG`。源和目标有冲突时保留两处，待人工核对。
+
+### 多会话、停写与核对
+
+`task list` 默认返回全部任务。可加 `--group` 筛选 `active`（进行中）、`paused`（暂停）、`awaiting`（待用户处理）、`closed`（已结束）、`legacy`（旧式）或 `invalid`（异常）。已取消任务也可能有 `needsAttention`。旧索引的文件时间只供筛选，`doctor --session SID` 返回 `bindingStatus` 和候选任务。索引缺失、错代或有多个候选时先核对归属，显式交接。
+
+- “请先不要修改任何文件”“先确认需求，再写代码”等明确指令会停止后续受控写入。条件、引文和普通提问不构成授权。锁忙时先登记停写，再查 `task status SLUG --session SID`。撤回或取消若因锁忙只登记了停写，请核对最新编号后重试原操作。登记失败时立即停止操作并检查入口、绑定和磁盘。已发出的操作仍需核实。
+- 实施、返工、审查和交付保护全部范围，05 封存后让出。主动暂停且无未结证据时可提前让出，恢复时复核现场与占用。撤回、取消后仍保护未结调用的已知路径。发现 `CLAIM_UNKNOWN` 时先恢复异常任务，新任务不能取得未知范围，已有可验证批次仍可继续。
+- 结果明确失败且调用和路径一致时可以结案。返回路径与输入矛盾时记为未知，暂停并保护相关文件。确认原操作已停止后，由用户在独立终端执行 `flowneo task reconcile SLUG`。取消任务的回执单独保存，不重新开工。保留完整任务和运行目录，旧工具无法识别新增停写记录，降级前先停写并在备份副本验证。
+- 以 `executableActions`、`userRequired`、`blockers` 和 `nextAction` 决定下一步。`allowedActions` 只列阶段支持的动作。`archive_pending` 需要用户选择保留或归档。
+
+### 只读审查与版本核对
+
+```sh
+flowneo review inspect SLUG --session SID --run-id RUN_ID --limit 100
+flowneo review inspect SLUG --session SID --run-id RUN_ID --cursor NEXT_CURSOR
+flowneo doctor --task SLUG --revision 1
+```
+
+`review inspect` 仅供审查或交付中的绑定会话使用，不刷新状态。使用 `nextCursor` 翻页，每页 1 至 500 条，默认 100。批次或现场改变时从头查询。输出本轮、累计、移出范围、未知项和送审后的变化。新 03 仅保存相对路径与摘要，超过 10,000 项或 2 MiB 时仅保留全树摘要。旧批次若缺少清单则显示 `digest-only`，无法恢复历史正文。成果改变先核对冲突，退回 03 重新验证，实际通过与交付时仍会复查。
+
+01 验收章节用行首、列表项或表格首列定义唯一 A 编号，02 覆盖所有编号。先回答父问题，改答会清空依赖链上的旧选择。按推荐批准不会代答人工必选项。`design show` 与 `design diff` 仍会刷新当前保护状态，`manifest` 反映提交时的清单，`decisions` 显示当时选择和批准、撤回，`carriedFrom` 标出沿用来源。`integrity` 为 `partial` 时只参考有依据的字段，损坏时用 `doctor --task SLUG --revision N` 定位，禁止补签。
 
 ### 写前检查的范围
 
