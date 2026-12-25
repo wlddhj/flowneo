@@ -11,9 +11,9 @@ try {
   sessionId = null
 }
 try {
-  cleanSessions(cwd, 7 * 24 * 3600 * 1000)
+  cleanSessions(cwd, 7 * 24 * 3600 * 1000, sessionId)
 } catch {
   /* 清理失败不阻塞注入 */
 }
-const context = safeSessionContext(cwd, process.env.CLAUDE_PLUGIN_ROOT, sessionId)
+const context = safeSessionContext(cwd, process.env.PLUGIN_ROOT ?? process.env.CLAUDE_PLUGIN_ROOT, sessionId)
 process.stdout.write(hookContext('SessionStart', context))

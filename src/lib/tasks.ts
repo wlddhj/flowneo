@@ -1,5 +1,21 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  lstatSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs'
 import { join } from 'node:path'
+import { readProjectFile } from './install-files.ts'
+import { stageOf, type Workflow } from './workflow.ts'
+
+export function safeName(s: string): string {
+  if (!s || !/^[\p{L}\p{N}_-][\p{L}\p{N}_.-]{0,159}$/u.test(s) || s.endsWith('.')) throw Error('INVALID_NAME')
+  return s
+}
 
 export interface TaskSummary {
   slug: string
@@ -8,26 +24,41 @@ export interface TaskSummary {
 }
 
 export function makeSlug(name: string, existing: string[]): string {
-  const base = name.trim().replace(/[\s_/.]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '') || 'task'
-  if (!existing.includes(base)) return base
+  const clean =
+    name
+      .trim()
+      .replace(/[^\p{L}\p{N}-]+/gu, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '') || 'task'
+  // 为锁文件、临时 UUID、日期前缀和重名后缀保留空间，按 UTF-8 字节数截断目录名。
+  let base = ''
+  for (const char of clean.normalize()) {
+    if (Buffer.byteLength(base + char) > 128) break
+    base += char
+  }
+  const used = new Set(existing.map((s) => s.normalize().toLowerCase()))
+  if (!used.has(base.toLowerCase())) return base
   let n = 2
-  while (existing.includes(`${base}-${n}`)) n++
+  while (used.has(base.toLowerCase() + '-' + n)) n++
   return `${base}-${n}`
 }
 
-function assertSessionId(s: string): void {
-  if (typeof s !== 'string' || /[\0\\/]/.test(s)) throw new Error('invalid sessionId')
+export function assertSessionId(s: string): void {
+  if (typeof s !== 'string' || s === 'unknown' || !/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,159}$/.test(s))
+    throw new Error('invalid sessionId')
 }
 
 export function readBinding(cwd: string, sessionId: string): string | null {
   assertSessionId(sessionId)
-  const file = join(cwd, '.flow-neo/sessions', `${sessionId}.md`)
-  if (!existsSync(file)) return null
-  return readFileSync(file, 'utf8').match(/^task:\s*(\S+)\s*$/m)?.[1] ?? null
+  const raw = readProjectFile(cwd, '.flow-neo/sessions/' + sessionId + '.md')?.toString()
+  const slug = raw?.match(/^task:\s*(\S+)\s*$/m)?.[1]
+  return slug ? safeName(slug) : null
 }
 
 export function writeBinding(cwd: string, sessionId: string, slug: string): void {
   assertSessionId(sessionId)
+  safeName(slug)
+  readProjectFile(cwd, '.flow-neo/sessions/' + sessionId + '.md')
   const dir = join(cwd, '.flow-neo/sessions')
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, `${sessionId}.md`), `task: ${slug}\n`)
@@ -37,24 +68,37 @@ const RE_TASK = /^task:\s*(.*)$/m
 const RE_STAGE = /^stage:\s*(.*)$/m
 
 export function listTasks(cwd: string): TaskSummary[] {
+  readProjectFile(cwd, '.flow-neo/tasks/.flowneo-check')
   const dir = join(cwd, '.flow-neo/tasks')
   if (!existsSync(dir)) return []
   const out: TaskSummary[] = []
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue
-    const file = join(dir, entry.name, 'status.md')
-    if (!existsSync(file)) continue
-    const raw = readFileSync(file, 'utf8')
-    out.push({
-      slug: entry.name,
-      task: raw.match(RE_TASK)?.[1]?.trim() ?? '',
-      stage: raw.match(RE_STAGE)?.[1]?.trim() ?? '',
-    })
+    try {
+      const root = '.flow-neo/tasks/' + safeName(entry.name) + '/'
+      const current = readProjectFile(cwd, root + 'workflow.json')
+      if (current) {
+        const w: Workflow = JSON.parse(current.toString())
+        if (!w.taskId || !stageOf(w)) throw Error('INVALID_STATE')
+        out.push({ slug: entry.name, task: w.task, stage: String(stageOf(w)) })
+        continue
+      }
+      const raw = readProjectFile(cwd, root + 'status.md')?.toString()
+      if (raw)
+        out.push({
+          slug: entry.name,
+          task: raw.match(RE_TASK)?.[1]?.trim() ?? '',
+          stage: raw.match(RE_STAGE)?.[1]?.trim() ?? '',
+        })
+    } catch {
+      out.push({ slug: entry.name, task: '状态损坏，请诊断', stage: '?' })
+    }
   }
   return out.sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
 }
 
-export function cleanSessions(cwd: string, maxAgeMs: number): number {
+export function cleanSessions(cwd: string, maxAgeMs: number, active?: string | null): number {
+  readProjectFile(cwd, '.flow-neo/sessions/.flowneo-check')
   const dir = join(cwd, '.flow-neo/sessions')
   if (!existsSync(dir)) return 0
   let removed = 0
@@ -62,7 +106,11 @@ export function cleanSessions(cwd: string, maxAgeMs: number): number {
   for (const f of readdirSync(dir)) {
     if (!f.endsWith('.md')) continue
     const file = join(dir, f)
-    if (statSync(file).mtimeMs < cutoff) {
+    const stat = lstatSync(file, { throwIfNoEntry: false })
+    if (!stat?.isFile()) continue
+    if (f === active + '.md' && active) {
+      utimesSync(file, new Date(), new Date())
+    } else if (stat.mtimeMs < cutoff) {
       rmSync(file)
       removed++
     }
@@ -73,7 +121,8 @@ export function cleanSessions(cwd: string, maxAgeMs: number): number {
 export function parseSessionId(input: string): string | null {
   try {
     const v = JSON.parse(input)?.session_id
-    return typeof v === 'string' && v.length > 0 ? v : null
+    assertSessionId(v)
+    return v
   } catch {
     return null
   }

@@ -5,12 +5,14 @@ import { digest, InstallPlan, removeEmptyDir } from './install-files.ts'
 
 const MARK_BEGIN = '<!-- FLOWNEO:BEGIN -->'
 const MARK_END = '<!-- FLOWNEO:END -->'
-const SETTINGS = '.claude/settings.json'
+const RUNTIME = '.flow-neo/runtime/flowneo.mjs'
+const RUNTIME_RECEIPT = '.flow-neo/install/runtime.json'
 const CONFIG = '.flow-neo/config/plugin.config.json'
 const HOOKS = {
   SessionStart: { script: 'session-start.js', matcher: 'startup|resume|clear|compact' },
   UserPromptSubmit: { script: 'user-prompt-submit.js', matcher: '' },
-  PostToolUse: { script: 'post-tool-use.js', matcher: 'Write|Edit|MultiEdit' },
+  PreToolUse: { script: 'pre-tool-use.js', matcher: '' },
+  PostToolUse: { script: 'post-tool-use.js', matcher: '' },
 }
 
 type Target = 'claude' | 'codex'
@@ -35,7 +37,8 @@ function parseObject(file: string, content: Buffer): Dict {
 }
 
 /** 按命令精确匹配。保留同一 matcher 内的其他命令和第三方字段。 */
-function planSettings(plan: InstallPlan, install: boolean): boolean {
+function planSettings(plan: InstallPlan, install: boolean, target: Target = 'claude'): boolean {
+  const SETTINGS = target === 'claude' ? '.claude/settings.json' : '.codex/hooks.json'
   const bytes = plan.read(SETTINGS)
   if (!bytes && !install) return false
   const settings = bytes ? parseObject(SETTINGS, bytes) : {}
@@ -43,7 +46,7 @@ function planSettings(plan: InstallPlan, install: boolean): boolean {
   if (!isObject(hooks)) throw new Error(`${SETTINGS} hooks 应为对象`)
   let found = 0
   for (const [event, { script, matcher }] of Object.entries(HOOKS)) {
-    const command = `node .claude/flowneo/hooks/${script}`
+    const command = `node .${target}/flowneo/hooks/${script}`
     const entries = hooks[event] === undefined ? [] : hooks[event]
     if (!Array.isArray(entries)) throw new Error(`${SETTINGS} hooks.${event} 应为数组`)
     const kept: Dict[] = []
@@ -58,13 +61,13 @@ function planSettings(plan: InstallPlan, install: boolean): boolean {
         if (remaining.length) kept.push({ ...entry, hooks: remaining })
       }
     }
-    if (matched) found++
-    if (install) kept.push({ ...(matcher ? { matcher } : {}), hooks: [{ type: 'command', command, async: false }] })
+    if (matched && event !== 'PreToolUse') found++
+    if (install) kept.push({ ...(matcher ? { matcher } : {}), hooks: [{ type: 'command', command, ...(target === 'claude' ? { async: false } : {}) }] })
     if (kept.length) hooks[event] = kept
     else if (matched) delete hooks[event]
   }
   if (install || found) plan.set(SETTINGS, json({ ...settings, hooks }))
-  return found === Object.keys(HOOKS).length
+  return found === 3
 }
 
 export function mergeHooksSettings(cwd: string): void {
@@ -196,10 +199,14 @@ const LEGACY_DIGESTS = {
   ]),
 }
 
+const LEGACY_080 = {
+  claude: '66409a57cebae785b01f9ef34051a761fb4ce35f0388ffcdc92c184e33cf4e45',
+  codex: 'd1de75ee460c91d0e866de04ab13097f2d4c6f66720c73da6c79f45de48c0df8',
+}
 function legacyReceipt(plan: InstallPlan, target: Target): Receipt | undefined {
   const paths = LEGACY_SKILLS.map((file) => `.${target}/skills/${file}`)
   if (target === 'claude') {
-    for (const { script } of Object.values(HOOKS)) paths.push(`.claude/flowneo/hooks/${script}`)
+    for (const { script } of Object.values(HOOKS)) if (script !== 'pre-tool-use.js') paths.push(`.claude/flowneo/hooks/${script}`)
   }
   const files: Record<string, string> = {}
   for (const path of paths) {
@@ -214,7 +221,14 @@ function legacyReceipt(plan: InstallPlan, target: Target): Receipt | undefined {
     hashes['AGENTS.md'] = digest(section)
   }
   const manifest = Object.keys(hashes).sort().map((key) => key + '\t' + hashes[key]).join('\n')
-  if (!LEGACY_DIGESTS[target].has(digest(manifest))) return undefined
+  if (!LEGACY_DIGESTS[target].has(digest(manifest))) {
+    const extra = `.${target}/skills/flowneo-multi-agent-discussion/SKILL.md`
+    const data = plan.read(extra)
+    if (!data) return undefined
+    hashes[extra] = digest(data)
+    if (digest(Object.keys(hashes).sort().map(k => k + '\t' + hashes[k]).join('\n')) !== LEGACY_080[target]) return undefined
+    files[extra] = hashes[extra]
+  }
   return { files, section: hashes['AGENTS.md'] }
 }
 
@@ -228,12 +242,12 @@ function skillFiles(pluginRoot: string, target: Target): Map<string, Buffer> {
 }
 
 const MODULE_FILE = '.claude/flowneo/hooks/package.json'
-function hookFiles(pluginRoot: string): Map<string, Buffer> {
+function hookFiles(pluginRoot: string, target: Target = 'claude'): Map<string, Buffer> {
   const files = new Map<string, Buffer>()
   for (const { script } of Object.values(HOOKS)) {
-    files.set(`.claude/flowneo/hooks/${script}`, readFileSync(join(pluginRoot, 'dist/hooks', script)))
+    files.set(`.${target}/flowneo/hooks/${script}`, readFileSync(join(pluginRoot, 'dist/hooks', script)))
   }
-  files.set(MODULE_FILE, Buffer.from(json({ type: 'module' })))
+  files.set(`.${target}/flowneo/hooks/package.json`, Buffer.from(json({ type: 'module' })))
   return files
 }
 
@@ -255,8 +269,8 @@ function loadReceipt(plan: InstallPlan, target: Target): Receipt | undefined {
   const files: Record<string, string> = {}
   for (const [key, hash] of Object.entries(data.files)) {
     const skill = SKILL_PATHS.some((path) => key === `.${target}/skills/${path}`)
-    const hook = target === 'claude' && (key === MODULE_FILE ||
-      Object.values(HOOKS).some(({ script }) => key === `.claude/flowneo/hooks/${script}`))
+    const hook = key === `.${target}/flowneo/hooks/package.json` ||
+      Object.values(HOOKS).some(({ script }) => key === `.${target}/flowneo/hooks/${script}`)
     if ((!skill && !hook) || !validHash(hash)) throw new Error(`安装清单中存在无效记录 ${key}`)
     files[key] = hash
   }
@@ -301,19 +315,25 @@ export function init(opts: InitOpts, cwd: string, pluginRoot: string): string[] 
   const plan = new InstallPlan(cwd)
   const done: string[] = []
   for (const t of targets(opts)) {
-    const hasHooks = t === 'claude' && planSettings(plan, true)
+    const hasHooks = planSettings(plan, true, t)
     const previous = loadReceipt(plan, t) ?? (hasHooks || t === 'codex' ? legacyReceipt(plan, t) : undefined)
     const receipt = previous ?? { files: {} }
     const assets = skillFiles(pluginRoot, t)
-    if (t === 'claude') for (const [key, data] of hookFiles(pluginRoot)) assets.set(key, data)
+    for (const [key, data] of hookFiles(pluginRoot, t)) assets.set(key, data)
     const registered = t === 'claude' ? hasHooks : planAgents(plan, pluginRoot, receipt)
     const legacy = !previous && registered && [...assets].every(([path, bytes]) =>
-      path === MODULE_FILE || plan.read(path)?.equals(bytes))
+      path === MODULE_FILE || path.startsWith('.codex/flowneo/hooks/') || plan.read(path)?.equals(bytes))
     if (t === 'codex' && !previous && registered && !legacy) receipt.preserveSection = true
     planFiles(plan, assets, receipt, legacy)
     plan.set(receiptPath(t), json({ format: 1, version, ...receipt }))
     done.push(`${t} skills`, t === 'claude' ? 'claude hooks + settings' : 'codex AGENTS.md 标记段')
   }
+  const runtime = readFileSync(join(pluginRoot, 'dist/cli.js'))
+  const current = plan.read(RUNTIME)
+  const owned = plan.read(RUNTIME_RECEIPT)?.toString()
+  if (current && !current.equals(runtime) && digest(current) !== owned) throw Error('文件冲突 ' + RUNTIME)
+  if (!current || owned) plan.set(RUNTIME_RECEIPT, digest(runtime))
+  plan.set(RUNTIME, runtime)
   planConfig(plan, pluginRoot)
   plan.apply()
   done.push('.flow-neo/config')
@@ -324,6 +344,7 @@ export function remove(opts: InitOpts, cwd: string): string[] {
   const plan = new InstallPlan(cwd)
   const done: string[] = []
   const dirs = new Set<string>()
+  const removed = new Set<Target>()
   for (const t of targets(opts)) {
     const receipt = loadReceipt(plan, t)
     if (!receipt) {
@@ -341,8 +362,9 @@ export function remove(opts: InitOpts, cwd: string): string[] {
       dirs.add(path.slice(0, path.lastIndexOf('/')))
     }
     done.push(`${t} skills`)
+    removed.add(t)
+    planSettings(plan, false, t)
     if (t === 'claude') {
-      planSettings(plan, false)
       done.push('claude hooks 注销')
     } else if (planRemoveAgents(plan, receipt)) {
       done.push('codex AGENTS.md 标记段移除')
@@ -351,8 +373,15 @@ export function remove(opts: InitOpts, cwd: string): string[] {
     }
     plan.set(receiptPath(t), undefined)
   }
+  if (removed.size && (['claude','codex'] as const).every(t => removed.has(t) || !plan.read(receiptPath(t)))) {
+    const owned = plan.read(RUNTIME_RECEIPT)?.toString()
+    const local = plan.read(RUNTIME)
+    if (owned && local && digest(local) === owned) plan.set(RUNTIME, undefined)
+    else if (local) done.push('保留本地修改 ' + RUNTIME)
+    if (owned) plan.set(RUNTIME_RECEIPT, undefined)
+  }
   plan.apply()
-  if (dirs.has('.claude/flowneo/hooks')) dirs.add('.claude/flowneo')
+  for (const t of removed) if (dirs.has('.' + t + '/flowneo/hooks')) dirs.add('.' + t + '/flowneo')
   for (const dir of dirs) removeEmptyDir(join(cwd, dir))
   return done
 }

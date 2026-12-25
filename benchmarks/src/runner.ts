@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { auditWorkflow, simulationPrompt } from './workflow.ts'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, mkdirSync, writeFileSync, readFileSync, mkdtempSync, cpSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -84,6 +85,12 @@ export async function runCell(
     const metaFile = join(cellDir, 'meta.json')
     writeFileSync(metaFile, JSON.stringify(meta, null, 2), { flag: 'wx' })
     const env = buildEnv()
+    const simulation = randomUUID()
+    const streams: string[] = []
+    if (arm.id === 'flowneo') {
+      env.FLOWNEO_BENCH_RUN = simulation
+      writeFileSync(join(workdir,'.git/flowneo-benchmark'), simulation, { flag: 'wx' })
+    }
     const baseArgs = buildClaudeArgs(arm, opts.model)
     const deadline = Date.now() + opts.timeoutMs
     while (true) {
@@ -101,6 +108,7 @@ export async function runCell(
       segments.push({ exitCode: seg.exitCode, timedOut: seg.timedOut, result: stats.outcome })
       writeFileSync(metaFile, JSON.stringify(meta, null, 2))
       parts.push(stats)
+      streams.push(seg.streamText)
       sessionId = stats.sessionId ?? sessionId
       if (seg.timedOut) {
         status = 'timeout'
@@ -111,7 +119,11 @@ export async function runCell(
         error = seg.errorMessage ?? `第 ${parts.length} 段运行失败，exit=${seg.exitCode}，result=${stats.outcome}`
         break
       }
-      const wait = isWaitingConfirm(stats.lastAssistantText, stats.askUserCalled)
+      let reply
+      try {
+        if (arm.id === 'flowneo') reply = simulationPrompt(workdir, sessionId, simulation)
+      } catch (e) { status = 'error'; error = '流程状态损坏 ' + String(e); break }
+      const wait = reply ? 'confirm' : isWaitingConfirm(stats.lastAssistantText, stats.askUserCalled)
       if (wait && (!sessionId || resumeCount >= opts.maxResume)) {
         status = 'error'
         error = sessionId ? '已达到续轮上限，仍待确认' : '缺少续轮所需的 session_id'
@@ -119,7 +131,7 @@ export async function runCell(
       }
       if (wait) {
         resumeCount += 1
-        prompt = wait === 'archive' ? '迁移至 history' : '确认'
+        prompt = reply ?? (wait === 'archive' ? '迁移至 history' : '确认')
         continue
       }
       break
@@ -127,6 +139,7 @@ export async function runCell(
     // 最后才写入完成标记 result.json，缺少工作区或流的中断记录不能被当作成功。
     cpSync(workdir, join(cellDir, 'workspace'), { recursive: true })
     const result = finish(task, arm, runIdx, workdir, seedSha, parts, resumeCount, status, error)
+    if (arm.id === 'flowneo') result.workflow = auditWorkflow(workdir,streams)
     writeFileSync(join(cellDir, 'result.json'), JSON.stringify(result, null, 2), { flag: 'wx' })
     return result
   } finally {

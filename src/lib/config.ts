@@ -1,46 +1,60 @@
-import { existsSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { readProjectFile } from './install-files.ts'
 
-export interface Config {
-  reminders: { perTurn: boolean }
-  /** archive.strategy 控制 05 归档技能的迁移行为：auto 直接迁移 / manual 仅留工件 / prompt 询问确认 */
-  archive: { strategy: 'auto' | 'manual' | 'prompt' }
-  lint: { routerLimit: number }
-  schema: { strictness: 'strict' | 'loose' }
-  stages: {
-    skipDesign: boolean
-    skipReview: boolean
-    /** 重任务在 01 收尾时自动组织讨论。用户始终可以单独发起或跳过。 */
-    multiAgentDiscussion: boolean
-  }
-}
-
-export const DEFAULT_CONFIG: Config = {
+export const DEFAULT_CONFIG = {
   reminders: { perTurn: true },
-  archive: { strategy: 'prompt' },
+  archive: { strategy: 'prompt' as 'auto' | 'manual' | 'prompt' },
   lint: { routerLimit: 1500 },
-  schema: { strictness: 'loose' },
+  schema: { strictness: 'loose' as 'strict' | 'loose' },
   stages: { skipDesign: false, skipReview: false, multiAgentDiscussion: false },
+  workflow: { guard: 'auto' as 'auto' | 'required' },
+}
+export type Config = typeof DEFAULT_CONFIG
+const enums: Record<string, string[]> = {
+  'archive.strategy': ['auto', 'manual', 'prompt'],
+  'schema.strictness': ['strict', 'loose'],
+  'workflow.guard': ['auto', 'required'],
+}
+const record = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v)
+
+export function inspectConfig(cwd: string) {
+  const config = structuredClone(DEFAULT_CONFIG)
+  const errors: string[] = []
+  try {
+    const file = readProjectFile(cwd, '.flow-neo/config/plugin.config.json')
+    const raw = file ? JSON.parse(file.toString()) : {}
+    if (!record(raw)) throw Error('配置必须为对象')
+    for (const [group, fields] of Object.entries(config)) {
+      const section = raw[group]
+      if (section === undefined) continue
+      if (!record(section)) {
+        errors.push(group)
+        continue
+      }
+      for (const [key, fallback] of Object.entries(fields)) {
+        const name = group + '.' + key
+        const v = section[key]
+        if (v === undefined) continue
+        if (
+          typeof v !== typeof fallback ||
+          (typeof v === 'string' && !enums[name]?.includes(v)) ||
+          (typeof v === 'number' && (!Number.isSafeInteger(v) || v <= 0))
+        )
+          errors.push(name)
+        else Object.assign(fields, { [key]: v })
+      }
+    }
+  } catch (e) {
+    errors.push(String(e))
+  }
+  return { config, errors }
 }
 
 export function readConfig(cwd: string): Config {
-  const file = join(cwd, '.flow-neo/config/plugin.config.json')
-  if (!existsSync(file)) return structuredClone(DEFAULT_CONFIG)
-  try {
-    const raw = JSON.parse(readFileSync(file, 'utf8'))
-    return {
-      reminders: { ...DEFAULT_CONFIG.reminders, ...raw.reminders },
-      archive: { ...DEFAULT_CONFIG.archive, ...raw.archive },
-      lint: { ...DEFAULT_CONFIG.lint, ...raw.lint },
-      schema: { ...DEFAULT_CONFIG.schema, ...raw.schema },
-      stages: {
-        ...DEFAULT_CONFIG.stages,
-        ...raw.stages,
-        // 多代理会产生额外开销，旧配置和非布尔值均不开启。
-        multiAgentDiscussion: raw.stages?.multiAgentDiscussion === true,
-      },
-    }
-  } catch {
-    return structuredClone(DEFAULT_CONFIG)
-  }
+  return inspectConfig(cwd).config
+}
+export function checkedConfig(cwd: string): Config {
+  const { config, errors } = inspectConfig(cwd)
+  if (errors.length) throw Error('INVALID_CONFIG ' + errors.join(', '))
+  return config
 }

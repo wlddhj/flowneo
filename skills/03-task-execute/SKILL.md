@@ -1,34 +1,25 @@
 ---
 name: flowneo-task-execute
-description: FlowNeo 阶段三·分任务编码执行。当本任务 status.md 的 stage 为 3 时使用。严格按已确认的 02-design-plan.md 拆解执行，配置跳过设计时遵循 01 的目标与边界。记录至 03-task-record.md，全部完成后推进到阶段 4。
+description: FlowNeo 阶段三开发执行。按已批准快照或合法配置豁免执行任务，记录自测，交给工作流选择审查或交付。
 ---
 
 # 阶段三：分任务编码执行
 
-目标：严格按 本任务 02-design-plan.md 逐任务落地，保证开发与设计一致。
+## 开工检查
 
-<HARD-GATE>
-只能实施 本任务 02-design-plan.md「四、任务拆解」表中列出的任务；表外变更必须先回写 02 再实施。
-开工守门：02-design-plan.md 必须已落痕「## 确认记录」节（用户设计确认）方可编码；缺失时禁止直接开工——先输出该设计的关键要点与待确认项向用户补确认，回写「确认记录」后继续（升级前进行中的旧任务同样以补确认方式通过，不硬阻断）。
-若 config.stages.skipDesign=true 跳过了 02：按 01-need-explore.md 的核心目标编码，03 记录首行标注「设计简化：跳过 02」（该通道豁免确认守门）。
-</HARD-GATE>
-
-## 执行步骤
-
-1. 前置守门：校验 本任务 02-design-plan.md 的「## 确认记录」节（skipDesign 跳过 02 时豁免）；缺失则按 HARD-GATE 补确认落痕后再继续
-2. 读取本任务 02-design-plan.md 的「四、任务拆解」。若配置跳过 02，则按 01 的目标、边界、验收标准和用户裁决执行。多 Agent 讨论中的建议不能单独授权表外变更。
-3. 按优先级与依赖顺序逐项执行：编码 → 自测（可运行则实际运行验证）→ 在 03-task-record.md 表格记一行
-4. 遇到设计未覆盖的情况：先回写补充 02-design-plan.md 再编码，禁止即兴偏离
-5. 全部任务完成后汇总自测结果，更新 status.md：stage: 4，artifacts 追加 03-task-record.md
-6. 用 Skill 工具调用 flowneo-code-review 进入阶段四
+1. 按 Router 运行 task status SLUG --session ID。必须为 implementing 且 canImplement=true，核对 taskId、session、runId、scope、answers、policy。禁止代用户开工。
+2. 读取 design show SLUG --session ID 对应的快照和最终选择。按依赖执行并测试。免设计按 01 实施，记录豁免。任何阻断或撤回都停止新写入，展示已有差异，不擅自回滚。
+3. 表外需求先 design revise SLUG --to 1，技术方案变化先 design revise SLUG。重新批准开工前不得改动业务代码。
+4. 记录实际测试命令、失败、限制和结果。复核范围内相对首次开工的完整变化。填 03-task-record.md，在末尾加入唯一的 ~~~flowneo 清单，按实际情况替换示例。
+5. 执行 task finish SLUG，只有进入 reviewing 才调用 flowneo-code-review。进入 delivering 时调用 flowneo-git-archive 并披露免审查。
 
 ## 编码守则（贯穿全部任务）
 
 - 最小实现阶梯：动手前按序取第一个成立的档——代码库已有可复用 → 标准库/平台特性 → 已装依赖 → 最小新代码；禁止无人要求的抽象、配置项与「以后会用」代码
-- 引入新依赖须 02 已背书，未背书先回写 02 再用
+- 引入新依赖须 02 已背书，未背书先退回设计再审批
 - 懒于方案、不懒于变更：变更波及的 callers/测试/fixtures 一并完成，不留半成品
 - 不可削减：信任边界校验、防数据丢失的错误处理、安全、02 明确要求的行为
-- 临时取舍落痕：实现层已知限度的取舍写代码注释 `flowneo-shortcut: <限制>, <何时升级>`，并在 03 记录表格「问题与解决」列登记同标记；设计未覆盖的功能决策不适用本标记——先回写 02（步骤 4）
+- 临时取舍落痕：实现层已知限度的取舍写代码注释 `flowneo-shortcut: <限制>, <何时升级>`，并在 03 记录表格「问题与解决」列登记同标记；设计未覆盖的功能决策不适用本标记——退回 02 重新审批
 
 ## 03-task-record.md 模板
 
@@ -40,9 +31,8 @@ description: FlowNeo 阶段三·分任务编码执行。当本任务 status.md �
 ## 自测结果
 - <执行了什么验证，结果如何>
 
-## 完成条件
+~~~flowneo
+{"runId":"替换为当前执行批次","tasks":["T1"],"changed":["src/export.ts"],"tests":"实际执行命令与结果","passed":false}
+~~~
 
-- [ ] 02 任务拆解表中所有任务均 done
-- [ ] 无未记录的文件变更
-- [ ] status.md 已更新至 stage: 4
-- [ ] 用 Skill 工具调用 flowneo-code-review 进入阶段四
+测试全部通过后才允许将 passed 改为 true。返工必须重新测试并更新 runId。

@@ -34,7 +34,8 @@ function makePluginRepo(): string {
   mkdirSync(join(root, 'config'), { recursive: true })
   writeFileSync(join(root, 'config/plugin.config.json'), JSON.stringify({ lint: { routerLimit: 1500 } }))
   mkdirSync(join(root, 'dist/hooks'), { recursive: true })
-  for (const h of ['session-start.js', 'user-prompt-submit.js', 'post-tool-use.js']) {
+  writeFileSync(join(root, 'dist/cli.js'), 'console.log("flowneo")')
+  for (const h of ['pre-tool-use.js','session-start.js', 'user-prompt-submit.js', 'post-tool-use.js']) {
     writeFileSync(join(root, `dist/hooks/${h}`), `console.log('${h}')`)
   }
   writeFileSync(join(root, 'AGENTS-flowneo.md'), SECTION)
@@ -72,7 +73,7 @@ describe('copyHooks', () => {
 })
 
 describe('mergeHooksSettings', () => {
-  it('settings.json 不存在时创建并写入三个事件 hooks（相对路径）', () => {
+  it('settings.json 不存在时创建并写入四个事件 hooks（相对路径）', () => {
     mergeHooksSettings(cwd)
     const settings = JSON.parse(readFileSync(join(cwd, '.claude/settings.json'), 'utf8'))
     expect(settings.hooks.SessionStart[0].hooks[0].command).toBe('node .claude/flowneo/hooks/session-start.js')
@@ -419,7 +420,8 @@ describe('安装数据保护', () => {
     init(claude, cwd, pluginRoot)
     const hooks = JSON.parse(read(settings)).hooks
     expect(hooks.SessionStart).toHaveLength(2)
-    expect(hooks.PostToolUse[0].matcher).toBe('Write|Edit|MultiEdit')
+    expect(hooks.PostToolUse[0].matcher).toBeUndefined()
+    expect(hooks.PreToolUse[0].hooks[0].command).toMatch(/pre-tool-use/)
     expect(hooks.SessionStart[1].matcher).toBe('startup|resume|clear|compact')
     remove(claude, cwd)
     expect(JSON.parse(read(settings)).hooks.SessionStart).toEqual([{ matcher: 'resume', hooks: [user] }])
@@ -539,5 +541,24 @@ describe('安装数据保护', () => {
     put(path, JSON.stringify(receipt))
     expect(() => remove(codex, cwd)).toThrow(/清单/)
     expect(read(other)).toBe(read(skill))
+  })
+})
+
+describe('双端 Hook 与共用 CLI 的所有权', () => {
+  it('重复注册与分端卸载保留第三方 Codex Hook 和共用 CLI', () => {
+    mkdirSync(join(cwd,'.codex'),{recursive:true})
+    const file=join(cwd,'.codex/hooks.json')
+    const custom={type:'command',command:'echo keep'}
+    writeFileSync(file,JSON.stringify({hooks:{PreToolUse:[{hooks:[custom]}]}}))
+    for (const target of ['codex','claude','codex'] as const) init({target,scope:'project'},cwd,pluginRoot)
+    expect(JSON.parse(readFileSync(file,'utf8')).hooks.PreToolUse).toHaveLength(2)
+    remove({target:'codex',scope:'project'},cwd)
+    expect(JSON.parse(readFileSync(file,'utf8')).hooks).toEqual({PreToolUse:[{hooks:[custom]}]})
+    const runtime=join(cwd,'.flow-neo/runtime/flowneo.mjs')
+    expect(existsSync(runtime)).toBe(true)
+    writeFileSync(runtime,'local')
+    expect(() => init({target:'claude',scope:'project'},cwd,pluginRoot)).toThrow('冲突')
+    remove({target:'claude',scope:'project'},cwd)
+    expect(readFileSync(runtime,'utf8')).toBe('local')
   })
 })

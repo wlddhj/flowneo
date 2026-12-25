@@ -11,7 +11,7 @@
 
 | AI 编码的日常 | FlowNeo 的回答 |
 |---|---|
-| 需求没说清就开写，返工到天亮 | **设计确认**。技能要求 02 方案落盘后列出问题、等待确认并记录结论。当前 Hook 只作提醒，无法阻止提前编码 |
+| 需求没说清就开写，返工到天亮 | **设计确认**。提交快照后等待用户批准与开工。受支持的工具由写前 Hook 检查阶段和范围 |
 | 「它刚才改了什么？」 | **五阶段工件**：需求 / 设计 / 编码记录 / 审查报告 / 归档总结全程落痕，`.flow-neo/history/` 永不覆盖 |
 | 小改一行也要走全流程 | **按需求信号分流**。轻任务可跳过文档，重任务按五阶段处理。会话提醒仍有少量开销 |
 | 多个任务改着改着串了 | **会话级绑定**：多任务并行互不干扰，`任务列表` / `继续 <名称>` 断点续作 |
@@ -69,7 +69,7 @@ ZCode（走 Claude Code 兼容层，v0.5.0+ 实测可用）：
 
 安装后任意会话中：
 
-- **轻任务**（改 Bug / 改配置 / 补注释 / 单点修复，不新增文件）：直接说需求，FlowNeo 走轻量流——零文件、不留任何痕迹
+- **轻任务**（改 Bug / 改配置 / 补注释 / 单点修复，不新增文件）：直接说需求，FlowNeo 走轻量流程，不创建五阶段工件
 - **重任务**（新功能 / 命令 / 接口 / 模块重构 / 明言多文件）：说「新任务 <名称>」，FlowNeo 引导走五阶段；**按需求信号判定，不预判文件数，拿不准判重**
 - 编码中对实现层的已知限度取舍，写 `flowneo-shortcut: <限制>, <何时升级>` 注释（阶段四审查收割核对）
 
@@ -105,9 +105,55 @@ $flowneo-multi-agent-discussion 管理员切换租户后，登录续期应该保
 
 ## 五阶段工作流（重任务）
 
-1. 需求探索 → 2. 结构化四阶设计（**设计档位：全量/精简按任务类型自适应**——需求规格 / 功能设计 / 架构数据或技术要点 / 任务拆解）→ **用户确认门禁**（02 落盘后停等，统一输出待确认问题清单，用户全部确认并落痕「确认记录」后才进编码；skipDesign 快速通道豁免）→ 3. 分任务编码 → 4. 代码自查 → 5. 交付归档
+1. **需求探索**。01 列出范围和带 A 编号的验收项。用户明确要求先看方案时，本任务强制进入设计。
+2. **提交与确认**。02 末尾用 [设计清单](./skills/02-design-plan/SKILL.md) 声明文件范围、选项和任务依赖。提交会冻结 01、02 正文和清单，返回当前请求编号。空模板和确认标题不能授权。
+3. **开发**。只在 `implementing` 且 `canImplement=true` 时修改批准范围内的文件。03 登记当前 runId、变更清单和真实自测结果。
+4. **审查**。通过后交付。代码缺陷退回 03 并重新测试，设计变动退回 02，需求变更退回 01。
+5. **交付**。05 汇总成果和豁免，按项目策略等待归档选择、保留或迁移。提交、推送、发布与部署另需授权。
 
-每任务独立 `.flow-neo/tasks/<slug>/` 目录（status.md + 01～05 工件），会话级绑定 `.flow-neo/sessions/<session-id>.md` 支持多任务并行，交付后迁移 `.flow-neo/history/` 形成永不覆盖的版本快照。CC 端还有 PostToolUse 工件校验：写 01～05 工件缺章节时自动提醒（仅警告不阻断）。
+### 如何回复
+
+示例编号 `8F02B331AC` 仅作演示，实际以最新卡片中的 requestId 为准。使用独立一条消息，避免带入引文、其他意图或条件。
+
+| 你的回复 | 结果 |
+|---|---|
+| `Q1 选 B 8F02B331AC` | 保存部分答案并刷新请求编号 |
+| `批准 8F02B331AC` | 所有问题均已回答后批准，等待开工 |
+| `按推荐批准并开工 8F02B331AC` | 仅补齐允许采用推荐值的未答项，批准并检查开工条件 |
+| `开工 8F02B331AC` | 针对已批准的方案或符合条件的免设计任务开工 |
+| `撤回 8F02B331AC` | 停止后续受控写入，保留现场 |
+| `归档 8F02B331AC` 或 `保留 8F02B331AC` | 仅在交付完成后处理归档选择 |
+
+未答、含糊回复和工具失败都会保留断点。01 或 02 除换行以外的变更会使旧批准失效。发现提前写入时先核对文件差异，确认保留现场后再恢复。已发出的外部操作可能仍在运行。
+
+### 任务命令与恢复
+
+在项目根目录执行。项目安装可用 `node .flow-neo/runtime/flowneo.mjs` 替代下列命令中的 `flowneo`。插件安装使用当前插件的 `dist/cli.js`。避免不同版本同时写入。
+
+```sh
+flowneo doctor --session SID
+flowneo task new order-export --session SID --design
+flowneo task status order-export --session SID
+flowneo task finish order-export --session SID
+flowneo design submit order-export --session SID
+flowneo design show order-export --session SID
+flowneo design diff order-export --revision 1
+```
+
+上例在完成 01 后调用 task finish，准备好 02 后调用 design submit。diff 在已有新版时查看与 R1 的差异。脚本操作可附带 `--id TASK_ID --seq N --action-id UNIQUE`，拒绝过期版本与冲突重放。必要时由用户在独立交互终端运行 `design answer`、`design approve`、`task start` 或 `design revoke` 加任务 slug。拒绝非交互代签。
+
+每任务目录中的 `workflow.json` 保存状态与流转日志，`status.md` 仅供阅读。快照保存在 `revisions/`，执行批次存放在 `runs/`，工具观测存放在 `observations/`。默认不记录完整对话和补丁。不要修改这些受管文件。
+
+- `task list` 查看任务。没有会话 ID 时可显式选中任务查看或准备草稿，匿名工具不继承执行权。需要自动执行前用 `task bind SLUG --session SID` 明确绑定。交接需要用户确认。
+- `task pause SLUG --session SID` 暂停并保留断点。用户可用 `恢复 编号` 或交互终端的 `task resume SLUG` 恢复。
+- `task migrate SLUG` 只预览旧任务，核对后追加 `--apply TOKEN` 备份并迁移。已有 03 记录会保留，后续工作需重新授权。历史目录保持只读。
+- `archive move SLUG` 可稍后迁移已保留的任务。迁移中断用 `archive recover SLUG`。源和目标有冲突时保留两处，待人工核对。
+
+### 写前检查的范围
+
+Claude Code 与 Codex 可通过同步 PreToolUse 在工具执行前拒绝请求。Codex 项目和插件均应先在 `/hooks` 检查并信任准确的 Hook 定义。安装后检查 `doctor --session SID` 的入口、最近事件与覆盖状态。ZCode 目前按宿主实际回调能力处理。[Claude Code Hook 参考](https://code.claude.com/docs/en/hooks#pretooluse) 和 [Codex Hook 参考](https://learn.chatgpt.com/docs/hooks) 说明了各自的事件与限制。
+
+默认策略 `auto` 在可控入口校验阶段和路径。开发阶段的任意 Shell 命令无法逐文件验证，须对照变更清单。严格策略 `required` 只放行已经探测的文件工具。探测方式见[测试方法](./docs/testing.md)。未加载、超时、宿主忽略拒绝、外部编辑器及同账号主动篡改均超出保证。渠道信息不能证明自然人身份。
 
 ### 设计档位（全量 / 精简）
 
@@ -136,7 +182,7 @@ $flowneo-multi-agent-discussion 管理员切换租户后，登录续期应该保
 | 持续注入 | 重注入，常驻高 | 精简 Router ≤1.5K + 每轮轻提醒 |
 | 任务分流 | 一刀切全流程 | 轻重双流，轻任务零文档 |
 | 设计 | 规格与设计分离 | 四阶递进单文档 + 全量/精简档位 |
-| 设计确认 | 设计定即开工 | 02 落盘停等确认，清单全亮 + 确认记录落痕守门 |
+| 设计确认 | 设计定即开工 | 版本快照、逐项选择、批准与开工分别记录 |
 | 多任务 | 单活跃任务 | 多任务并行 + 会话级绑定 |
 | 工件校验 | 无 | PostToolUse 章节校验（仅 CC 端） |
 | 可配置化 | 规则臃肿难改 | 五组配置开关（含跳阶段） |
@@ -146,15 +192,16 @@ $flowneo-multi-agent-discussion 管理员切换租户后，登录续期应该保
 
 ## 配置
 
-`.flow-neo/config/plugin.config.json`（`flowneo init` 自动生成）五组字段：
+`.flow-neo/config/plugin.config.json`由 `flowneo init` 初始化。已有配置原样保留，缺失字段使用默认值。
 
 | 字段 | 默认值 | 状态 |
 |---|---|---|
-| `reminders.perTurn` | `true` | 已生效——每轮轻提醒开关 |
+| `reminders.perTurn` | `true` | 关闭普通提醒不会停用必要的阶段检查 |
 | `archive.strategy` | `"prompt"` | 已生效——05 归档技能按策略切换（auto 直接迁移 / manual 仅留工件 / prompt 询问确认） |
 | `lint.routerLimit` | `1500` | 已生效——`flowneo lint` 实读 Router token 上限 |
 | `schema.strictness` | `"loose"` | 已生效——PostToolUse 校验警告分级（strict 话术升级） |
-| `stages.skipDesign` / `skipReview` | `false` | 已生效——Router/技能话术感知跳阶段（与设计档位正交：skipDesign 整段跳过 02；档位是 02 内部裁剪） |
+| `stages.skipDesign` / `skipReview` | `false` | 仅布尔值 `true` 可以豁免对应阶段，任务创建时固定。免设计仍须明确开工，免审查仍须自测 |
+| `workflow.guard` | `"auto"` | 自动使用可用通道。`required` 在缺少探测证据时阻止受管开发 |
 | `stages.multiAgentDiscussion` | `false` | 布尔值 `true` 让新重任务在阶段一收尾时自动讨论一次。轻任务和后续阶段不会自动调用 |
 
 ## 文档

@@ -3,5 +3,6 @@
   "archive": { "strategy": "prompt" },
   "lint": { "routerLimit": 1500 },
   "schema": { "strictness": "loose" },
+  "workflow": { "guard": "auto" },
   "stages": { "skipDesign": false, "skipReview": false, "multiAgentDiscussion": false }
 }

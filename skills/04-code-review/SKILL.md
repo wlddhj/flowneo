@@ -1,37 +1,20 @@
 ---
 name: flowneo-code-review
-description: FlowNeo 阶段四·代码自查审查。当本任务 status.md 的 stage 为 4 时使用。对照 本任务 02-design-plan.md 审查全部变更（设计一致性/逻辑边界/规范/性能安全），修复问题并产出 .flow-neo/tasks/<slug>/04-code-review.md。
+description: FlowNeo 阶段四代码审查。只读核验已完成的变更和验证证据，发现问题按类型退回，通过后进入交付。
 ---
 
 # 阶段四：代码自查审查
 
-目标：自查漏洞、规范代码、对齐设计、修复隐性 Bug。所有代码变更必须审查。
-
-```
-NO REVIEW CLOSED WITHOUT ROOT CAUSE NAMED
-```
-
-> 若 `.flow-neo/config/plugin.config.json` 的 `stages.skipReview=true`，本阶段可跳过：直接用 Skill 工具调用 flowneo-git-archive，并在 05 归档记录标注「跳过审查」。
+先确认 task status SLUG --session ID 处于 reviewing，读取 design show SLUG --session ID、选择表和 03 记录。审查阶段只允许直接编辑 04-code-review.md。复测需要写入时使用隔离副本或退回 03。
 
 ## 审查清单（逐项执行）
 
-1. 设计一致性：实现与 本任务 02-design-plan.md 逐条比对，偏差要么修复、要么回写设计
+1. 设计一致性：实现与 本任务 02-design-plan.md 逐条比对，偏差按下方规则退回处理
 2. 逻辑与边界：空值、越界、并发、资源释放、异常路径
 3. 代码规范：命名、重复代码、死代码、无用依赖
 4. 性能与安全：N+1 查询、超大内存占用、注入/XSS/敏感信息硬编码
 5. shortcut 收割：检索本次变更中的 `flowneo-shortcut:` 注释，逐条核对已登记进 03-task-record.md——未登记的补录，限度已消除的删除注释并同步登记
-6. 修复发现的问题并逐条记录
-
-## 具体批评 vs 泛化指责（对照）
-
-❌ 泛化：这段代码可读性差
-✅ 具体：router.ts:23 `pick` 闭包每次 new RegExp，可提为常量 RE_TASK
-
-❌ 泛化：错误处理不够
-✅ 具体：tasks.ts:19 readBinding 未校验 sessionId 含 `/`，可能路径注入
-
-❌ 泛化：性能有问题
-✅ 具体：listTasks 对每个任务 new RegExp 2 次，可常量化
+6. 在 04 登记问题、依据、根因和退回目标。
 
 ## 04-code-review.md 模板
 
@@ -50,6 +33,7 @@ NO REVIEW CLOSED WITHOUT ROOT CAUSE NAMED
 ## shortcut 收割
 - <本次变更中 flowneo-shortcut 清单与登记核对结论，或「无」>
 
-## 完成条件
+## 流转
 
-清单 6 项全部执行；发现的问题全部处理；status.md 更新至 stage: 5；用 Skill 工具调用 flowneo-git-archive。
+- 代码缺陷用 review return SLUG --to 3 --reason BUG-1。退回 03 修复后重新测试送审。设计问题用 --to 2，范围问题用 --to 1。
+- 通过时在审查结果章节独立写「结论：通过」，再单独写「runId: 当前批次」。执行 review pass SLUG。进入 delivering 后再调用 flowneo-git-archive。

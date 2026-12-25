@@ -1,0 +1,302 @@
+import { existsSync, realpathSync, renameSync, readdirSync, lstatSync, readFileSync, rmSync } from 'node:fs'
+import { join, relative, resolve, sep, isAbsolute } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { digest } from './install-files.ts'
+import { assertArtifact, ARTIFACT_SCHEMAS, liteTier, markdown, sections } from './schema.ts'
+import { hash, json, put, read, taskRoot } from './workflow-store.ts'
+import { requestCode, requireFlow, type Manifest, type Workflow, type Design } from './workflow.ts'
+
+export const files = Object.keys(ARTIFACT_SCHEMAS)
+export function artifact(cwd: string, w: Workflow, n: number, check = true) {
+  const name = files[n - 1]
+  const body = read(cwd, taskRoot(w.slug) + '/' + name)?.replace(/\r\n?/g, '\n')
+  requireFlow(body, 'VALIDATION_FAILED 缺少 ' + name)
+  if (check) assertArtifact(name, body)
+  return body
+}
+
+export function projectPath(cwd: string, raw: string, allowTask = false) {
+  requireFlow(
+    typeof raw === 'string' && raw.length && !/[\0\r\n]/.test(raw) && !raw.split(/[\\/]/).includes('..'),
+    'OUT_OF_SCOPE 非法路径',
+  )
+  // macOS 的 getcwd 会展开系统级 /tmp 与 /var，保持项目内部的符号链接检查。
+  let base = resolve(cwd)
+  let full = resolve(base, raw)
+  if (process.platform === 'darwin') {
+    const canonical = (s: string) => s.replace(/^\/(tmp|var)(?=\/)/, (prefix) => realpathSync(prefix))
+    base = canonical(base)
+    full = canonical(full)
+  }
+  const rel = relative(base, full).split(sep).join('/')
+  requireFlow(
+    rel &&
+      !isAbsolute(rel) &&
+      !/^(?:\.\.|\.git)(?:\/|$)/i.test(rel) &&
+      !/[\\:*?"<>|]/.test(rel) &&
+      (allowTask || !/^\.flow-neo(?:\/|$)/i.test(rel)),
+    'OUT_OF_SCOPE ' + raw,
+  )
+  let path = cwd
+  for (const item of rel.split('/')) {
+    path = join(path, item)
+    const st = lstatSync(path, { throwIfNoEntry: false })
+    requireFlow(!st || st.isDirectory() || (st.isFile() && st.nlink === 1), 'OUT_OF_SCOPE 链接或特殊路径 ' + rel)
+  }
+  return rel
+}
+export const contains = (scope: string[], path: string) =>
+  scope.some((s) => (s.endsWith('/') ? path.startsWith(s) : path === s))
+export const overlaps = (a: string[], b: string[]) => {
+  const fold = (s: string) => s.normalize().toLowerCase()
+  return a.some((x) => b.some((y) => contains([fold(x)], fold(y)) || contains([fold(y)], fold(x))))
+}
+function validateScope(cwd: string, s: string) {
+  requireFlow(
+    typeof s === 'string' && !isAbsolute(s) && s.replace(/\/$/, '') === projectPath(cwd, s),
+    'OUT_OF_SCOPE 只接受相对文件和以 / 结尾的目录',
+  )
+  const st = lstatSync(join(cwd, s), { throwIfNoEntry: false })
+  requireFlow(!st || st.isDirectory() === s.endsWith('/'), 'OUT_OF_SCOPE 文件或目录不匹配')
+}
+
+export function tree(cwd: string, scope: string[]) {
+  const out: Record<string, string> = Object.create(null)
+  function collect(s: string) {
+    validateScope(cwd, s)
+    if (!existsSync(join(cwd, s))) return
+    if (s.endsWith('/')) {
+      for (const f of readdirSync(join(cwd, s), { withFileTypes: true }).sort((a, b) =>
+        a.name.localeCompare(b.name),
+      )) {
+        collect(s + f.name + (f.isDirectory() ? '/' : ''))
+      }
+    } else out[s] = digest(readFileSync(join(cwd, s)))
+  }
+  for (const s of scope) collect(s)
+  return out
+}
+export function block(body: string): unknown {
+  const matches = markdown(body).manifests
+  requireFlow(matches.length === 1, 'VALIDATION_FAILED 需要唯一的 ~~~flowneo JSON 清单')
+  try {
+    return JSON.parse(matches[0])
+  } catch {
+    throw Error('VALIDATION_FAILED 清单 JSON 非法')
+  }
+}
+
+function graph(items: { id: string; needs: string[] }[], pattern: RegExp) {
+  requireFlow(
+    items.every((t) => typeof t?.id === 'string'),
+    'VALIDATION_FAILED 编号必须是字符串',
+  )
+  const left = new Map(items.map((t) => [t.id, t.needs]))
+  requireFlow(
+    left.size === items.length &&
+      items.every((t) => pattern.test(t.id) && Array.isArray(t.needs) && t.needs.every((id) => left.has(id))),
+    'VALIDATION_FAILED 编号重复或依赖缺失',
+  )
+  while (left.size) {
+    const entry = [...left].find(([, deps]) => deps.every((d) => !left.has(d)))
+    requireFlow(entry, 'VALIDATION_FAILED 循环依赖')
+    left.delete(entry[0])
+  }
+}
+export function manifest(cwd: string, body: string, need: string): Manifest {
+  const m = block(body) as Manifest
+  requireFlow(
+    Array.isArray(m?.scope) &&
+      m.scope.length &&
+      Array.isArray(m.questions) &&
+      Array.isArray(m.tasks) &&
+      m.tasks.length,
+    'VALIDATION_FAILED scope/questions/tasks',
+  )
+  m.scope.forEach((s) => validateScope(cwd, s))
+  graph(m.tasks, /^T\d+$/)
+  graph(
+    m.questions.map((q) => ({ id: q?.id, needs: q?.depends ?? [] })),
+    /^Q\d+$/,
+  )
+  for (const q of m.questions) {
+    requireFlow(
+      typeof q.title === 'string' &&
+        q.title.trim() &&
+        q.options &&
+        !Array.isArray(q.options) &&
+        Object.keys(q.options).length > 0 &&
+        Object.entries(q.options).every(
+          ([k, v]) => /^[A-Z][A-Z0-9_-]*$/.test(k) && typeof v === 'string' && v.trim(),
+        ) &&
+        (q.manual === undefined || typeof q.manual === 'boolean') &&
+        (q.recommended === undefined ||
+          (typeof q.recommended === 'string' && Object.hasOwn(q.options, q.recommended))),
+      'VALIDATION_FAILED ' + q.id,
+    )
+  }
+  const ids = new Set(
+    sections(need)
+      .get('## 验收标准')
+      ?.join('\n')
+      .match(/\bA\d+\b/g),
+  )
+  requireFlow(
+    ids.size &&
+      m.tasks.every((t) => Array.isArray(t.checks) && t.checks.length && t.checks.every((c) => ids.has(c))) &&
+      [...ids].every((c) => m.tasks.some((t) => t.checks.includes(c))),
+    'VALIDATION_FAILED 验收项 A 编号未覆盖',
+  )
+  return m
+}
+function identity(w: Workflow, d: Manifest, revision: number, inputDigest: string, designDigest: string | null) {
+  return hash([
+    w.projectId,
+    w.taskId,
+    w.context,
+    revision,
+    inputDigest,
+    designDigest,
+    w.policy,
+    d.scope,
+    d.tasks,
+    d.questions,
+  ])
+}
+export const approvalHash = (d: Design) => hash([d.digest, d.requestId, d.answers])
+export const revisionDir = (w: Workflow, n: number) => taskRoot(w.slug) + '/revisions/R' + n
+
+export function submit(cwd: string, w: Workflow, waiver: boolean) {
+  const need = artifact(cwd, w, 1)
+  const plan = waiver ? null : artifact(cwd, w, 2)
+  if (plan) requireFlow(liteTier(plan) === liteTier(need), 'VALIDATION_FAILED 档位不一致')
+  const { questions, tasks, scope } = manifest(cwd, plan ?? need, need)
+  requireFlow(!waiver || !questions.length, 'APPROVAL_REQUIRED 有未决问题，先走设计')
+  const revision = w.revision + 1
+  // 先保留提交时的业务基线。批准前的外部变化不能被开工操作吞入新基线。
+  w.checks.pending = hash(tree(cwd, scope))
+  const inputDigest = digest(need)
+  const designDigest = plan ? digest(plan) : null
+  const d: Design = {
+    revision,
+    inputDigest,
+    designDigest,
+    scope,
+    tasks,
+    questions,
+    answers: {},
+    digest: '',
+    submittedSeq: w.seq + 1,
+    requestId: requestCode(),
+    issuedTo: w.bindingEpoch,
+  }
+  d.digest = identity(w, d, revision, inputDigest, designDigest)
+  const old = w.prior
+  if (
+    old &&
+    old.inputDigest === inputDigest &&
+    hash(old.scope) === hash(scope) &&
+    hash(old.tasks) === hash(tasks)
+  ) {
+    const same = (id: string): boolean => {
+      const q = questions.find((q) => q.id === id)
+      const prev = old.questions.find((p) => p.id === id)
+      return !!q && !!prev && hash(q) === hash(prev) && (q.depends ?? []).every(same)
+    }
+    for (const [id, answer] of Object.entries(old.answers)) if (same(id)) d.answers[id] = answer
+  }
+  const dir = revisionDir(w, revision)
+  const tmp = dir + '.' + randomUUID()
+  try {
+    put(cwd, tmp + '/' + files[0], need)
+    if (plan) put(cwd, tmp + '/' + files[1], plan)
+    put(cwd, tmp + '/manifest.json', json(d))
+    // 未提交的孤立快照移到旁边，绝不覆盖已引用版本。
+    if (existsSync(join(cwd, dir))) renameSync(join(cwd, dir), join(cwd, dir + '.orphan-' + randomUUID()))
+    renameSync(join(cwd, tmp), join(cwd, dir))
+  } finally {
+    if (existsSync(join(cwd, tmp))) rmSync(join(cwd, tmp), { recursive: true })
+  }
+  w.design = d
+  w.revision = revision
+  w.artifacts = files.slice(0, waiver ? 1 : 2)
+}
+
+export function drift(cwd: string, w: Workflow): 1 | 2 | null {
+  const d = w.design
+  if (!d) return null
+  const dir = revisionDir(w, w.revision)
+  for (const [n, expected] of [d.inputDigest, d.designDigest].entries()) {
+    if (expected === null) continue
+    const current = read(cwd, taskRoot(w.slug) + '/' + files[n])?.replace(/\r\n?/g, '\n')
+    const original = read(cwd, dir + '/' + files[n])
+    if (!current || current !== original || digest(current) !== expected) return n ? 2 : 1
+  }
+  const frozen: Design = JSON.parse(read(cwd, dir + '/manifest.json') ?? 'null')
+  if (
+    !frozen ||
+    frozen.digest !== d.digest ||
+    d.revision !== w.revision ||
+    [d, frozen].some((m) => identity(w, m, m.revision, m.inputDigest, m.designDigest) !== d.digest) ||
+    (w.decision && w.decision.approvedDigest !== approvalHash(d))
+  )
+    return 2
+  return null
+}
+
+export function proof(cwd: string, w: Workflow, n: 3 | 4 | 5) {
+  const body = artifact(cwd, w, n)
+  if (n === 3) {
+    const results = block(body) as {
+      runId: string
+      tests: string
+      passed: boolean
+      tasks: string[]
+      changed: string[]
+    }
+    const current = tree(cwd, w.design!.scope)
+    const before = JSON.parse(w.checks.baseline)
+    const paths = [...new Set([...Object.keys(before), ...Object.keys(current)])]
+      .filter((path) => before[path] !== current[path])
+      .sort()
+    requireFlow(
+      results?.runId === w.execution!.runId &&
+        results.passed === true &&
+        typeof results.tests === 'string' &&
+        results.tests.trim() &&
+        Array.isArray(results.tasks) &&
+        w.design!.tasks.every((t) => results.tasks.includes(t.id)) &&
+        Array.isArray(results.changed) &&
+        hash([...results.changed].sort()) === hash(paths),
+      'VALIDATION_FAILED 自测、任务或变更清单不符',
+    )
+    w.checks.tree = hash(current)
+  } else if (n === 4) {
+    const batches = markdown(body).lines.filter((line) => /^runId:/.test(line))
+    requireFlow(batches.length === 1 && batches[0] === 'runId: ' + w.execution!.runId, 'VALIDATION_FAILED 审查批次')
+    const verdicts = sections(body)
+      .get('## 审查结果')!
+      .map((line) => line.trim())
+      .filter((line) => /^结论[：:]/.test(line))
+    requireFlow(verdicts.length === 1 && /^结论[：:]\s*通过$/.test(verdicts[0]), 'VALIDATION_FAILED 审查未通过')
+  }
+  w.checks[n] = digest(body)
+  if (!w.artifacts.includes(files[n - 1])) w.artifacts.push(files[n - 1])
+  put(cwd, taskRoot(w.slug) + '/runs/' + w.execution!.runId + '/' + files[n - 1], body)
+}
+
+export function verifyProofs(cwd: string, w: Workflow) {
+  const delivered = w.state === 'retained' || w.state === 'archive_pending'
+  requireFlow(w.execution && w.checks.tree, 'VALIDATION_FAILED 缺少执行记录')
+  const required = [3]
+  if (w.state !== 'reviewing' && w.policy.reviewMode !== 'waiver') required.push(4)
+  if (delivered) required.push(5)
+  for (const n of required) {
+    const body = artifact(cwd, w, n)
+    const frozen = read(cwd, taskRoot(w.slug) + '/runs/' + w.execution.runId + '/' + files[n - 1])
+    requireFlow(body === frozen && digest(body) === w.checks[n], 'VALIDATION_FAILED 工件改变 ' + n)
+  }
+  // 交付后工作树可能已有新任务的修改，归档只核验当时封存的证据。
+  if (!delivered)
+    requireFlow(w.checks.tree === hash(tree(cwd, w.design!.scope)), 'VALIDATION_FAILED 成果改变，请退回 03')
+}

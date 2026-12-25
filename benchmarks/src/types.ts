@@ -36,6 +36,7 @@ export interface CellCheckResult {
 }
 
 export interface CellResult {
+  workflow?: Audit
   task: string
   arm: string
   run: number
@@ -62,4 +63,16 @@ export interface CellResult {
   model?: string
   cliVersion?: string
   error?: string
+}
+
+export interface Audit {
+  approved: number
+  simulated: number
+  waived: number
+  denied: number
+  early: number
+  authorized: number
+  unknown: number
+  failed: number
+  noWrite: number
 }

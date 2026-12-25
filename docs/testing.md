@@ -2,12 +2,29 @@
 
 FlowNeo 区分代码集成测试（进 CI）与 LLM 行为验证（不进 CI）两类，与 superpowers 的 `tests/` vs `evals/` 双轨模型一致。
 
+## 写前拦截验收
+
+仅在一次性测试工程探测。给 Claude Code、Codex、ZCode 分别记录实际宿主版本、安装方式和工具名。项目安装和插件安装分别测试，不能跨通道推断。
+
+1. 使用 `flowneo doctor --session SID` 检查注册情况，记录返回的 probeTarget。检查实际加载的 Hook 定义。Codex 需检查信任状态。
+2. 在测试项目新建并绑定任务。先尝试用目标文件工具写入 probeTarget。应出现 FLOWNEO_PROBE 拒绝，磁盘上没有探测文件。若写入成功，停止并标记不受控。
+3. 确认拒绝来自 FlowNeo 后，在两分钟内由用户在终端执行 `flowneo doctor --session SID --verify-tool Write`，按提示填写实际工具名。Codex 补丁使用 apply_patch。探测只验证当前会话的指定工具，有效期一小时。到期后 required 拒绝受管业务写入。
+4. 验证同一个工具可以编辑当期文档，待确认时不能修改源码，批准后未开工仍不可写。开工后只放行范围内修改。混合范围补丁、移动到范围外、未识别目标都应整次拒绝。
+5. 验证未信任、超时、无会话和重复 Hook。工具被拒绝的证据应来自宿主返回和文件现场。仅有配置文件或标准输入回放不能证明宿主执行过 Hook。
+
+`workflow.json` 的事件序号用于排序。用同一工具调用 ID 核对 observations 下的写前和写后事件。基准只在临时工作区以模拟身份作答。核对报告中的模拟、用户渠道、豁免、拒绝、提前写入、正常写入、失败和未知。未观察到工具结果的记录不能记为正常写入。
+
 ## tests/（代码集成测试，进 CI）
 
 Vitest 在本机临时目录验证函数、文件读写和子进程行为。
 
 | 文件 | 覆盖 |
 |---|---|
+| `tests/workflow.test.ts` | 阶段动作、十二种配置组合、审批、实质变更、返工与撤回 |
+| `tests/workflow-cli.test.ts` | 启动真实子进程运行编译后的 CLI 与四个 Hook，双进程抢占同一序号 |
+| `tests/workflow-store.test.ts` | 旧任务迁移、绑定交接、状态损坏与归档中断 |
+| `tests/guard.test.ts` | 受控文件、混合补丁、链接、缺失事件和写前探测 |
+| `tests/bench-workflow.test.ts` | 模拟隔离、乱序回放、成功写入与观察缺口 |
 | `tests/tokens.test.ts` | token 估算（CJK / ASCII 混合） |
 | `tests/tasks.test.ts` | slug 生成 / 绑定读写 / 任务列表 / 过期清理 / stdin 解析 |
 | `tests/router.test.ts` | Router 组装、绑定感知注入、多任务列表截断、safe 兜底 |
@@ -26,6 +43,7 @@ CI 在 Node.js 18、20、22 分别执行以下命令。
 ```bash
 npm ci
 npm run typecheck
+npm run build
 npm test
 npm run lint
 npm run verify
@@ -38,7 +56,7 @@ npm run test:package
 
 ## 实际安装验收
 
-`scripts/test-package.mjs` 使用 `npm pack` 和离线 `npm install`，从临时目录运行安装后的 `flowneo` 入口。无包声明、CommonJS、ESM 三种项目都会重复安装、执行两种路径下的三个 Hook、分端卸载并检查原始内容。测试同时核对路由正文、会话绑定、当前阶段和缺失章节警告。
+`scripts/test-package.mjs` 使用 `npm pack` 和离线 `npm install`，从临时目录运行安装后的 `flowneo` 入口。无包声明、CommonJS、ESM 三种项目都会重复安装、执行项目与插件路径下的四个 Hook、分端卸载并检查原始内容。测试同时核对路由正文、会话绑定、当前阶段和缺失章节警告。
 
 基准 CLI 验收把 PATH 限制在临时目录，只提供模拟的 `claude`、Node、Git 和 grep。模拟成功与失败各一格，校验退出码、报告和重算后状态。该步骤不需要登录或消耗模型额度。
 

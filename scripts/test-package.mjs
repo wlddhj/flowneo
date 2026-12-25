@@ -44,11 +44,13 @@ function checkUpgrade(archive, index) {
   put(config, '{"custom":true}')
   const original = read(skill)
   const oldHook = read(hook)
+  const receipt = file('.flow-neo/install/claude.json')
+  const beforeReceipt = existsSync(receipt) ? read(receipt) : null
   put(skill, original + '\nlocal')
   assert.throws(() => run(dir, bin, ['init']), /已修改|文件冲突/)
   assert.equal(read(skill), original + '\nlocal')
   assert.equal(read(hook), oldHook)
-  assert.equal(existsSync(file('.flow-neo/install/claude.json')), false)
+  assert.equal(existsSync(receipt) ? read(receipt) : null, beforeReceipt)
   put(skill, original)
   run(dir, bin, ['init'])
   run(dir, bin, ['init'])
@@ -123,7 +125,27 @@ function checkProject(type) {
     assert.ok(pluginScript)
     validate(event, run(dir, cmd, [join(installed, pluginScript)], { input, env: { ...env, CLAUDE_PLUGIN_ROOT: installed } }))
   }
+  const runtime = file('.flow-neo/runtime/flowneo.mjs')
+  const task = JSON.parse(run(dir, process.execPath, [runtime, 'task', 'new', 'guard-check', '--session', 'guard-sid']))
+  assert.equal(task.state, 'exploring')
+  for (const platform of ['claude', 'codex']) {
+    const settings = platform === 'claude' ? hooks : json(file('.codex/hooks.json')).hooks
+    const cmd = settings.PreToolUse[0].hooks[0].command
+    assert.equal(cmd, 'node .' + platform + '/flowneo/hooks/pre-tool-use.js')
+    const sid = 'probe-' + platform
+    cli('task', 'new', sid, '--session', sid)
+    const event = { session_id:sid, tool_use_id:'call1', tool_name:'Write', tool_input:{file_path:'business.js'} }
+    const hook = (script, data) => run(dir, process.execPath, [script], {input:JSON.stringify(data)})
+    assert.equal(JSON.parse(hook(cmd.slice(5), event)).hookSpecificOutput.permissionDecision,'deny')
+    event.tool_input.file_path = '.flow-neo/tasks/' + sid + '/01-need-explore.md'
+    assert.equal(hook(cmd.slice(5), event),'')
+    const plugin = join(installed,'dist/hooks/pre-tool-use.js')
+    const response = hook(plugin, {...event,session_id:'guard-sid',tool_input:{file_path:'business.js'}})
+    assert.equal(JSON.parse(response).hookSpecificOutput.permissionDecision,'deny')
+  }
   cli('remove', '--codex')
+  assert.equal(json(file('.codex/hooks.json')).hooks.PreToolUse,undefined)
+  assert.ok(existsSync(runtime))
   assert.equal(read(file('AGENTS.md')), original)
   assert.equal(read(file('.codex/skills/own/SKILL.md')), 'custom')
   assert.ok(!existsSync(file('.codex/skills/_router/router.md')))
@@ -132,13 +154,14 @@ function checkProject(type) {
   cli('remove', '--all')
   assert.deepEqual(json(file('.claude/settings.json')), userSettings)
   assert.ok(!existsSync(file('.claude/flowneo/hooks')))
+  assert.ok(!existsSync(runtime))
   assert.equal(json(config).custom, 'preserve')
   assert.equal(read(artifact), '# 未完成\n')
   put(file('.claude/settings.json'), '{broken')
   assert.throws(() => cli('init'), /JSON 解析失败/)
   assert.equal(read(file('.claude/settings.json')), '{broken')
   assert.ok(!existsSync(file('.codex/skills/_router/router.md')))
-  console.log(type, '安装、重复安装、lint、3 个项目 Hook、3 个插件 Hook 和卸载通过')
+  console.log(type, '安装、重复安装、lint、双端 4 个项目 Hook、4 个插件 Hook 和卸载通过')
 }
 
 // 在安装包副本中验证 --run 的失败退出码、逐格数据、重算和报告。

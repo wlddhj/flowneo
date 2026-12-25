@@ -19,12 +19,18 @@ export function readProjectFile(cwd: string, rel: string): Buffer | undefined {
       throw new Error(`安装路径存在链接或类型冲突 ${path}`)
     }
   }
-  return readFileSync(path)
+  try {
+    return readFileSync(path)
+  } catch (error) {
+    // 并发释放的锁或临时文件可能在检查与读取之间消失。
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw error
+  }
 }
 
 type Change = { path: string; before?: Buffer; after?: Buffer; mode?: number }
 
-function replaceFile(path: string, data?: Buffer, mode?: number): void {
+export function replaceFile(path: string, data?: Buffer, mode?: number): void {
   if (!data) {
     rmSync(path)
     return

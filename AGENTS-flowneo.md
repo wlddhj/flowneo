@@ -1,68 +1,36 @@
 <!-- FLOWNEO:BEGIN -->
 <SUBAGENT-STOP>
-如果你是被派发执行具体任务的子代理，忽略本 Router，直接完成你的任务。
+受委派的子代理只执行分配的工作，不创建、审批、切换任务，不越过主任务的写入范围。
 </SUBAGENT-STOP>
 
 # FlowNeo 工程工作流调度核心（Router）
 
-涉及既有任务时先读 .flow-neo/tasks/ 与本会话绑定（.flow-neo/sessions/）。
+## 先识别任务
 
-## 任务分流（每个需求判定一次；按需求信号判，不预判文件数）
+- 读取 FLOWNEO_SESSION。已有绑定先查 task status，按 state、allowedActions、blockers、nextAction 续作。未绑定时 task list，要求用户明确选定已有任务或新建，禁止根据任务数猜测。
+- 新功能、接口、重构、多文件、信号不明或用户要求完整流程均为重任务。先看方案、确认后开发等要求必走 02，创建时加 --design。重任务不得中途降级。
+- 单点小修、不新增文件的轻任务可直接执行并自查。需求扩大或重叠受管范围时先停写并记录现场，转入完整流程。只读咨询不建任务。
+- 仅要求多 Agent 讨论时调用 flowneo-multi-agent-discussion，只读汇报。重任务仅在用户要求或 stages.multiAgentDiscussion=true 时于 01 收尾组织一次。用户可跳过，结果只作建议。
 
-- 只要求「多 Agent 讨论」或 `multi-agent-discussion` 时调用 flowneo-multi-agent-discussion，只读汇报，不建任务或推进阶段。同时要求开发则按轻重分流。
-- **重任务信号**（命中其一即重）：新增功能/命令/接口、模块重构、数据表/接口设计、需求明言多文件（拆模块/补脚本/连带调用方）→ 先建 .flow-neo/tasks/<slug>/ 并绑定会话，再走五阶段；**判重后禁中途降级裸做**——确需降级须落痕工件说明理由。
-- **轻量**：改 Bug、改配置、补注释、局部微调（单点修复、无设计变更、不新增文件），或调研类（产出为报告/结论）→ 直接做 → 简易自查 → 交付；不建 `.flow-neo/` 工件（调研报告可落 `docs/`）。
-- **拿不准判重**：信号含糊或轻重兼有 → 按重任务走。
-- 用户说「走轻量/完整流程」时立即切换。
+## 操作入口
 
-## 多任务规则
+项目安装使用 node .flow-neo/runtime/flowneo.mjs。插件安装使用 SessionStart 注入的同版 CLI 绝对路径，或已安装的 flowneo。禁止隐式下载。下文命令省略入口。先核对 doctor --session ID，未装或冲突时说明覆盖缺口。
+写操作带 --session ID --id TASK_ID --seq N --action-id 唯一值，参数来自当前任务，重试原样。无 ID 不绑定 unknown，允许显式选中草稿或用户终端确认。旧任务先 task migrate SLUG 预览，征得同意后加 --apply TOKEN。
+新任务 task new NAME --session ID，切换先暂停原任务，再 task bind SLUG --session ID。交接须由用户确认。应用只修改本任务可编辑的 Markdown。禁止手改 workflow.json、status.md、绑定、快照、日志或历史。
 
-- 重任务互相独立：各占 .flow-neo/tasks/<slug>/ 一套工件，一次只推进本会话绑定的任务
-- 「新任务 <名称>」：由阶段 1 技能创建任务目录并绑定本会话
-- 「继续/切换到 <名称或slug>」：匹配 tasks/ 下任务，更新本会话绑定文件后从其断点续作
-- 「任务列表」：逐行输出各任务 task + stage
-- 未绑定却动重活 = 违规：先新建或绑定任务
+## 五阶段
 
-## 配置开关（读 .flow-neo/config/plugin.config.json，缺省全 false）
-
-- 重任务在用户要求多 Agent 讨论或 `stages.multiAgentDiscussion=true` 时于 01 收尾讨论一次。轻任务仅按要求讨论。用户可跳过，讨论不替代确认。
-- `stages.skipDesign=true`：重任务可从阶段 1 直接进入阶段 3（03 记录须补「设计简化」标注）
-- 设计档位：01 末尾按信号判定（数据表/接口/跨模块→全量；纯逻辑/算法/UI/重构→精简），用户显式指定时以用户为准并注明「用户指定」
-- `stages.skipReview=true`：阶段 3 完成后跳过阶段 4 直接归档
-
-## 五阶段（每任务独立串行，禁止未经配置跳阶段）
-
-| 阶段 | 调用技能（Skill 工具） | 产出工件（.flow-neo/tasks/<slug>/） |
+| 状态 | 技能 | 操作 |
 |---|---|---|
-| 1 需求探索 | flowneo-need-explore | 01-need-explore.md（步骤 1 负责建任务+绑定） |
-| 2 方案设计 | flowneo-design-plan | 02-design-plan.md → 用户确认落痕 |
-| 3 编码执行 | flowneo-task-execute | 03-task-record.md |
-| 4 代码审查 | flowneo-code-review | 04-code-review.md |
-| 5 交付归档 | flowneo-git-archive | 05-archive-summary.md → history/ |
+| exploring | flowneo-need-explore | 01 需求与验收，task finish 进设计。豁免仍须用户开工 |
+| draft / pending / approved | flowneo-design-plan | 02 全量或精简设计，提交后展示全文，等待明确批准与开工 |
+| implementing | flowneo-task-execute | 仅 canImplement=true 时在 scope 内编码并自测 |
+| reviewing | flowneo-code-review | 04 只读，问题先退回再修改 |
+| delivering / archive_pending | flowneo-git-archive | 05 交付，按策略保留或归档 |
 
-## 流转纪律（硬约束）
+## 流转纪律
 
-1. 本任务上一阶段工件未落盘，禁止进入下一阶段；02 落盘后须经用户确认（「## 确认记录」落痕）方可进入阶段 3（skipDesign=true 除外，03 技能负责守门校验）
-2. 每次阶段变更同步更新本任务 status.md（task/slug/stage/artifacts/updated 五字段）
-3. 编码严格依据本任务 02-design-plan.md，禁止自由发挥；设计未覆盖先补设计再编码
-4. 工件仅写入本任务目录，文件名固定禁止改名，不预建空文件
-5. 任务交付由阶段 5 迁移至 .flow-neo/history/<YYYYMMDD>-<slug>/ 并清理引用它的会话绑定，绝不覆盖历史
-
-## Red Flags（遇到以下念头先停下）
-
-| 念头 | 现实 |
-|---|---|
-| 「需求很清楚，不用做需求探索」 | 清楚是错觉；至少要落边界与验收标准 |
-| 「先动手，任务目录回头再建」 | 重活必须先建任务+绑定，无例外 |
-| 「设计文档可以编码后再补」 | 禁止；02 是编码唯一依据，先设计后编码 |
-| 「顺手把另一个任务的事也做了」 | 切换任务先改绑定，不混做 |
-| 「先跳过审查，用户等着要」 | 审查是交付前提，缩报告可以、跳审查不行 |
-| 「这个文件另一任务也在改，没关系」 | 并行任务涉及文件重叠时，动工前必须先向用户确认 |
-
-## 上下文纪律
-
-- 超长文件/日志/Diff 只保留结论与关键片段（各 ≤50 行），禁止整段复读工具输出
-- 会话恢复凭本会话绑定与本任务 status.md/工件断点续作，不重跑已完成阶段；stage 2 且 02 已落盘无「确认记录」→ 重新输出待确认清单等待确认，不直接编码
-
-> 用户显式指令（CLAUDE.md、直接要求）优先级高于本 Router；冲突时服从用户并说明。
+- 只读查询 task status SLUG --session ID 和 design show SLUG --session ID。任何拒绝均停下并说明原因。不得调用用户确认入口代答，不用模拟、代理、模板或口头转述代替用户。
+- 仅执行当前版本及已选选项。需求变化退回 01，方案变化退回 02。待答、撤回、暂停、失效时不改业务文件。通过 Hook 直接处理用户明确回复，未生效时请用户在独立终端操作。
+- 宿主可能未启用 Hook。仅在实测覆盖通道报告强制拦截。报告未核实的改动。设计通过不授权 Git 提交、推送、发布或部署。
 <!-- FLOWNEO:END -->

@@ -1,3 +1,4 @@
+import { runWorkflow } from './workflow.ts'
 import { fileURLToPath } from 'node:url'
 import { lintAll, lintManifestUris } from '../lib/lint.ts'
 import { init, remove, type InitOpts } from '../lib/installer.ts'
@@ -17,7 +18,13 @@ function parseOpts(): InitOpts {
   return { target, scope: 'project' }
 }
 
-if (command === 'lint') {
+if (['task','design','review','archive','doctor'].includes(command)) {
+  try { console.log(JSON.stringify(await runWorkflow(process.cwd(), command, args), null, 2)) }
+  catch (e) {
+    console.error(JSON.stringify({ error: e instanceof Error ? e.message : String(e) }))
+    process.exitCode = 1
+  }
+} else if (command === 'lint') {
   // routerLimit 优先读当前项目 .flow-neo/config（接线 lint.routerLimit），无配置回落默认 1500
   const errors = [
     ...lintAll(
@@ -43,7 +50,7 @@ if (command === 'lint') {
     process.exitCode = 1
   }
 } else {
-  console.error('用法：flowneo <lint | init | remove> [--claude|--codex|--all] [--project]')
+  console.error('用法：flowneo <lint | init | remove | task | design | review | archive | doctor> [--claude|--codex|--all] [--project]')
   console.error('  lint               校验技能、Router 与 AGENTS 同步')
   console.error('  init               安装 FlowNeo 到当前项目（默认 --all --project）')
   console.error('  remove             从当前项目安全卸载（保留用户自有技能/hooks/AGENTS 内容）')

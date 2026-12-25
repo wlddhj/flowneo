@@ -1,0 +1,121 @@
+import { randomUUID } from 'node:crypto'
+import { approvalHash } from './design.ts'
+import { hash } from './workflow-store.ts'
+import {
+  openQuestions,
+  record,
+  requestCode,
+  requireFlow,
+  type Action,
+  type Evidence,
+  type Operation,
+  type Workflow,
+} from './workflow.ts'
+
+export interface Intent {
+  action: Action
+  request?: string
+  answers?: Record<string, string>
+  recommend?: boolean
+  reason?: string
+}
+export function code(w: Workflow) {
+  return w.design?.requestId ?? w.requestId
+}
+
+// 整条用户指令匹配。拒绝代码块、引文、条件句和模糊肯定。
+export function parseIntent(prompt: string): Intent | undefined {
+  const text = prompt.trim()
+  const simple: Record<string, Action> = {
+    批准: 'approve',
+    批准并开工: 'approve-start',
+    开工: 'start',
+    撤回: 'revoke',
+    退回: 'revise',
+    暂停: 'pause',
+    恢复: 'resume',
+    取消: 'cancel',
+    归档: 'move',
+    保留: 'keep',
+  }
+  const m = text.match(/^(按推荐)?(批准并开工|批准|开工|撤回|退回|暂停|恢复|取消|归档|保留) +([A-F0-9]{10})$/u)
+  if (m && (!m[1] || m[2].startsWith('批准'))) return { action: simple[m[2]], recommend: !!m[1], request: m[3] }
+  const a = text.match(/^(Q\d+) +选 *([A-Z][A-Z0-9_-]*) +([A-F0-9]{10})$/)
+  if (a) return { action: 'answer', request: a[3], answers: { [a[1]]: a[2] } }
+}
+
+export function checkUser(w: Workflow, evidence?: Evidence): asserts evidence is Evidence {
+  requireFlow(
+    evidence?.ref &&
+      (w.context === 'simulation'
+        ? evidence.source === 'simulation'
+        : ['host_input', 'local_interactive'].includes(evidence.source)),
+    'APPROVAL_REQUIRED 缺少用户指令',
+  )
+}
+export function decide(w: Workflow, op: Operation, input: Intent, evidence: Evidence) {
+  const d = w.design!
+  requireFlow(d.requestId === input.request && w.bindingEpoch === d.issuedTo, 'STALE_REQUEST')
+  const before = hash(d.answers)
+  for (const [id, choice] of Object.entries(input.answers ?? {})) {
+    const q = d.questions.find((q) => q.id === id)
+    requireFlow(q && Object.hasOwn(q.options, choice), 'INVALID_ANSWER ' + id)
+    if (d.answers[id] && d.answers[id] !== choice) {
+      const changed = new Set([id])
+      for (let prev = 0; prev < changed.size; ) {
+        prev = changed.size
+        for (const child of d.questions)
+          if (child.depends?.some((dep) => changed.has(dep))) {
+            delete d.answers[child.id]
+            changed.add(child.id)
+          }
+      }
+    }
+    d.answers[id] = choice
+  }
+  if (input.action === 'answer') {
+    requireFlow(hash(d.answers) !== before, 'INVALID_ANSWER 选项未变化')
+    d.requestId = requestCode()
+    record(w, op, 'answer', 'pending', '', evidence)
+    return
+  }
+  if (input.recommend) {
+    for (const q of d.questions) if (!d.answers[q.id] && !q.manual && q.recommended) d.answers[q.id] = q.recommended
+  }
+  requireFlow(!openQuestions(d).length, 'APPROVAL_REQUIRED 待答 ' + openQuestions(d).join(','))
+  authorize(w, op, evidence, false)
+}
+export function authorize(w: Workflow, op: Operation, evidence: Evidence, waiver: boolean) {
+  const d = w.design!
+  w.decision = {
+    decisionId: randomUUID(),
+    kind: waiver ? 'policy_waiver' : 'approval',
+    source: waiver ? 'policy' : evidence.source,
+    requestId: d.requestId,
+    approvedDigest: approvalHash(d),
+    evidenceRef: waiver ? 'stages.skipDesign' : evidence.ref,
+    seq: w.seq + 1,
+    decidedAt: new Date().toISOString(),
+  }
+  record(w, op, waiver ? 'policy_waiver' : 'approve', waiver ? 'exploring' : 'approved', w.decision.kind, evidence)
+}
+
+export function validDecision(w: Workflow) {
+  const d = w.design
+  const a = w.decision
+  if (!d || !a || a.requestId !== d.requestId || a.approvedDigest !== approvalHash(d) || openQuestions(d).length)
+    return false
+  const e = w.log[a.seq - 1]
+  if (e?.decision?.decisionId !== a.decisionId || e.revision !== d.revision || e.requestId !== d.requestId)
+    return false
+  if (a.kind === 'policy_waiver')
+    return (
+      a.source === 'policy' && w.policy.designMode === 'waiver' && !d.designDigest && e.event === 'policy_waiver'
+    )
+  return (
+    e.event === 'approve' &&
+    d.designDigest !== null &&
+    d.submittedSeq < a.seq &&
+    (w.context === 'ordinary' ? ['host_input', 'local_interactive'].includes(a.source) : a.source === 'simulation')
+  )
+}

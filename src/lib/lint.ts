@@ -102,6 +102,12 @@ export function lintAll(
     const text = readFileSync(file, 'utf8')
     const name = text.match(/^name:\s*(\S+)\s*$/m)?.[1]
     const desc = text.match(/^description:\s*(.+)$/m)?.[1]?.trim()
+    if (entry.name === '02-design-plan' && /^## 确认记录\s*$/m.test(text)) {
+      errors.push('设计模板不能包含预填确认记录')
+    }
+    if (/(?:先更新 status\.md|status\.md 已更新至 stage|直接修改 workflow\.json)/.test(text)) {
+      errors.push(entry.name + ' 请使用工作流命令推进阶段')
+    }
     if (!name || !NAME_RE.test(name)) {
       errors.push(`${entry.name}: name 无效（需 flowneo- 前缀，小写连字符）`)
     }

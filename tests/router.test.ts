@@ -123,9 +123,9 @@ describe('buildTurnReminder', () => {
 })
 
 describe('safe 包装', () => {
-  it('IO 异常返回空串不抛出', () => {
+  it('损坏任务隔离，Router 仍能注入', () => {
     mkdirSync(join(dir, '.flow-neo/tasks/x/status.md'), { recursive: true })
-    expect(safeSessionContext(dir, undefined, null)).toBe('')
-    expect(safeTurnReminder(dir, null)).toBe('')
+    expect(safeSessionContext(dir, undefined, null)).toContain('x（阶段 ?）')
+    expect(safeTurnReminder(dir, null)).toContain('x（阶段 ?）')
   })
 })

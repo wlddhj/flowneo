@@ -1,4 +1,6 @@
 import { readFileSync, existsSync } from 'node:fs'
+import { postTool } from '../lib/guard.ts'
+import { parseSessionId } from '../lib/tasks.ts'
 import { basename } from 'node:path'
 import { validateArtifact, ARTIFACT_SCHEMAS } from '../lib/schema.ts'
 import { readConfig } from '../lib/config.ts'
@@ -10,8 +12,21 @@ interface PostToolUseInput {
 
 let input: PostToolUseInput = {}
 try {
-  input = JSON.parse(readFileSync(0, 'utf8'))
-} catch {
+  const raw = readFileSync(0, 'utf8')
+  input = JSON.parse(raw)
+  const message = postTool(process.cwd(), parseSessionId(raw), input)
+  if (message) {
+    process.stdout.write(
+      JSON.stringify({ hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: message } }),
+    )
+    process.exit(0)
+  }
+} catch (e) {
+  process.stdout.write(
+    JSON.stringify({
+      hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'FlowNeo 观察失败 ' + String(e) },
+    }),
+  )
   process.exit(0)
 }
 

@@ -84,6 +84,9 @@ export function summarize(results: CellResult[]) {
     ok: results.filter((r) => r.status === 'ok').length,
     timeout: results.filter((r) => r.status === 'timeout').length,
     error: results.filter((r) => r.status === 'error').length,
+    workflow: results.filter(r => r.arm === 'flowneo').map(r => ({
+      task:r.task, run:r.run, status:r.status, ...(r.workflow ?? { unknown:1 }),
+    })),
     groups: agg(results),
     costs: costs(results),
   }
@@ -103,6 +106,16 @@ export function writeReport(stamp: string, results: CellResult[], runsDir: strin
   lines.push('- 臂定义：baseline（裸 CC）/ flowneo（--plugin-dir 本仓库）/ verbal（--append-system-prompt 一句话）')
   lines.push('- 仅 flowneo 臂加载插件。各臂检测到停等时至多自动续轮 3 次，用量计入对应臂。')
   lines.push('- 汇总只计成功格。成本取自 CLI 的 total_cost_usd，失败格可能也产生费用。工件数只统计文件是否存在。', '')
+  lines.push('## 阶段流转与写入时序', '', '按 FlowNeo 格逐项统计。包含失败格，旧数据缺证据标为未知。模拟批准与用户渠道分别计数。', '',
+    '| task | run | 用户渠道 | 模拟 | 豁免 | 已拦截 | 提前写入 | 合规写入 | 未知 | 工具失败 | 未写入 |',
+    '|---|---|---|---|---|---|---|---|---|---|---|')
+  for (const r of results.filter(r => r.arm === 'flowneo')) {
+    const a = r.workflow
+    const values = a ? [a.approved,a.simulated,a.waived,a.denied,a.early,a.authorized,a.unknown,a.failed,a.noWrite]
+      : ['—','—','—','—','—','—',1,'—','—']
+    lines.push('| ' + [r.task,r.run,...values].join(' | ') + ' |')
+  }
+  lines.push('')
   lines.push('## 成本对比', '', '| 档位 | arm | n | 美元/格 | 相对同档 baseline |', '|---|---|---|---|---|')
   for (const row of summary.costs) {
     const ratio = row.relative
