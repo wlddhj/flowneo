@@ -78,11 +78,16 @@ async function ask(cwd: string, w: Workflow, action: Action): Promise<Intent> {
       cancel: '取消',
       resume: '恢复',
     }
-    const choice = parseIntent(await rl.question('输入动作（' + label[action] + '）和空格及编号 ' + id + '\n'))
+    const designOnly = action === 'resume' && w.stopLevel === 'all-files'
+    if (designOnly) label.resume = '恢复 / 仅改方案'
+    if (action === 'approve' && !w.ownerSession) label.approve = '批准 / 按推荐批准'
+    const reply = await rl.question('输入动作（' + label[action] + '）和空格及编号 ' + id + '\n')
+    if (designOnly && reply === '仅改方案 ' + id) return { action, request: id, designOnly: true }
+    const choice = parseIntent(reply)
     requireFlow(
       choice &&
         choice.request === id &&
-        (choice.action === action || (action === 'approve' && choice.action === 'approve-start')),
+        (choice.action === action || (action === 'approve' && w.ownerSession && choice.action === 'approve-start')),
       'CANCELLED',
     )
     return choice
@@ -156,7 +161,7 @@ export async function runWorkflow(cwd: string, group: string, args: string[]) {
         return reconcileStop(cwd, id, view.digest, reply.slice(prefix.length))
       }
       const reply = await rl.question(
-        '确认原操作已停止，核对以上路径后请输入 核对 ' + token + '。仅解除这份证据的限制，来源仍为未知。\n',
+        '确认原操作已停止，核对以上路径后请输入 核对 ' + token + '。仅解除这份证据的限制，保留原始归属记录。\n',
       )
       requireFlow(reply === '核对 ' + token, 'CANCELLED')
       return reconcileResult(cwd, id, view.digest)

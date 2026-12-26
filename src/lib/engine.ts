@@ -11,7 +11,7 @@ import {
   requireFree,
   stopping as stopPending,
 } from './claims.ts'
-import { inputCoverage } from './input-receipts.ts'
+import { inputCoverage, rejected, refreshRejected } from './input-receipts.ts'
 import {
   groupCalls,
   resultHolds,
@@ -196,6 +196,7 @@ export function reconciliation(cwd: string, w: Workflow) {
   return { items, pendingCalls: groupCalls(items), context, digest }
 }
 function updatePause(cwd: string, w: Workflow, external = false) {
+  if (!w.holds.includes('paused')) delete w.stopLevel
   if (!w.holds.length || done(w)) {
     delete w.pause
     return
@@ -244,7 +245,10 @@ function rememberRun(cwd: string, w: Workflow) {
 
 export function inspect(cwd: string, w: Workflow, viewer: string | null = w.ownerSession) {
   const blockers = [...w.holds]
+  const pendingRejection = rejected(cwd, w, code(w))
+  if (pendingRejection) blockers.push('REJECTED_REQUEST')
   if (!done(w) && stopPending(cwd, w)) blockers.push('STOP_PENDING')
+  const input = inputCoverage(cwd, viewer)
   const bound = viewer === w.ownerSession && (!viewer || matches(cwd, w, viewer))
   if (!done(w) && !bound) blockers.push('BINDING_CONFLICT')
   let guardCoverage: ReturnType<typeof coverage> = 'workflow-only'
@@ -316,9 +320,17 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
   const damaged = blockers.some((b) => b.includes('WORKTREE_UNAVAILABLE'))
   const reworkOwner = available.includes('return') && !owner ? occupation(cwd, w) : undefined
   const executable = available.filter((action) => {
+    if (action === 'answer' && !w.design?.questions.length) return false
+    if (
+      ['approve', 'approve-start'].includes(action) &&
+      w.design?.questions.some((q) => !w.design?.answers[q.id] && (q.manual || !q.recommended))
+    )
+      return false
+    if (!w.ownerSession && ['start', 'approve-start', 'resume'].includes(action)) return false
+    if (pendingRejection && !['bind', 'pause'].includes(action)) return false
     if (
       (matchesSubmission === false || invalidProof || blockers.includes('STALE_REQUEST')) &&
-      ['pass', 'finish', 'approve', 'approve-start', 'start'].includes(action)
+      ['answer', 'pass', 'finish', 'approve', 'approve-start', 'start'].includes(action)
     )
       return false
     if (blockers.includes('STOP_PENDING')) return false
@@ -355,7 +367,7 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
     )
       return false
     if (action === 'reconcile' && !needsReview) return false
-    if (action === 'resume' && w.pause?.unavailable) return false
+    if (action === 'resume' && (w.pause?.unavailable || (w.stopLevel === 'design' && protectedStage(w)))) return false
     if (action === 'start' && blockers.some((b) => b !== 'START_REQUIRED')) return false
     return true
   })
@@ -364,20 +376,42 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
       return sessionPending(cwd, w.ownerSession, w)
         ? '会话停写待核实，请运行 doctor --session ' + (w.ownerSession ?? 'ID') + '，在独立终端执行 task reconcile-stop'
         : '停写已登记，请稍后查询任务状态'
+    if (pendingRejection)
+      return '旧操作号已被拒绝，请先核对绑定并执行 task status ' + w.slug + ' 取新号，原操作不会补执行'
     if (damaged || w.pause?.unavailable) return '现场无法核验，请检查目录和文件类型，运行 doctor --task ' + w.slug
+    if (blockers.includes('STALE_REQUEST')) return '现场已改变，请先执行 task status ' + w.slug + ' 刷新状态'
+    if (!w.ownerSession && !done(w))
+      return '当前文稿未绑定。先核对原任务与会话，使用 task bind ' + w.slug + ' --session SID 后重新取号。'
     if (!bound && !done(w)) return '绑定失效，请运行 doctor --task ' + w.slug + ' 并核对交接'
     if (unresolved.length)
-      return '存在未归属回调。请在独立终端执行 task reconcile-result --record ' + unresolved[0].record
+      return (
+        (unresolved[0].origin ? '历史任务 ' + unresolved[0].origin.slug + ' 出现新路径。' : '存在未归属回调。') +
+        '请在独立终端执行 task reconcile-result --record ' +
+        unresolved[0].record
+      )
     if (needsReview) return '确认原操作已经停止后，请在独立终端执行 task reconcile ' + w.slug + ' 核对差异'
     if (owner) return occupationReason(owner)
     if (guarded) return '请先运行 doctor --session ' + (w.ownerSession ?? 'ID') + ' 核对入口和探测结果'
-    if (w.holds.length && executable.includes('resume')) return '请核对暂停原因和文件变化，恢复 ' + code(w)
-    if (blockers.includes('STALE_REQUEST')) return '现场已改变，请先执行 task status ' + w.slug + ' 刷新状态'
+    if (w.stopLevel === 'design' && executable.includes('revise'))
+      return '请先退回设计，执行 design revise ' + w.slug + '，展示新稿并重新确认。'
+    if (w.holds.length && executable.includes('resume'))
+      return (
+        (w.stopLevel === 'all-files' ? '全部文件停写。可在独立终端 task resume ' + w.slug + ' 选择仅改方案。' : '') +
+        (input === 'unobserved'
+          ? '请在独立终端核对差异并执行 task resume ' + w.slug
+          : '请核对暂停原因和文件变化，恢复 ' + code(w))
+      )
     if (invalidProof || matchesSubmission === false) {
       if (reworkOwner) return occupationReason(reworkOwner)
       return invalidProof ? '送审凭据损坏，请核对后退回 03 重新送审' : '成果改变，请退回 03 重新验证'
     }
     if (blockers.some((b) => b.includes('OUT_OF_SCOPE'))) return '请先解决范围占用冲突'
+    if (input === 'unobserved' && executable.includes('answer') && !executable.includes('approve'))
+      return '请用户先在独立终端执行 flowneo design answer ' + w.slug
+    if (input === 'unobserved' && executable.includes('approve'))
+      return '展示完整设计。当前会话未观测到输入，请用户在独立终端执行 flowneo design approve ' + w.slug
+    if (input === 'unobserved' && executable.includes('start'))
+      return '当前会话未观测到输入，请用户在独立终端执行 flowneo task start ' + w.slug
     return nextSteps[w.state]
   }
   return {
@@ -440,7 +474,7 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
     guardCoverage,
     guardGuidance:
       guardCoverage === 'workflow-only'
-        ? '本会话尚未观察到有效写前检查，请核对 doctor --session 和 Hook 入口。授权由用户在独立终端完成。'
+        ? '本会话尚未观察到有效写前检查，请核对 doctor --session 和 Hook 入口。请单独核对输入渠道。'
         : undefined,
     nextAction: guidance(),
     pause: w.pause && { ...w.pause, id: code(w) },
@@ -454,15 +488,19 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
     resultHolds: unresolved,
     verificationScope: 'content-only' as const,
     modeChecked: false,
-    inputCoverage: inputCoverage(cwd, viewer),
+    inputCoverage: input,
+    stopLevel: w.stopLevel ?? (w.holds.includes('paused') ? 'unknown' : undefined),
+    channels: { hostInput: input === 'observed' && !!viewer && bound, independentTerminal: true },
     terminalAction:
       bound && executable.includes('approve')
         ? 'flowneo design approve ' + w.slug
-        : bound && executable.includes('start')
-          ? 'flowneo task start ' + w.slug
-          : bound && executable.includes('resume')
-            ? 'flowneo task resume ' + w.slug
-            : undefined,
+        : bound && executable.includes('answer')
+          ? 'flowneo design answer ' + w.slug
+          : bound && executable.includes('start')
+            ? 'flowneo task start ' + w.slug
+            : bound && executable.includes('resume')
+              ? 'flowneo task resume ' + w.slug
+              : undefined,
     boundaryBlockers: reasons,
     replay: w.replay,
   }
@@ -470,6 +508,7 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
 
 // 拒绝过期操作之前，先单独保存失效事件或新的现场核对编号。
 export function refresh(cwd: string, w: Workflow) {
+  refreshRejected(cwd, w)
   if (done(w)) return
   const seq = w.seq
   const clear = drainStops(cwd, w)
@@ -601,6 +640,8 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
           bindIndex(cwd, w)
         return { ...w, replay: { firstSeq: old.seq, lastSeq: events.at(-1)!.seq } }
       }
+      const checkRejected = () => requireFlow(!rejected(cwd, w, c.request), 'STALE_REQUEST 旧号已拒绝，请重新取号')
+      checkRejected()
       const stopping = ['pause', 'cancel', 'revoke'].includes(action)
       if (!stopping) {
         refresh(cwd, w)
@@ -674,6 +715,7 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
         case 'pause':
           requireFlow(!w.holds.length, 'PAUSED')
           w.holds.push(reason || 'paused')
+          if (!reason) w.stopLevel = 'development'
           event()
           break
         case 'reconcile': {
@@ -710,12 +752,26 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
           user()
           requireFlow(w.pause && !w.pause.unavailable && currentRequest(w, c), 'STALE_REQUEST 请核对暂停编号')
           requireFlow(stopContext(cwd, w).treeDigest === w.pause.treeDigest, 'STALE_REQUEST 现场再次变化')
+          if (c.designOnly) {
+            requireFlow(evidence?.source === 'local_interactive' && w.stopLevel === 'all-files', 'INTERACTIVE_REQUIRED')
+            requireFlow(
+              w.holds.every((h) => h === 'paused' || h === 'handoff'),
+              'RECONCILE_REQUIRED 请先处理其他暂停',
+            )
+            rememberRun(cwd, w)
+            w.holds = []
+            w.policy.designMode = 'required'
+            w.policy.policySource = 'explicit'
+            invalidate(w, op, stageOf(w) === 1 ? 1 : 2, '用户解除停写，仅退回方案', evidence)
+            break
+          }
           if (w.pause.reason === 'unverified-write' && w.design && w.checks.pending) {
             const current = tree(cwd, w.design.scope)
             requireFlow(hash(current) === w.pause.treeDigest, 'STALE_REQUEST')
             acceptTree(cwd, w, current)
             record(w, op, 'accept_baseline', w.state, '用户核对后保留现场，不追认此前操作', evidence)
           }
+          requireFlow(w.stopLevel !== 'design' || !protectedStage(w), 'APPROVAL_REQUIRED 请先退回设计并重新确认')
           const checkpoint = w.pause.signature
           w.holds = w.holds.filter((reason) => reason !== w.pause!.reason)
           if (w.state === 'implementing' && !w.holds.length) {
@@ -741,7 +797,7 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
         case 'revoke':
           user()
           rememberRun(cwd, w)
-          w.holds = w.holds.filter((h) => h === 'unverified-write')
+          w.holds = w.holds.filter((h) => h === 'unverified-write' || (h === 'paused' && w.stopLevel === 'all-files'))
           invalidate(w, op, w.policy.designMode === 'waiver' ? 1 : 2, '用户撤回', evidence)
           break
         case 'rescope':
@@ -764,6 +820,8 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
               start(cwd, w, op, user())
             } catch (e) {
               // 批准与开工是两个决定。运行条件不足时仅发布已经生效的批准。
+              checkRejected()
+              requireFlow(!stopPending(cwd, w), 'PAUSED 待处理停止请求')
               save(cwd, w)
               throw e
             }
@@ -820,6 +878,7 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
           throw Error('RECOVERY_REQUIRED 请使用归档事务')
       }
       if (!stopping) requireFlow(!stopPending(cwd, w), 'PAUSED 待处理停止请求')
+      checkRejected()
       updatePause(cwd, w)
       save(cwd, w)
       if (previous) {

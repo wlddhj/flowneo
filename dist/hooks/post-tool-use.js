@@ -4,7 +4,7 @@ import { readFileSync as readFileSync3, existsSync as existsSync5 } from "node:f
 // src/lib/guard.ts
 import { join as join6 } from "node:path";
 import { existsSync as existsSync4 } from "node:fs";
-import { randomUUID as randomUUID6 } from "node:crypto";
+import { randomUUID as randomUUID7 } from "node:crypto";
 
 // src/lib/design.ts
 import { existsSync as existsSync3, realpathSync, renameSync as renameSync3, readdirSync as readdirSync3, lstatSync as lstatSync3, readFileSync as readFileSync2, rmSync as rmSync5 } from "node:fs";
@@ -232,6 +232,12 @@ function drainStops(cwd, w) {
     );
     if (!done(w) && !w.log.some((e) => e.actionId === item2.ref)) {
       if (!w.holds.includes("paused")) w.holds.push("paused");
+      requireFlow(
+        item2.level === void 0 || ["all-files", "development", "design"].includes(item2.level),
+        "INVALID_STATE \u505C\u5199\u5C42\u7EA7"
+      );
+      if (item2.level && (item2.level === "all-files" || w.stopLevel !== "all-files" && w.stopLevel !== "design"))
+        w.stopLevel = item2.level;
       record(w, { actionId: item2.ref, fingerprint: "stop" }, "pause", w.state, "\u7528\u6237\u8BF7\u6C42\u505C\u5199", {
         source: w.context === "simulation" ? "simulation" : "host_input",
         ref: item2.ref
@@ -382,7 +388,23 @@ function lock(cwd, name, run) {
 }
 var projectLock = (cwd, run) => lock(cwd, "project", run);
 var taskLock = (cwd, slug, run) => lock(cwd, "task-" + safeName(slug), run);
+var inputLock = (cwd, key, run) => lock(cwd, "input-" + hash(key), run);
 var attemptFile = (w) => ".flow-neo/runtime/attempts/" + w.taskId + "/" + w.seq + ".json";
+function operationCode(w) {
+  return hash([
+    "intent-v1",
+    w.projectId,
+    w.taskId,
+    w.bindingEpoch,
+    w.revision,
+    w.state,
+    w.seq,
+    w.requestId,
+    w.execution?.runId,
+    w.pause?.id,
+    w.attempt?.token
+  ]).slice(0, 10).toUpperCase();
+}
 function projectId(cwd, create = false) {
   const rel = ".flow-neo/runtime/project-id";
   const id = read(cwd, rel);
@@ -411,7 +433,7 @@ function load(cwd, slug, root = taskRoot(slug)) {
   requireFlow(
     w?.schemaVersion === 1 && w.slug === slug && Object.hasOwn(stages, w.state) && w.projectId === projectId(cwd) && typeof w.task === "string" && w.task.trim() && typeof w.taskId === "string" && /^[a-f0-9-]{36}$/.test(w.taskId) && Number.isInteger(w.bindingEpoch) && w.bindingEpoch > 0 && Number.isInteger(w.revision) && w.revision >= 0 && (!w.execution || /^[a-f0-9-]{36}$/.test(w.execution.runId)) && (w.batches === void 0 || Array.isArray(w.batches) && w.batches.every((b) => /^[a-f0-9-]{36}$/.test(b?.runId) && /^[a-f0-9]{64}$/.test(b.digest))) && (!w.pause || w.holds?.includes(w.pause.reason) && /^[A-F0-9]{10}$/.test(w.pause.id) && typeof w.pause.signature === "string") && (!w.design || Array.isArray(w.design.scope) && Array.isArray(w.design.tasks) && Array.isArray(w.design.questions) && w.design.answers && typeof w.design.answers === "object") && (!["pending", "approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(
       w.state
-    ) || w.design) && (!["approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.decision) && (!["implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.execution) && /^[A-F0-9]{10}$/.test(w.requestId) && w.seq > 0 && w.seq === w.log?.length && Array.isArray(w.log) && w.checks && typeof w.checks === "object" && !Array.isArray(w.checks) && w.log.every((e, i) => e?.seq === i + 1 && e.from === (i ? w.log[i - 1].to : "exploring")) && w.log.at(-1)?.to === w.state && Array.isArray(w.holds) && w.holds.every((h) => typeof h === "string" && h.length > 0) && Array.isArray(w.artifacts) && ["required", "waiver"].includes(w.policy?.designMode) && ["required", "waiver"].includes(w.policy.reviewMode) && ["prompt", "auto", "manual"].includes(w.policy.archiveStrategy) && ["auto", "required"].includes(w.policy.guard) && ["ordinary", "simulation"].includes(w.context) && w.context === "simulation" === isSimulation(cwd),
+    ) || w.design) && (!["approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.decision) && (!["implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.execution) && /^[A-F0-9]{10}$/.test(w.requestId) && w.seq > 0 && w.seq === w.log?.length && Array.isArray(w.log) && w.checks && typeof w.checks === "object" && !Array.isArray(w.checks) && w.log.every((e, i) => e?.seq === i + 1 && e.from === (i ? w.log[i - 1].to : "exploring")) && w.log.at(-1)?.to === w.state && Array.isArray(w.holds) && (w.stopLevel === void 0 || ["all-files", "development", "design"].includes(w.stopLevel) && w.holds.includes("paused")) && w.holds.every((h) => typeof h === "string" && h.length > 0) && Array.isArray(w.artifacts) && ["required", "waiver"].includes(w.policy?.designMode) && ["required", "waiver"].includes(w.policy.reviewMode) && ["prompt", "auto", "manual"].includes(w.policy.archiveStrategy) && ["auto", "required"].includes(w.policy.guard) && ["ordinary", "simulation"].includes(w.context) && w.context === "simulation" === isSimulation(cwd),
     "INVALID_STATE " + slug
   );
   if (w.ownerSession !== null) assertSessionId(w.ownerSession);
@@ -656,12 +678,22 @@ function objectOutcome(res, tool) {
     return "success";
   return "unknown";
 }
-function classifyResult(cwd, input2, op) {
+function classifyResult(cwd, input2, op, pre) {
   const res = input2.tool_response;
   let originalOutcome = objectOutcome(res, input2.tool_name ?? "");
   const raw = [];
   let patchList = false;
-  if (input2.tool_name === "apply_patch" && typeof res === "string") {
+  const writer = pre?.kind === "write";
+  if (writer && (op.kind !== "write" || input2.tool_name !== pre.tool)) {
+    const args = input2.tool_input ?? {};
+    if (pre.tool === "apply_patch") {
+      for (const text of [args.command, args.patch])
+        if (typeof text === "string" && text.startsWith("*** Begin Patch"))
+          for (const m of text.matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gm)) raw.push(m[1]);
+    }
+    for (const k of ["file_path", "filePath", "notebook_path"]) if (Object.hasOwn(args, k)) raw.push(args[k]);
+  }
+  if ((input2.tool_name === "apply_patch" || writer && pre.tool === "apply_patch") && typeof res === "string") {
     const lines = res.trimEnd().split(/\r?\n/);
     const failed = /^Exit code: -?[1-9]\d*$/.test(lines[0]);
     if (failed) originalOutcome = "failure";
@@ -670,7 +702,7 @@ function classifyResult(cwd, input2, op) {
       for (const line of lines.slice(4)) raw.push(line.slice(2));
       if (!failed) originalOutcome = "success";
     }
-  } else if (op.kind === "write" && res && typeof res === "object") {
+  } else if ((writer || op.kind === "write") && res && typeof res === "object") {
     if ("filePath" in res) raw.push(res.filePath);
     if ("file_path" in res) raw.push(res.file_path);
     if ("notebook_path" in res) raw.push(res.notebook_path);
@@ -724,6 +756,10 @@ function unassigned(cwd, sid, input2, op) {
     at: (/* @__PURE__ */ new Date()).toISOString(),
     result
   };
+  appendResult(cwd, path, id, value);
+}
+function appendResult(cwd, path, id, value) {
+  const result = value.result;
   const existing = read(cwd, path);
   if (existing === void 0) put(cwd, path, json({ id, ...value, event: "unknown" }));
   else {
@@ -741,7 +777,7 @@ function receive(cwd, root, w, sid, input2, op, id) {
   const prefix = root + "/observations/" + id;
   const pre = item(cwd, prefix + ".pre.json");
   const post = item(cwd, prefix + ".post.json");
-  const { outcome, originalOutcome, result, reported, conflictPath } = classifyResult(cwd, input2, op);
+  const { outcome, originalOutcome, result, reported, conflictPath } = classifyResult(cwd, input2, op, pre);
   const link = read(cwd, index(sid, id));
   const owner = link ? JSON.parse(link) : void 0;
   const indexed = owner?.taskId === w.taskId && owner.id === id && owner.bindingEpoch === pre?.bindingEpoch && owner.runId === pre?.runId;
@@ -770,6 +806,20 @@ function receive(cwd, root, w, sid, input2, op, id) {
   }
   const late = done(w) || root !== taskRoot(w.slug) || !!pre && (pre.runId !== w.execution?.runId || pre.bindingEpoch !== w.bindingEpoch);
   const conflict = conflictPath || !!post || !paired || pre?.event !== "allowed";
+  if (root !== taskRoot(w.slug) && pre?.kind === "write" && conflict) {
+    const added = o.paths.filter((p) => !pre.paths.includes(p) && !post?.paths.includes(p));
+    if (added.length) {
+      const origin = { taskId: w.taskId, slug: w.slug, runId: pre.runId, callId: id };
+      const key = hash(["history", origin]);
+      appendResult(cwd, unknownDir + "/" + key + ".json", id, {
+        origin,
+        paths: added,
+        result,
+        tool: pre.tool,
+        at: o.at
+      });
+    }
+  }
   if (late || post) {
     if (!anomaly(cwd, w.taskId, id, o, post ? "CONFLICTING_RESULT" : "LATE_RESULT")) return;
     if (late) return "FlowNeo \u65E7\u6279\u6B21\u7ED3\u679C\u5DF2\u72EC\u7ACB\u4FDD\u7559\uFF0C\u8BF7\u6838\u5BF9\u539F\u4EFB\u52A1\u3002";
@@ -847,9 +897,34 @@ function pendingEvidence(cwd, w) {
   if (gap) add("legacy", gap, [], gap);
   return list;
 }
+var unknownDir = ".flow-neo/runtime/unassigned";
 
 // src/lib/engine.ts
+import { randomUUID as randomUUID6 } from "node:crypto";
+
+// src/lib/input-receipts.ts
 import { randomUUID as randomUUID5 } from "node:crypto";
+var deniedPath = (project, sid, request) => ".flow-neo/runtime/rejected/" + hash([project, sid, request]) + ".json";
+function rejected(cwd, w, request) {
+  return !!(request && w.ownerSession && read(cwd, deniedPath(w.projectId, w.ownerSession, request)) !== void 0);
+}
+function refreshRejected(cwd, w) {
+  const request = operationCode(w);
+  if (!rejected(cwd, w, request)) return;
+  inputLock(cwd, w.taskId, () => {
+    const latest = load(cwd, w.slug);
+    requireFlow(latest.taskId === w.taskId && latest.seq === w.seq, "STALE_REQUEST");
+    if (operationCode(latest) !== request) {
+      w.attempt = latest.attempt;
+      return;
+    }
+    const attempt = { request, ref: hash(["rejected", w.taskId, request]), token: randomUUID5() };
+    put(cwd, attemptFile(w), json(attempt));
+    w.attempt = attempt;
+  });
+}
+
+// src/lib/engine.ts
 function legacyGap(w) {
   if (w.batches !== void 0 || done(w)) return;
   w.legacyGap = legacyIssue(w);
@@ -871,6 +946,7 @@ function stopContext(cwd, w, pendingPaths = []) {
   }
 }
 function updatePause(cwd, w, external = false) {
+  if (!w.holds.includes("paused")) delete w.stopLevel;
   if (!w.holds.length || done(w)) {
     delete w.pause;
     return;
@@ -898,7 +974,7 @@ function updatePause(cwd, w, external = false) {
   ]);
   if (w.pause?.signature === signature()) return;
   if (external)
-    record(w, { actionId: randomUUID5(), fingerprint: signature() }, "checkpoint", w.state, "\u73B0\u573A\u6216\u6838\u5BF9\u5BF9\u8C61\u5DF2\u53D8\u5316");
+    record(w, { actionId: randomUUID6(), fingerprint: signature() }, "checkpoint", w.state, "\u73B0\u573A\u6216\u6838\u5BF9\u5BF9\u8C61\u5DF2\u53D8\u5316");
   w.pause = {
     id: requestCode(),
     at: (/* @__PURE__ */ new Date()).toISOString(),
@@ -915,6 +991,7 @@ function rememberRun(cwd, w) {
   }
 }
 function refresh(cwd, w) {
+  refreshRejected(cwd, w);
   if (done(w)) return;
   const seq = w.seq;
   const clear = drainStops(cwd, w);
@@ -932,7 +1009,7 @@ function refresh(cwd, w) {
   if (stage) {
     legacyGap(w);
     rememberRun(cwd, w);
-    invalidate(w, { actionId: randomUUID5(), fingerprint: "drift" }, stage, "\u9700\u6C42\u3001\u65B9\u6848\u6216\u5FEB\u7167\u5DF2\u53D8\u66F4");
+    invalidate(w, { actionId: randomUUID6(), fingerprint: "drift" }, stage, "\u9700\u6C42\u3001\u65B9\u6848\u6216\u5FEB\u7167\u5DF2\u53D8\u66F4");
   } else if (w.design && w.checks.pending && !w.holds.includes("unverified-write")) {
     let current;
     try {
@@ -944,7 +1021,7 @@ function refresh(cwd, w) {
       w.holds.push("unverified-write");
       record(
         w,
-        { actionId: randomUUID5(), fingerprint: "external-drift" },
+        { actionId: randomUUID6(), fingerprint: "external-drift" },
         "hold",
         w.state,
         "\u6279\u51C6\u524D\u6587\u4EF6\u53D8\u5316\uFF0C\u8BF7\u6838\u5BF9\u5DEE\u5F02"
@@ -1048,7 +1125,7 @@ function postTool(cwd, sid, input2) {
     return;
   }
   return projectLock(cwd, () => {
-    const id = hash(input2.tool_use_id || randomUUID6());
+    const id = hash(input2.tool_use_id || randomUUID7());
     const orphan = input2.tool_use_id && alreadyUnassigned(cwd, sid, id);
     let found;
     try {

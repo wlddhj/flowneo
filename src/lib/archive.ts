@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { rejected } from './input-receipts.ts'
 import { requireSettled } from './observations.ts'
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
@@ -123,6 +124,7 @@ export function archive(cwd: string, slug: string, c?: Command, interrupt?: () =
       let target = base
       for (let i = 2; used.includes(target); i++) target = base + '-' + i
       w.archive = { id: randomUUID(), target: safeName(target), manifest: inventory(cwd, source) }
+      requireFlow(!rejected(cwd, w, c.request), 'STALE_REQUEST 旧号已拒绝，请重新取号')
       put(cwd, journal, json({ ...w.archive, taskId: w.taskId }))
       record(
         w,

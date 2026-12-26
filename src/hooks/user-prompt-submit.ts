@@ -6,8 +6,8 @@ import { hash, json, load, put, read, taskRoot, taskLock, matches } from '../lib
 import { pendingEvidence } from '../lib/observations.ts'
 import { queueSessionStop, queueStop } from '../lib/claims.ts'
 import { command, execute, inspect, refresh, requireDesign } from '../lib/engine.ts'
-import { code, parseIntent, stopRequested, designRequested } from '../lib/approval.ts'
-import { observeInput, receiveInput, reliableId, reserve } from '../lib/input-receipts.ts'
+import { code, parseIntent, stopRequested, designRequested, allFilesStop } from '../lib/approval.ts'
+import { observeInput, receiveInput, reliableId, rejectRequest, reserve } from '../lib/input-receipts.ts'
 import { done, type Workflow } from '../lib/workflow.ts'
 
 const cwd = process.cwd()
@@ -34,8 +34,9 @@ function processInput(sid: string, prompt: string, delivery: unknown) {
     stopping = false
     return ''
   }
-  const force = design && w?.policy.designMode === 'waiver' && !intent
-  stopping = stopping || force || (intent?.action === 'pause' && !!w && code(w) === intent.request)
+  const level = allFilesStop(prompt) ? 'all-files' : design ? 'design' : 'development'
+  const force = level !== 'all-files' && design && w?.policy.designMode === 'waiver' && !intent
+  stopping = stopping || force || (intent?.action === 'pause' && (!w || code(w) === intent.request))
   if (!intent && !stopping) {
     if (!w && design) rememberDesign()
     if (w && !done(w) && /(?:批准|确认|开工|归档).*[0-9A-F]{10}/u.test(prompt))
@@ -51,18 +52,21 @@ function processInput(sid: string, prompt: string, delivery: unknown) {
     w,
     stopping
       ? (ref) => {
-          if (!w) queued = queueSessionStop(cwd, sid, ref)
+          if (!w) queued = queueSessionStop(cwd, sid, ref, level, intent?.request)
           else if (!done(w)) {
             try {
-              queued = queueStop(cwd, w, sid, ref)
+              queued = queueStop(cwd, w, sid, ref, level)
             } catch {
-              queued = queueSessionStop(cwd, sid, ref)
+              queued = queueSessionStop(cwd, sid, ref, level, intent?.request)
               w = undefined
             }
           }
           return queued
         }
       : undefined,
+    // 已预留但尚未发布的号也会与当前号不同。已绑定请求交由预留机制判定，
+    // 否则并发重投会把首次合法操作当成“绑定异常”撤销。
+    !w && intent?.action !== 'pause' ? intent?.request : undefined,
   )
   if (entry.replay) {
     stopping = false
@@ -79,7 +83,9 @@ function processInput(sid: string, prompt: string, delivery: unknown) {
     finish(undefined, 'BINDING_CONFLICT')
     return queued
       ? '已登记停写，归属待核实。请在独立终端执行 flowneo task reconcile-stop --session ' + sid
-      : 'BINDING_CONFLICT 未绑定到可确认的任务，未执行操作。'
+      : intent?.action === 'pause'
+        ? 'STALE_REQUEST 未匹配当前暂停编号，未自动停写，请核对归属。'
+        : 'BINDING_CONFLICT 未绑定到可确认的任务，未执行操作。请核对绑定并用 task status 重新取号。'
   }
   const slug = w.slug
   try {
@@ -149,7 +155,13 @@ try {
       try {
         observeInput(cwd, sessionId)
       } catch (e) {
-        if (!stopRequested(prompt)) throw e
+        if (!stopRequested(prompt)) {
+          // 观测标记与拒绝凭证独立。标记损坏时仍要阻止同一操作号日后生效。
+          const intent = parseIntent(prompt)
+          if (intent?.request)
+            rejectRequest(cwd, sessionId, intent.request, hash(['observation-error', sessionId, intent.request]))
+          throw e
+        }
         // 能力标记故障时仍尝试登记只限权事件。
       }
     }

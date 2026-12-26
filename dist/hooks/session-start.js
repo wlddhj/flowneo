@@ -219,6 +219,7 @@ function unknownRecord(cwd2, id) {
   }
   return {
     record: id,
+    origin: row.origin,
     fingerprint,
     paths: [...new Set(reports.flatMap((r) => r.paths))],
     evidenceCount: reports.length,
@@ -242,7 +243,7 @@ function sessionEntries(cwd2) {
     if (!raw) return [];
     const e = JSON.parse(raw);
     requireFlow(
-      e.project === projectId(cwd2) && /^[0-9a-f]{64}$/.test(e.ref) && file === e.ref + ".json" && /^[0-9a-f]{64}$/.test(e.session) && Array.isArray(e.candidates) && Array.isArray(e.invalid),
+      e.project === projectId(cwd2) && /^[0-9a-f]{64}$/.test(e.ref) && file === e.ref + ".json" && /^[0-9a-f]{64}$/.test(e.session) && (e.targetDigest === void 0 || /^[0-9a-f]{64}$/.test(e.targetDigest)) && (e.level === void 0 || ["development", "design", "all-files"].includes(e.level)) && Array.isArray(e.candidates) && Array.isArray(e.invalid),
       "INVALID_STATE \u4F1A\u8BDD\u505C\u5199"
     );
     return [e];
@@ -250,7 +251,7 @@ function sessionEntries(cwd2) {
 }
 function sessionPending(cwd2, sid, w) {
   return sessionEntries(cwd2).some(
-    (e) => sid && e.session === hash(sid) || w && (e.candidates.some((c) => c.taskId === w.taskId) || e.invalid.includes(w.slug))
+    (e) => sid && e.session === hash(sid) && (!w || !e.targetDigest) || w && (e.candidates.some((c) => c.taskId === w.taskId) || e.invalid.includes(w.slug))
   );
 }
 function stops(cwd2, w) {
@@ -285,6 +286,7 @@ function listTasks(cwd2) {
   const dir = join2(cwd2, ".flow-neo/tasks");
   if (!existsSync(dir)) return [];
   const out = [];
+  let results;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
     try {
@@ -294,7 +296,7 @@ function listTasks(cwd2) {
         const w = load(cwd2, entry.name);
         const paused = !!w.holds.length || stopping(cwd2, w);
         const group = ["retained", "cancelled", "archived"].includes(w.state) ? "closed" : paused ? "paused" : ["pending", "approved", "archive_pending", "archiving"].includes(w.state) ? "awaiting" : "active";
-        const needsAttention = paused || group === "awaiting" || !!pendingEvidence(cwd2, w).length || !!resultHolds(cwd2, (w.design ?? w.prior)?.scope ?? []).length;
+        const needsAttention = paused || group === "awaiting" || !!pendingEvidence(cwd2, w).length || (results ??= resultHolds(cwd2)).some((r) => overlaps((w.design ?? w.prior)?.scope ?? [], r.paths));
         out.push({
           slug: entry.name,
           task: w.task,
@@ -490,7 +492,7 @@ function load(cwd2, slug, root = taskRoot(slug)) {
   requireFlow(
     w?.schemaVersion === 1 && w.slug === slug && Object.hasOwn(stages, w.state) && w.projectId === projectId(cwd2) && typeof w.task === "string" && w.task.trim() && typeof w.taskId === "string" && /^[a-f0-9-]{36}$/.test(w.taskId) && Number.isInteger(w.bindingEpoch) && w.bindingEpoch > 0 && Number.isInteger(w.revision) && w.revision >= 0 && (!w.execution || /^[a-f0-9-]{36}$/.test(w.execution.runId)) && (w.batches === void 0 || Array.isArray(w.batches) && w.batches.every((b) => /^[a-f0-9-]{36}$/.test(b?.runId) && /^[a-f0-9]{64}$/.test(b.digest))) && (!w.pause || w.holds?.includes(w.pause.reason) && /^[A-F0-9]{10}$/.test(w.pause.id) && typeof w.pause.signature === "string") && (!w.design || Array.isArray(w.design.scope) && Array.isArray(w.design.tasks) && Array.isArray(w.design.questions) && w.design.answers && typeof w.design.answers === "object") && (!["pending", "approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(
       w.state
-    ) || w.design) && (!["approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.decision) && (!["implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.execution) && /^[A-F0-9]{10}$/.test(w.requestId) && w.seq > 0 && w.seq === w.log?.length && Array.isArray(w.log) && w.checks && typeof w.checks === "object" && !Array.isArray(w.checks) && w.log.every((e, i) => e?.seq === i + 1 && e.from === (i ? w.log[i - 1].to : "exploring")) && w.log.at(-1)?.to === w.state && Array.isArray(w.holds) && w.holds.every((h) => typeof h === "string" && h.length > 0) && Array.isArray(w.artifacts) && ["required", "waiver"].includes(w.policy?.designMode) && ["required", "waiver"].includes(w.policy.reviewMode) && ["prompt", "auto", "manual"].includes(w.policy.archiveStrategy) && ["auto", "required"].includes(w.policy.guard) && ["ordinary", "simulation"].includes(w.context) && w.context === "simulation" === isSimulation(cwd2),
+    ) || w.design) && (!["approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.decision) && (!["implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.execution) && /^[A-F0-9]{10}$/.test(w.requestId) && w.seq > 0 && w.seq === w.log?.length && Array.isArray(w.log) && w.checks && typeof w.checks === "object" && !Array.isArray(w.checks) && w.log.every((e, i) => e?.seq === i + 1 && e.from === (i ? w.log[i - 1].to : "exploring")) && w.log.at(-1)?.to === w.state && Array.isArray(w.holds) && (w.stopLevel === void 0 || ["all-files", "development", "design"].includes(w.stopLevel) && w.holds.includes("paused")) && w.holds.every((h) => typeof h === "string" && h.length > 0) && Array.isArray(w.artifacts) && ["required", "waiver"].includes(w.policy?.designMode) && ["required", "waiver"].includes(w.policy.reviewMode) && ["prompt", "auto", "manual"].includes(w.policy.archiveStrategy) && ["auto", "required"].includes(w.policy.guard) && ["ordinary", "simulation"].includes(w.context) && w.context === "simulation" === isSimulation(cwd2),
     "INVALID_STATE " + slug
   );
   if (w.ownerSession !== null) assertSessionId(w.ownerSession);

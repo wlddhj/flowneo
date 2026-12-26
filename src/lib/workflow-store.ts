@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path'
 import { digest, readProjectFile, replaceFile } from './install-files.ts'
 import { assertSessionId, managedTraces, makeSlug, readBinding, safeName } from './tasks.ts'
 import { initial, nextSteps, openQuestions, record, requireFlow, stageOf, stages, type Workflow } from './workflow.ts'
-import { sessionPending } from './claims.ts'
+import { sessionPending, stopping } from './claims.ts'
 import { requireSettled } from './observations.ts'
 import { checkedConfig } from './config.ts'
 
@@ -163,6 +163,8 @@ export function load(cwd: string, slug: string, root = taskRoot(slug)): Workflow
       w.log.every((e, i) => e?.seq === i + 1 && e.from === (i ? w.log[i - 1].to : 'exploring')) &&
       w.log.at(-1)?.to === w.state &&
       Array.isArray(w.holds) &&
+      (w.stopLevel === undefined ||
+        (['all-files', 'development', 'design'].includes(w.stopLevel) && w.holds.includes('paused'))) &&
       w.holds.every((h) => typeof h === 'string' && h.length > 0) &&
       Array.isArray(w.artifacts) &&
       ['required', 'waiver'].includes(w.policy?.designMode) &&
@@ -264,7 +266,7 @@ export function canSwitch(cwd: string, sid: string, slug?: string) {
       }
       if (w.ownerSession !== sid || w.state === 'retained' || w.state === 'cancelled') continue
       requireSettled(cwd, w)
-      if (!w.holds.length) return false
+      if (!w.holds.length || w.stopLevel === 'all-files' || stopping(cwd, w)) return false
     }
     return true
   }
@@ -272,7 +274,9 @@ export function canSwitch(cwd: string, sid: string, slug?: string) {
   requireFlow(w.state !== 'archive_pending', 'BINDING_CONFLICT ' + active + ' 已交付，请先选择保留或归档')
   requireFlow(w.state !== 'archiving', 'RECOVERY_REQUIRED 请先恢复归档 ' + active)
   requireSettled(cwd, w)
-  return w.holds.length > 0 || w.state === 'cancelled' || w.state === 'retained'
+  if (w.state === 'cancelled' || w.state === 'retained') return true
+  // 停写可能刚落盘，尚未由 refresh 合并到任务。旧的暂停不能作为切走依据。
+  return w.holds.length > 0 && w.stopLevel !== 'all-files' && !stopping(cwd, w)
 }
 export function create(
   cwd: string,

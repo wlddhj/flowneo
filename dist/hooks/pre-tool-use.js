@@ -3,7 +3,7 @@ import { readFileSync as readFileSync3 } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 // package.json
-var version = "0.9.3";
+var version = "0.9.4";
 
 // src/lib/guard.ts
 import { join as join6 } from "node:path";
@@ -170,7 +170,7 @@ function sessionEntries(cwd) {
     if (!raw) return [];
     const e = JSON.parse(raw);
     requireFlow(
-      e.project === projectId(cwd) && /^[0-9a-f]{64}$/.test(e.ref) && file === e.ref + ".json" && /^[0-9a-f]{64}$/.test(e.session) && Array.isArray(e.candidates) && Array.isArray(e.invalid),
+      e.project === projectId(cwd) && /^[0-9a-f]{64}$/.test(e.ref) && file === e.ref + ".json" && /^[0-9a-f]{64}$/.test(e.session) && (e.targetDigest === void 0 || /^[0-9a-f]{64}$/.test(e.targetDigest)) && (e.level === void 0 || ["development", "design", "all-files"].includes(e.level)) && Array.isArray(e.candidates) && Array.isArray(e.invalid),
       "INVALID_STATE \u4F1A\u8BDD\u505C\u5199"
     );
     return [e];
@@ -178,7 +178,7 @@ function sessionEntries(cwd) {
 }
 function sessionPending(cwd, sid, w) {
   return sessionEntries(cwd).some(
-    (e) => sid && e.session === hash(sid) || w && (e.candidates.some((c) => c.taskId === w.taskId) || e.invalid.includes(w.slug))
+    (e) => sid && e.session === hash(sid) && (!w || !e.targetDigest) || w && (e.candidates.some((c) => c.taskId === w.taskId) || e.invalid.includes(w.slug))
   );
 }
 function stops(cwd, w) {
@@ -200,6 +200,12 @@ function drainStops(cwd, w) {
     );
     if (!done(w) && !w.log.some((e) => e.actionId === item2.ref)) {
       if (!w.holds.includes("paused")) w.holds.push("paused");
+      requireFlow(
+        item2.level === void 0 || ["all-files", "development", "design"].includes(item2.level),
+        "INVALID_STATE \u505C\u5199\u5C42\u7EA7"
+      );
+      if (item2.level && (item2.level === "all-files" || w.stopLevel !== "all-files" && w.stopLevel !== "design"))
+        w.stopLevel = item2.level;
       record(w, { actionId: item2.ref, fingerprint: "stop" }, "pause", w.state, "\u7528\u6237\u8BF7\u6C42\u505C\u5199", {
         source: w.context === "simulation" ? "simulation" : "host_input",
         ref: item2.ref
@@ -216,7 +222,7 @@ function claims(cwd, w) {
   const pending = pendingEvidence(cwd, w);
   const paths = pending.flatMap((p) => p.paths);
   let unknown = false;
-  const released = w.holds.length === 1 && w.holds[0] === "paused" && !pending.length;
+  const released = w.stopLevel !== "all-files" && w.holds.length === 1 && w.holds[0] === "paused" && !pending.length;
   if (protectedStage(w) && !released) {
     try {
       requireFlow(w.design?.scope?.length, "INVALID_STATE \u7F3A\u5C11\u5360\u7528\u8303\u56F4");
@@ -406,7 +412,23 @@ function lock(cwd, name, run) {
 }
 var projectLock = (cwd, run) => lock(cwd, "project", run);
 var taskLock = (cwd, slug, run) => lock(cwd, "task-" + safeName(slug), run);
+var inputLock = (cwd, key, run) => lock(cwd, "input-" + hash(key), run);
 var attemptFile = (w) => ".flow-neo/runtime/attempts/" + w.taskId + "/" + w.seq + ".json";
+function operationCode(w) {
+  return hash([
+    "intent-v1",
+    w.projectId,
+    w.taskId,
+    w.bindingEpoch,
+    w.revision,
+    w.state,
+    w.seq,
+    w.requestId,
+    w.execution?.runId,
+    w.pause?.id,
+    w.attempt?.token
+  ]).slice(0, 10).toUpperCase();
+}
 function projectId(cwd, create = false) {
   const rel = ".flow-neo/runtime/project-id";
   const id = read(cwd, rel);
@@ -435,7 +457,7 @@ function load(cwd, slug, root = taskRoot(slug)) {
   requireFlow(
     w?.schemaVersion === 1 && w.slug === slug && Object.hasOwn(stages, w.state) && w.projectId === projectId(cwd) && typeof w.task === "string" && w.task.trim() && typeof w.taskId === "string" && /^[a-f0-9-]{36}$/.test(w.taskId) && Number.isInteger(w.bindingEpoch) && w.bindingEpoch > 0 && Number.isInteger(w.revision) && w.revision >= 0 && (!w.execution || /^[a-f0-9-]{36}$/.test(w.execution.runId)) && (w.batches === void 0 || Array.isArray(w.batches) && w.batches.every((b) => /^[a-f0-9-]{36}$/.test(b?.runId) && /^[a-f0-9]{64}$/.test(b.digest))) && (!w.pause || w.holds?.includes(w.pause.reason) && /^[A-F0-9]{10}$/.test(w.pause.id) && typeof w.pause.signature === "string") && (!w.design || Array.isArray(w.design.scope) && Array.isArray(w.design.tasks) && Array.isArray(w.design.questions) && w.design.answers && typeof w.design.answers === "object") && (!["pending", "approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(
       w.state
-    ) || w.design) && (!["approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.decision) && (!["implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.execution) && /^[A-F0-9]{10}$/.test(w.requestId) && w.seq > 0 && w.seq === w.log?.length && Array.isArray(w.log) && w.checks && typeof w.checks === "object" && !Array.isArray(w.checks) && w.log.every((e, i) => e?.seq === i + 1 && e.from === (i ? w.log[i - 1].to : "exploring")) && w.log.at(-1)?.to === w.state && Array.isArray(w.holds) && w.holds.every((h) => typeof h === "string" && h.length > 0) && Array.isArray(w.artifacts) && ["required", "waiver"].includes(w.policy?.designMode) && ["required", "waiver"].includes(w.policy.reviewMode) && ["prompt", "auto", "manual"].includes(w.policy.archiveStrategy) && ["auto", "required"].includes(w.policy.guard) && ["ordinary", "simulation"].includes(w.context) && w.context === "simulation" === isSimulation(cwd),
+    ) || w.design) && (!["approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.decision) && (!["implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.execution) && /^[A-F0-9]{10}$/.test(w.requestId) && w.seq > 0 && w.seq === w.log?.length && Array.isArray(w.log) && w.checks && typeof w.checks === "object" && !Array.isArray(w.checks) && w.log.every((e, i) => e?.seq === i + 1 && e.from === (i ? w.log[i - 1].to : "exploring")) && w.log.at(-1)?.to === w.state && Array.isArray(w.holds) && (w.stopLevel === void 0 || ["all-files", "development", "design"].includes(w.stopLevel) && w.holds.includes("paused")) && w.holds.every((h) => typeof h === "string" && h.length > 0) && Array.isArray(w.artifacts) && ["required", "waiver"].includes(w.policy?.designMode) && ["required", "waiver"].includes(w.policy.reviewMode) && ["prompt", "auto", "manual"].includes(w.policy.archiveStrategy) && ["auto", "required"].includes(w.policy.guard) && ["ordinary", "simulation"].includes(w.context) && w.context === "simulation" === isSimulation(cwd),
     "INVALID_STATE " + slug
   );
   if (w.ownerSession !== null) assertSessionId(w.ownerSession);
@@ -809,6 +831,7 @@ function unknownRecord(cwd, id) {
   }
   return {
     record: id,
+    origin: row.origin,
     fingerprint,
     paths: [...new Set(reports.flatMap((r) => r.paths))],
     evidenceCount: reports.length,
@@ -828,7 +851,29 @@ function requireResultFree(cwd, ranges, opaque = false) {
 }
 
 // src/lib/engine.ts
+import { randomUUID as randomUUID6 } from "node:crypto";
+
+// src/lib/input-receipts.ts
 import { randomUUID as randomUUID5 } from "node:crypto";
+var deniedPath = (project, sid, request) => ".flow-neo/runtime/rejected/" + hash([project, sid, request]) + ".json";
+function rejected(cwd, w, request) {
+  return !!(request && w.ownerSession && read(cwd, deniedPath(w.projectId, w.ownerSession, request)) !== void 0);
+}
+function refreshRejected(cwd, w) {
+  const request = operationCode(w);
+  if (!rejected(cwd, w, request)) return;
+  inputLock(cwd, w.taskId, () => {
+    const latest = load(cwd, w.slug);
+    requireFlow(latest.taskId === w.taskId && latest.seq === w.seq, "STALE_REQUEST");
+    if (operationCode(latest) !== request) {
+      w.attempt = latest.attempt;
+      return;
+    }
+    const attempt = { request, ref: hash(["rejected", w.taskId, request]), token: randomUUID5() };
+    put(cwd, attemptFile(w), json(attempt));
+    w.attempt = attempt;
+  });
+}
 
 // src/lib/approval.ts
 function validDecision(w) {
@@ -899,6 +944,7 @@ function stopContext(cwd, w, pendingPaths = []) {
   }
 }
 function updatePause(cwd, w, external = false) {
+  if (!w.holds.includes("paused")) delete w.stopLevel;
   if (!w.holds.length || done(w)) {
     delete w.pause;
     return;
@@ -926,7 +972,7 @@ function updatePause(cwd, w, external = false) {
   ]);
   if (w.pause?.signature === signature()) return;
   if (external)
-    record(w, { actionId: randomUUID5(), fingerprint: signature() }, "checkpoint", w.state, "\u73B0\u573A\u6216\u6838\u5BF9\u5BF9\u8C61\u5DF2\u53D8\u5316");
+    record(w, { actionId: randomUUID6(), fingerprint: signature() }, "checkpoint", w.state, "\u73B0\u573A\u6216\u6838\u5BF9\u5BF9\u8C61\u5DF2\u53D8\u5316");
   w.pause = {
     id: requestCode(),
     at: (/* @__PURE__ */ new Date()).toISOString(),
@@ -943,6 +989,7 @@ function rememberRun(cwd, w) {
   }
 }
 function refresh(cwd, w) {
+  refreshRejected(cwd, w);
   if (done(w)) return;
   const seq = w.seq;
   const clear = drainStops(cwd, w);
@@ -960,7 +1007,7 @@ function refresh(cwd, w) {
   if (stage) {
     legacyGap(w);
     rememberRun(cwd, w);
-    invalidate(w, { actionId: randomUUID5(), fingerprint: "drift" }, stage, "\u9700\u6C42\u3001\u65B9\u6848\u6216\u5FEB\u7167\u5DF2\u53D8\u66F4");
+    invalidate(w, { actionId: randomUUID6(), fingerprint: "drift" }, stage, "\u9700\u6C42\u3001\u65B9\u6848\u6216\u5FEB\u7167\u5DF2\u53D8\u66F4");
   } else if (w.design && w.checks.pending && !w.holds.includes("unverified-write")) {
     let current;
     try {
@@ -972,7 +1019,7 @@ function refresh(cwd, w) {
       w.holds.push("unverified-write");
       record(
         w,
-        { actionId: randomUUID5(), fingerprint: "external-drift" },
+        { actionId: randomUUID6(), fingerprint: "external-drift" },
         "hold",
         w.state,
         "\u6279\u51C6\u524D\u6587\u4EF6\u53D8\u5316\uFF0C\u8BF7\u6838\u5BF9\u5DEE\u5F02"
@@ -1112,7 +1159,7 @@ function unbound(cwd, sid, op) {
     requireFlow(!held.unknown, "CLAIM_UNKNOWN " + slug);
     if (overlaps(held.paths, op.paths)) throw Error("BINDING_CONFLICT " + slug);
     if (done(w)) continue;
-    if (!sid && !w.ownerSession && (w.state === "exploring" || w.state === "draft") && op.paths.length && op.paths.every((p) => p === taskRoot(slug) + "/" + files[stageOf(w) - 1]))
+    if (!sid && !w.ownerSession && !w.holds.length && !stopping(cwd, w) && (w.state === "exploring" || w.state === "draft") && op.paths.length && op.paths.every((p) => p === taskRoot(slug) + "/" + files[stageOf(w) - 1]))
       return;
     if (sid && w.ownerSession === sid) throw Error("BINDING_CONFLICT " + slug);
     if (overlaps(w.design?.scope ?? [], op.paths)) {

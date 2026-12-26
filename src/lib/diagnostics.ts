@@ -78,7 +78,8 @@ function taskDetails(cwd: string, slug: string, session: string | null, repair: 
     const current = inspect(cwd, w, session ?? w.ownerSession)
     if (current.pendingEvidence.length)
       issues.push('RECONCILE_REQUIRED ' + current.pendingEvidence.length + ' 项待核对，请执行 task reconcile ' + slug)
-    for (const b of current.blockers) if (/WORKTREE_UNAVAILABLE|STALE_REQUEST|INVALID_STATE/.test(b)) issues.push(b)
+    for (const b of current.blockers)
+      if (/WORKTREE_UNAVAILABLE|STALE_REQUEST|INVALID_STATE|REJECTED_REQUEST/.test(b)) issues.push(b)
     if (read(cwd, '.flow-neo/runtime/archive-' + slug + '.json') !== undefined)
       issues.push('RECOVERY_REQUIRED 归档事务尚未完成')
     return {
@@ -200,7 +201,14 @@ export function diagnose(cwd: string, session: string | null, slug?: string, rep
   const exceptions = unresolved.length
   const sessionStop = session ? stopPreview(cwd, session) : undefined
   if (sessionStop) issues.push('STOP_PENDING 请在独立终端执行 task reconcile-stop --session ' + session)
-  if (exceptions) issues.push('UNASSIGNED_RESULT ' + exceptions + ' 个回调缺少唯一归属')
+  if (exceptions)
+    issues.push(
+      'UNASSIGNED_RESULT ' +
+        exceptions +
+        ' 个回调目标待核对，请执行 task reconcile-result --record ' +
+        unresolved[0].record,
+    )
+  const input = inputCoverage(cwd, session)
   return {
     protocol: 1,
     version,
@@ -212,7 +220,8 @@ export function diagnose(cwd: string, session: string | null, slug?: string, rep
     historyAlerts,
     sessionStop,
     unassigned: unresolved,
-    inputCoverage: inputCoverage(cwd, session),
+    inputCoverage: input,
+    inputGuidance: input === 'unobserved' ? '尚未观测到本会话的输入，核对绑定后请用户在独立终端确认。' : undefined,
     history,
     bindingStatus,
     candidates,

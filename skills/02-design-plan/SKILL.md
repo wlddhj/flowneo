@@ -56,8 +56,8 @@ description: FlowNeo 阶段二全量或精简设计。通过工作流提交方�
 1. 读取 task status SLUG --session ID 和 01。draft 才允许编辑 02。按档位采用下方模板，每个章节有正文，将假设与全部问题列明。先核对需求边界、验收可测性、依赖、范围及讨论建议。
 2. 按 Router 的写操作参数执行 design submit SLUG。展示设计全文、版本和 requestId，列出所有问题、已选项、影响与推荐，修订时使用 design diff SLUG 显示差异。即使零问题也在本轮停止。
 3. 请用户单独回复「Q1 选 A 编号」「按推荐批准 编号」「批准 编号」「批准并开工 编号」或「按推荐批准并开工 编号」。编号使用最新 requestId。答题、批准、换绑、恢复和有效操作失败后均重新取号。仅批准后不要再用批准号开工。部分成功或重复回执不代替开工。依赖问题先答上游，改答后重新展示受影响的下游问题，人工必选不能用推荐代答。用 design show SLUG --revision N --read-only 查看提交时清单、最后选择、批准与撤回，核实 integrity 和 carriedFrom，缺失的证据不推断。有暂停时先展示原因、变更和独立核对编号，恢复不得作为批准或开工。无暂停且 approved 时才提示用户「开工 编号」或「撤回 编号」。
-4. 每轮先查状态，保留部分答案。解释不产生批准。用户明确要求停写或重新审阅，先确认受控写入已冻结。普通修改意见先执行 design revise SLUG，需求变更加 --to 1，再修改并提交新版。禁止改已冻结正文。
-5. 仅宿主输入或独立用户终端可授权。问答失败、沉默、条件句或泛泛赞同时继续等待。无 Hook 时提示用户在独立终端运行 design answer SLUG、design approve SLUG 或 task start SLUG，不得由代理调用代答。
+4. 每轮先查状态，保留部分答案。解释不产生批准。用户明确要求停写或重新审阅，先确认受控写入已冻结。全文件停写时禁止普通退回或编辑文稿。用户可在独立终端 task resume SLUG 选择「仅改方案 编号」，核对确已退回后再改稿。普通修改意见先执行 design revise SLUG，需求变更加 --to 1，再修改并提交新版。禁止改已冻结正文。
+5. 仅宿主输入或独立用户终端可授权。问答失败、沉默、条件句或泛泛赞同时继续等待。未绑定时先核对原会话与任务，显式绑定后重新取号。REJECTED_REQUEST 不重送旧指令。无 Hook 时提示用户在独立终端运行 design answer SLUG、design approve SLUG 或 task start SLUG，不得由代理调用代答。
 6. 只有 implementing 且 canImplement=true 时调用 flowneo-task-execute。状态与文本冲突时暂停并诊断。
 
 ## 精简档模板

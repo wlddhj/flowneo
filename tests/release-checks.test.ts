@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, mkdirSync, cpSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { execFileSync, spawnSync } from 'node:child_process'
@@ -61,10 +61,19 @@ it(
         'hooks/session-start',
       ]
       for (const name of list) writeFileSync(join(cwd, 'dist', name + '.js'), '// fixture')
-      writeFileSync(
-        join(cwd, 'package.json'),
-        JSON.stringify({ name: 'fixture', version: '1.0.0', files: ['dist/', 'skills/'] }),
-      )
+      for (const file of [
+        'package.json',
+        'LICENSE',
+        'README.md',
+        'AGENTS-flowneo.md',
+        'hooks',
+        'config',
+        '.claude-plugin',
+        '.codex-plugin',
+        'skills',
+      ]) {
+        cpSync(file, join(cwd, file), { recursive: true })
+      }
       writeFileSync(join(cwd, '.gitignore'), '*.log\n')
       git('add', '.')
       const verify = () =>
@@ -78,11 +87,22 @@ it(
         expect(readFileSync(path, 'utf8')).toBe('extra')
         rmSync(path)
       }
-      mkdirSync(join(cwd, 'skills'))
+      const hooks = join(cwd, 'hooks/hooks.json')
+      const original = readFileSync(hooks, 'utf8')
+      rmSync(hooks)
+      expect(verify().stderr).toContain('hooks/hooks.json')
+      symlinkSync('../package.json', hooks)
+      expect(verify().stderr).toContain('hooks/hooks.json')
+      rmSync(hooks)
+      writeFileSync(hooks, original.replace('user-prompt-submit.js', 'session-start.js'))
+      expect(verify().stderr).toContain('UserPromptSubmit')
+      writeFileSync(hooks, original)
       writeFileSync(join(cwd, 'skills', 'extra.md'), 'extra')
+      expect(verify().stderr).toContain('extra.md')
+      git('add', 'skills/extra.md')
       expect(verify().stderr).toContain('extra.md')
       rmSync(join(cwd, 'dist/cli.js'))
       expect(verify().stderr).toContain('cli.js')
     }),
-  15000,
+  30000,
 )

@@ -10,6 +10,7 @@ import {
   load,
   matches,
   names,
+  operationCode,
   projectId,
   projectLock,
   put,
@@ -20,14 +21,20 @@ import {
 const stopDir = (w: Workflow) => '.flow-neo/runtime/stops/' + w.taskId
 
 // 输入先落一个只能收紧权限的事件。暂停提交和记录清理允许在下一次获取任务锁时完成。
-export function queueStop(cwd: string, w: Workflow, sid: string, ref: string) {
+export function queueStop(
+  cwd: string,
+  w: Workflow,
+  sid: string,
+  ref: string,
+  level: Workflow['stopLevel'] = 'development',
+) {
   requireFlow(matches(cwd, w, sid), 'BINDING_CONFLICT')
   if (done(w) || w.log.some((e) => e.actionId === ref)) return false
-  saveStop(cwd, w, ref)
+  saveStop(cwd, w, ref, level)
   return true
 }
-function saveStop(cwd: string, w: Workflow, ref: string) {
-  const event = { taskId: w.taskId, projectId: w.projectId, epoch: w.bindingEpoch, ref }
+function saveStop(cwd: string, w: Workflow, ref: string, level?: Workflow['stopLevel']) {
+  const event = { taskId: w.taskId, projectId: w.projectId, epoch: w.bindingEpoch, ref, level }
   put(cwd, stopDir(w) + '/' + hash(ref) + '.json', json(event))
 }
 
@@ -36,26 +43,37 @@ interface StopEntry {
   project: string
   session: string
   ref: string
+  level?: Workflow['stopLevel']
+  targetDigest?: string
   candidates: { slug: string; taskId: string; epoch: number }[]
   invalid: string[]
 }
-function candidates(cwd: string, sid: string) {
+function candidates(cwd: string, sid: string, targetDigest?: string) {
   const candidates: StopEntry['candidates'] = []
   const invalid: string[] = []
   for (const slug of names(cwd, '.flow-neo/tasks')) {
     try {
       const w = load(cwd, slug)
-      if (w.ownerSession === sid && !done(w)) candidates.push({ slug, taskId: w.taskId, epoch: w.bindingEpoch })
+      if (w.ownerSession === sid && !done(w) && (!targetDigest || hash(operationCode(w)) === targetDigest))
+        candidates.push({ slug, taskId: w.taskId, epoch: w.bindingEpoch })
     } catch (e) {
       if (!String(e).includes('MIGRATION_REQUIRED')) invalid.push(slug)
     }
   }
   return { candidates, invalid }
 }
-export function queueSessionStop(cwd: string, sid: string, ref: string) {
-  const found = candidates(cwd, sid)
+export function queueSessionStop(
+  cwd: string,
+  sid: string,
+  ref: string,
+  level: Workflow['stopLevel'] = 'development',
+  request?: string,
+) {
+  const targetDigest = request && hash(request)
+  const found = candidates(cwd, sid, targetDigest)
+  if (request && !found.candidates.length && !found.invalid.length) return false
   if (!found.candidates.length && !found.invalid.length && !read(cwd, bindingFile(sid))) return false
-  const event: StopEntry = { project: projectId(cwd), session: hash(sid), ref, ...found }
+  const event: StopEntry = { project: projectId(cwd), session: hash(sid), ref, level, targetDigest, ...found }
   put(cwd, pendingDir + '/' + ref + '.json', json(event))
   return true
 }
@@ -71,6 +89,8 @@ function sessionEntries(cwd: string) {
           /^[0-9a-f]{64}$/.test(e.ref) &&
           file === e.ref + '.json' &&
           /^[0-9a-f]{64}$/.test(e.session) &&
+          (e.targetDigest === undefined || /^[0-9a-f]{64}$/.test(e.targetDigest)) &&
+          (e.level === undefined || ['development', 'design', 'all-files'].includes(e.level)) &&
           Array.isArray(e.candidates) &&
           Array.isArray(e.invalid),
         'INVALID_STATE 会话停写',
@@ -81,7 +101,7 @@ function sessionEntries(cwd: string) {
 export function sessionPending(cwd: string, sid: string | null, w?: Workflow) {
   return sessionEntries(cwd).some(
     (e) =>
-      (sid && e.session === hash(sid)) ||
+      (sid && e.session === hash(sid) && (!w || !e.targetDigest)) ||
       (w && (e.candidates.some((c) => c.taskId === w.taskId) || e.invalid.includes(w.slug))),
   )
 }
@@ -89,9 +109,16 @@ export function stopPreview(cwd: string, sid: string) {
   const pending = sessionEntries(cwd).filter((e) => e.session === hash(sid))
   if (!pending.length) return
   const entries = candidates(cwd, sid)
+  // 带号停写仅匹配登记时的身份。受损候选修复后必须再次核对原编号。
+  const applies = (e: StopEntry, w: Workflow) =>
+    !e.targetDigest ||
+    e.candidates.some((c) => c.taskId === w.taskId) ||
+    (e.invalid.includes(w.slug) && hash(operationCode(w)) === e.targetDigest)
   const ids = new Set(pending.flatMap((e) => e.candidates.map((c) => c.taskId)))
-  const targets = entries.candidates.map((c) => {
+  const targets = entries.candidates.flatMap((c) => {
     const w = load(cwd, c.slug)
+    const events = pending.filter((e) => applies(e, w))
+    if (!events.length) return []
     ids.delete(w.taskId)
     const paths = (w.design ?? w.prior)?.scope ?? []
     let treeDigest
@@ -102,6 +129,7 @@ export function stopPreview(cwd: string, sid: string) {
     }
     return {
       ...c,
+      refs: events.map((e) => e.ref),
       seq: w.seq,
       state: w.state,
       holds: w.holds,
@@ -139,11 +167,20 @@ export function reconcileStop(cwd: string, sid: string, digest: string, target: 
     requireFlow(!view.missing.length && !view.invalid.length, 'RECOVERY_REQUIRED 请先核实异常候选')
     const selected = view.targets.filter((t) => target === '*' || t.slug === target)
     requireFlow(selected.length || target === '*', 'INVALID_ARGUMENT 未找到候选')
+    requireFlow(
+      view.pending.every(
+        (e) =>
+          !e.targetDigest ||
+          !view.targets.some((t) => t.refs.includes(e.ref)) ||
+          selected.some((t) => t.refs.includes(e.ref)),
+      ),
+      'INVALID_ARGUMENT 需核对带号暂停的目标',
+    )
     for (const t of selected)
       taskLock(cwd, t.slug, () => {
         const w = load(cwd, t.slug)
         requireFlow(w.ownerSession === sid && w.taskId === t.taskId && w.seq === t.seq, 'STALE_REQUEST')
-        for (const event of view.pending) saveStop(cwd, w, event.ref)
+        for (const event of view.pending) if (t.refs.includes(event.ref)) saveStop(cwd, w, event.ref, event.level)
       })
     requireFlow(stopPreview(cwd, sid)?.digest === digest, 'STALE_REQUEST 请重新核对')
     for (const event of view.pending) {
@@ -180,6 +217,12 @@ export function drainStops(cwd: string, w: Workflow) {
     )
     if (!done(w) && !w.log.some((e) => e.actionId === item.ref)) {
       if (!w.holds.includes('paused')) w.holds.push('paused')
+      requireFlow(
+        item.level === undefined || ['all-files', 'development', 'design'].includes(item.level),
+        'INVALID_STATE 停写层级',
+      )
+      if (item.level && (item.level === 'all-files' || (w.stopLevel !== 'all-files' && w.stopLevel !== 'design')))
+        w.stopLevel = item.level
       record(w, { actionId: item.ref, fingerprint: 'stop' }, 'pause', w.state, '用户请求停写', {
         source: w.context === 'simulation' ? 'simulation' : 'host_input',
         ref: item.ref,
@@ -198,7 +241,7 @@ export function claims(cwd: string, w: Workflow) {
   const paths = pending.flatMap((p) => p.paths)
   let unknown = false
   // 已主动暂停且证据结清才能让出。异常冻结以及交接不等于主动让出。
-  const released = w.holds.length === 1 && w.holds[0] === 'paused' && !pending.length
+  const released = w.stopLevel !== 'all-files' && w.holds.length === 1 && w.holds[0] === 'paused' && !pending.length
   if (protectedStage(w) && !released) {
     // 设计无法验证时，未结调用中已经确认的路径仍须独立保护。
     try {

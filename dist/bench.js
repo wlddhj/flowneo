@@ -6,7 +6,7 @@ import { homedir, tmpdir as tmpdir2 } from "node:os";
 import { join as join8 } from "node:path";
 
 // package.json
-var version = "0.9.3";
+var version = "0.9.4";
 
 // benchmarks/src/arms.ts
 import { fileURLToPath } from "node:url";

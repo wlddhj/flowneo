@@ -271,7 +271,7 @@ function actions(w) {
       "bind",
       "reconcile",
       ...w.decision ? ["revoke"] : [],
-      ...w.design ? ["revise", "rescope"] : []
+      ...w.design && w.stopLevel !== "all-files" ? ["revise", "rescope"] : []
     ];
   const allowed = [...transitions[w.state], "pause", "cancel", "bind"];
   return allowed.filter((a) => !(a === "start" && w.state === "exploring" && w.policy.designMode !== "waiver"));
@@ -466,6 +466,7 @@ function unknownRecord(cwd, id) {
   }
   return {
     record: id,
+    origin: row.origin,
     fingerprint,
     paths: [...new Set(reports.flatMap((r) => r.paths))],
     evidenceCount: reports.length,
@@ -529,24 +530,25 @@ function reconcileResult(cwd, id, digest2) {
       at: (/* @__PURE__ */ new Date()).toISOString()
     };
     put(cwd, reviewDir + "/" + id + "/" + receipt.fingerprint + ".json", json(receipt));
-    return { ...receipt, origin: "unknown" };
+    return { ...receipt, origin: view.entry.origin ?? "unknown" };
   });
 }
 
 // src/lib/claims.ts
 var stopDir = (w) => ".flow-neo/runtime/stops/" + w.taskId;
-function saveStop(cwd, w, ref) {
-  const event = { taskId: w.taskId, projectId: w.projectId, epoch: w.bindingEpoch, ref };
+function saveStop(cwd, w, ref, level) {
+  const event = { taskId: w.taskId, projectId: w.projectId, epoch: w.bindingEpoch, ref, level };
   put(cwd, stopDir(w) + "/" + hash(ref) + ".json", json(event));
 }
 var pendingDir = ".flow-neo/runtime/session-stops";
-function candidates(cwd, sid) {
+function candidates(cwd, sid, targetDigest) {
   const candidates2 = [];
   const invalid = [];
   for (const slug of names(cwd, ".flow-neo/tasks")) {
     try {
       const w = load(cwd, slug);
-      if (w.ownerSession === sid && !done(w)) candidates2.push({ slug, taskId: w.taskId, epoch: w.bindingEpoch });
+      if (w.ownerSession === sid && !done(w) && (!targetDigest || hash(operationCode(w)) === targetDigest))
+        candidates2.push({ slug, taskId: w.taskId, epoch: w.bindingEpoch });
     } catch (e) {
       if (!String(e).includes("MIGRATION_REQUIRED")) invalid.push(slug);
     }
@@ -559,7 +561,7 @@ function sessionEntries(cwd) {
     if (!raw) return [];
     const e = JSON.parse(raw);
     requireFlow(
-      e.project === projectId(cwd) && /^[0-9a-f]{64}$/.test(e.ref) && file === e.ref + ".json" && /^[0-9a-f]{64}$/.test(e.session) && Array.isArray(e.candidates) && Array.isArray(e.invalid),
+      e.project === projectId(cwd) && /^[0-9a-f]{64}$/.test(e.ref) && file === e.ref + ".json" && /^[0-9a-f]{64}$/.test(e.session) && (e.targetDigest === void 0 || /^[0-9a-f]{64}$/.test(e.targetDigest)) && (e.level === void 0 || ["development", "design", "all-files"].includes(e.level)) && Array.isArray(e.candidates) && Array.isArray(e.invalid),
       "INVALID_STATE \u4F1A\u8BDD\u505C\u5199"
     );
     return [e];
@@ -567,16 +569,19 @@ function sessionEntries(cwd) {
 }
 function sessionPending(cwd, sid, w) {
   return sessionEntries(cwd).some(
-    (e) => sid && e.session === hash(sid) || w && (e.candidates.some((c) => c.taskId === w.taskId) || e.invalid.includes(w.slug))
+    (e) => sid && e.session === hash(sid) && (!w || !e.targetDigest) || w && (e.candidates.some((c) => c.taskId === w.taskId) || e.invalid.includes(w.slug))
   );
 }
 function stopPreview(cwd, sid) {
   const pending = sessionEntries(cwd).filter((e) => e.session === hash(sid));
   if (!pending.length) return;
   const entries = candidates(cwd, sid);
+  const applies = (e, w) => !e.targetDigest || e.candidates.some((c) => c.taskId === w.taskId) || e.invalid.includes(w.slug) && hash(operationCode(w)) === e.targetDigest;
   const ids = new Set(pending.flatMap((e) => e.candidates.map((c) => c.taskId)));
-  const targets2 = entries.candidates.map((c) => {
+  const targets2 = entries.candidates.flatMap((c) => {
     const w = load(cwd, c.slug);
+    const events = pending.filter((e) => applies(e, w));
+    if (!events.length) return [];
     ids.delete(w.taskId);
     const paths = (w.design ?? w.prior)?.scope ?? [];
     let treeDigest;
@@ -587,6 +592,7 @@ function stopPreview(cwd, sid) {
     }
     return {
       ...c,
+      refs: events.map((e) => e.ref),
       seq: w.seq,
       state: w.state,
       holds: w.holds,
@@ -620,11 +626,17 @@ function reconcileStop(cwd, sid, digest2, target) {
     requireFlow(!view.missing.length && !view.invalid.length, "RECOVERY_REQUIRED \u8BF7\u5148\u6838\u5B9E\u5F02\u5E38\u5019\u9009");
     const selected = view.targets.filter((t) => target === "*" || t.slug === target);
     requireFlow(selected.length || target === "*", "INVALID_ARGUMENT \u672A\u627E\u5230\u5019\u9009");
+    requireFlow(
+      view.pending.every(
+        (e) => !e.targetDigest || !view.targets.some((t) => t.refs.includes(e.ref)) || selected.some((t) => t.refs.includes(e.ref))
+      ),
+      "INVALID_ARGUMENT \u9700\u6838\u5BF9\u5E26\u53F7\u6682\u505C\u7684\u76EE\u6807"
+    );
     for (const t of selected)
       taskLock(cwd, t.slug, () => {
         const w = load(cwd, t.slug);
         requireFlow(w.ownerSession === sid && w.taskId === t.taskId && w.seq === t.seq, "STALE_REQUEST");
-        for (const event of view.pending) saveStop(cwd, w, event.ref);
+        for (const event of view.pending) if (t.refs.includes(event.ref)) saveStop(cwd, w, event.ref, event.level);
       });
     requireFlow(stopPreview(cwd, sid)?.digest === digest2, "STALE_REQUEST \u8BF7\u91CD\u65B0\u6838\u5BF9");
     for (const event of view.pending) {
@@ -657,6 +669,12 @@ function drainStops(cwd, w) {
     );
     if (!done(w) && !w.log.some((e) => e.actionId === item2.ref)) {
       if (!w.holds.includes("paused")) w.holds.push("paused");
+      requireFlow(
+        item2.level === void 0 || ["all-files", "development", "design"].includes(item2.level),
+        "INVALID_STATE \u505C\u5199\u5C42\u7EA7"
+      );
+      if (item2.level && (item2.level === "all-files" || w.stopLevel !== "all-files" && w.stopLevel !== "design"))
+        w.stopLevel = item2.level;
       record(w, { actionId: item2.ref, fingerprint: "stop" }, "pause", w.state, "\u7528\u6237\u8BF7\u6C42\u505C\u5199", {
         source: w.context === "simulation" ? "simulation" : "host_input",
         ref: item2.ref
@@ -673,7 +691,7 @@ function claims(cwd, w) {
   const pending = pendingEvidence(cwd, w);
   const paths = pending.flatMap((p) => p.paths);
   let unknown = false;
-  const released = w.holds.length === 1 && w.holds[0] === "paused" && !pending.length;
+  const released = w.stopLevel !== "all-files" && w.holds.length === 1 && w.holds[0] === "paused" && !pending.length;
   if (protectedStage(w) && !released) {
     try {
       requireFlow(w.design?.scope?.length, "INVALID_STATE \u7F3A\u5C11\u5360\u7528\u8303\u56F4");
@@ -761,6 +779,7 @@ function listTasks(cwd) {
   const dir = join3(cwd, ".flow-neo/tasks");
   if (!existsSync(dir)) return [];
   const out = [];
+  let results;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
     try {
@@ -770,7 +789,7 @@ function listTasks(cwd) {
         const w = load(cwd, entry.name);
         const paused = !!w.holds.length || stopping(cwd, w);
         const group = ["retained", "cancelled", "archived"].includes(w.state) ? "closed" : paused ? "paused" : ["pending", "approved", "archive_pending", "archiving"].includes(w.state) ? "awaiting" : "active";
-        const needsAttention = paused || group === "awaiting" || !!pendingEvidence(cwd, w).length || !!resultHolds(cwd, (w.design ?? w.prior)?.scope ?? []).length;
+        const needsAttention = paused || group === "awaiting" || !!pendingEvidence(cwd, w).length || (results ??= resultHolds(cwd)).some((r) => overlaps((w.design ?? w.prior)?.scope ?? [], r.paths));
         out.push({
           slug: entry.name,
           task: w.task,
@@ -969,7 +988,7 @@ function load(cwd, slug, root2 = taskRoot(slug)) {
   requireFlow(
     w?.schemaVersion === 1 && w.slug === slug && Object.hasOwn(stages, w.state) && w.projectId === projectId(cwd) && typeof w.task === "string" && w.task.trim() && typeof w.taskId === "string" && /^[a-f0-9-]{36}$/.test(w.taskId) && Number.isInteger(w.bindingEpoch) && w.bindingEpoch > 0 && Number.isInteger(w.revision) && w.revision >= 0 && (!w.execution || /^[a-f0-9-]{36}$/.test(w.execution.runId)) && (w.batches === void 0 || Array.isArray(w.batches) && w.batches.every((b) => /^[a-f0-9-]{36}$/.test(b?.runId) && /^[a-f0-9]{64}$/.test(b.digest))) && (!w.pause || w.holds?.includes(w.pause.reason) && /^[A-F0-9]{10}$/.test(w.pause.id) && typeof w.pause.signature === "string") && (!w.design || Array.isArray(w.design.scope) && Array.isArray(w.design.tasks) && Array.isArray(w.design.questions) && w.design.answers && typeof w.design.answers === "object") && (!["pending", "approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(
       w.state
-    ) || w.design) && (!["approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.decision) && (!["implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.execution) && /^[A-F0-9]{10}$/.test(w.requestId) && w.seq > 0 && w.seq === w.log?.length && Array.isArray(w.log) && w.checks && typeof w.checks === "object" && !Array.isArray(w.checks) && w.log.every((e, i) => e?.seq === i + 1 && e.from === (i ? w.log[i - 1].to : "exploring")) && w.log.at(-1)?.to === w.state && Array.isArray(w.holds) && w.holds.every((h) => typeof h === "string" && h.length > 0) && Array.isArray(w.artifacts) && ["required", "waiver"].includes(w.policy?.designMode) && ["required", "waiver"].includes(w.policy.reviewMode) && ["prompt", "auto", "manual"].includes(w.policy.archiveStrategy) && ["auto", "required"].includes(w.policy.guard) && ["ordinary", "simulation"].includes(w.context) && w.context === "simulation" === isSimulation(cwd),
+    ) || w.design) && (!["approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.decision) && (!["implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.execution) && /^[A-F0-9]{10}$/.test(w.requestId) && w.seq > 0 && w.seq === w.log?.length && Array.isArray(w.log) && w.checks && typeof w.checks === "object" && !Array.isArray(w.checks) && w.log.every((e, i) => e?.seq === i + 1 && e.from === (i ? w.log[i - 1].to : "exploring")) && w.log.at(-1)?.to === w.state && Array.isArray(w.holds) && (w.stopLevel === void 0 || ["all-files", "development", "design"].includes(w.stopLevel) && w.holds.includes("paused")) && w.holds.every((h) => typeof h === "string" && h.length > 0) && Array.isArray(w.artifacts) && ["required", "waiver"].includes(w.policy?.designMode) && ["required", "waiver"].includes(w.policy.reviewMode) && ["prompt", "auto", "manual"].includes(w.policy.archiveStrategy) && ["auto", "required"].includes(w.policy.guard) && ["ordinary", "simulation"].includes(w.context) && w.context === "simulation" === isSimulation(cwd),
     "INVALID_STATE " + slug
   );
   if (w.ownerSession !== null) assertSessionId(w.ownerSession);
@@ -1054,7 +1073,7 @@ function canSwitch(cwd, sid, slug) {
       }
       if (w2.ownerSession !== sid || w2.state === "retained" || w2.state === "cancelled") continue;
       requireSettled(cwd, w2);
-      if (!w2.holds.length) return false;
+      if (!w2.holds.length || w2.stopLevel === "all-files" || stopping(cwd, w2)) return false;
     }
     return true;
   }
@@ -1062,7 +1081,8 @@ function canSwitch(cwd, sid, slug) {
   requireFlow(w.state !== "archive_pending", "BINDING_CONFLICT " + active + " \u5DF2\u4EA4\u4ED8\uFF0C\u8BF7\u5148\u9009\u62E9\u4FDD\u7559\u6216\u5F52\u6863");
   requireFlow(w.state !== "archiving", "RECOVERY_REQUIRED \u8BF7\u5148\u6062\u590D\u5F52\u6863 " + active);
   requireSettled(cwd, w);
-  return w.holds.length > 0 || w.state === "cancelled" || w.state === "retained";
+  if (w.state === "cancelled" || w.state === "retained") return true;
+  return w.holds.length > 0 && w.stopLevel !== "all-files" && !stopping(cwd, w);
 }
 function create(cwd, name, sid, requireDesign = false, actionId = randomUUID3(), explicitDesign = requireDesign, options = []) {
   if (sid) assertSessionId(sid);
@@ -1578,7 +1598,7 @@ function revision(cwd, w, n) {
 }
 
 // package.json
-var version = "0.9.3";
+var version = "0.9.4";
 
 // src/lib/engine.ts
 import { randomUUID as randomUUID8 } from "node:crypto";
@@ -1590,12 +1610,31 @@ var observed = (sid) => root + hash(sid) + "/observed.json";
 function inputCoverage(cwd, sid) {
   return sid && read(cwd, observed(sid)) ? "observed" : "unobserved";
 }
+var deniedPath = (project, sid, request) => ".flow-neo/runtime/rejected/" + hash([project, sid, request]) + ".json";
+function rejected(cwd, w, request) {
+  return !!(request && w.ownerSession && read(cwd, deniedPath(w.projectId, w.ownerSession, request)) !== void 0);
+}
+function refreshRejected(cwd, w) {
+  const request = operationCode(w);
+  if (!rejected(cwd, w, request)) return;
+  inputLock(cwd, w.taskId, () => {
+    const latest = load(cwd, w.slug);
+    requireFlow(latest.taskId === w.taskId && latest.seq === w.seq, "STALE_REQUEST");
+    if (operationCode(latest) !== request) {
+      w.attempt = latest.attempt;
+      return;
+    }
+    const attempt = { request, ref: hash(["rejected", w.taskId, request]), token: randomUUID5() };
+    put(cwd, attemptFile(w), json(attempt));
+    w.attempt = attempt;
+  });
+}
 function reserve(cwd, w, input, ref) {
   if (!input.request || input.request !== operationCode(w)) return;
   return inputLock(cwd, w.taskId, () => {
     const latest = load(cwd, w.slug);
     requireFlow(
-      latest.taskId === w.taskId && latest.seq === w.seq && operationCode(latest) === input.request,
+      latest.taskId === w.taskId && latest.seq === w.seq && operationCode(latest) === input.request && !rejected(cwd, latest, input.request),
       "STALE_REQUEST"
     );
     const token = randomUUID5();
@@ -1807,6 +1846,7 @@ function archive(cwd, slug, c, interrupt) {
       let target = base;
       for (let i = 2; used.includes(target); i++) target = base + "-" + i;
       w.archive = { id: randomUUID7(), target: safeName(target), manifest: inventory(cwd, source) };
+      requireFlow(!rejected(cwd, w, c.request), "STALE_REQUEST \u65E7\u53F7\u5DF2\u62D2\u7EDD\uFF0C\u8BF7\u91CD\u65B0\u53D6\u53F7");
       put(cwd, journal, json({ ...w.archive, taskId: w.taskId }));
       record(
         w,
@@ -1929,6 +1969,7 @@ function reconciliation(cwd, w) {
   return { items, pendingCalls: groupCalls(items), context, digest: digest2 };
 }
 function updatePause(cwd, w, external = false) {
+  if (!w.holds.includes("paused")) delete w.stopLevel;
   if (!w.holds.length || done(w)) {
     delete w.pause;
     return;
@@ -1974,7 +2015,10 @@ function rememberRun(cwd, w) {
 }
 function inspect(cwd, w, viewer = w.ownerSession) {
   const blockers = [...w.holds];
+  const pendingRejection = rejected(cwd, w, code(w));
+  if (pendingRejection) blockers.push("REJECTED_REQUEST");
   if (!done(w) && stopping(cwd, w)) blockers.push("STOP_PENDING");
+  const input = inputCoverage(cwd, viewer);
   const bound = viewer === w.ownerSession && (!viewer || matches(cwd, w, viewer));
   if (!done(w) && !bound) blockers.push("BINDING_CONFLICT");
   let guardCoverage = "workflow-only";
@@ -2037,7 +2081,12 @@ function inspect(cwd, w, viewer = w.ownerSession) {
   const damaged = blockers.some((b) => b.includes("WORKTREE_UNAVAILABLE"));
   const reworkOwner = available.includes("return") && !owner ? occupation(cwd, w) : void 0;
   const executable = available.filter((action) => {
-    if ((matchesSubmission === false || invalidProof || blockers.includes("STALE_REQUEST")) && ["pass", "finish", "approve", "approve-start", "start"].includes(action))
+    if (action === "answer" && !w.design?.questions.length) return false;
+    if (["approve", "approve-start"].includes(action) && w.design?.questions.some((q) => !w.design?.answers[q.id] && (q.manual || !q.recommended)))
+      return false;
+    if (!w.ownerSession && ["start", "approve-start", "resume"].includes(action)) return false;
+    if (pendingRejection && !["bind", "pause"].includes(action)) return false;
+    if ((matchesSubmission === false || invalidProof || blockers.includes("STALE_REQUEST")) && ["answer", "pass", "finish", "approve", "approve-start", "start"].includes(action))
       return false;
     if (blockers.includes("STOP_PENDING")) return false;
     if (owner && ["approve-start", "start", "resume", "return", "pass", "finish", "bind"].includes(action)) return false;
@@ -2063,27 +2112,40 @@ function inspect(cwd, w, viewer = w.ownerSession) {
     if (blockers.some((b) => b.includes("OUT_OF_SCOPE")) && ["start", "approve-start", "resume", "finish"].includes(action))
       return false;
     if (action === "reconcile" && !needsReview) return false;
-    if (action === "resume" && w.pause?.unavailable) return false;
+    if (action === "resume" && (w.pause?.unavailable || w.stopLevel === "design" && protectedStage(w))) return false;
     if (action === "start" && blockers.some((b) => b !== "START_REQUIRED")) return false;
     return true;
   });
   function guidance() {
     if (blockers.includes("STOP_PENDING"))
       return sessionPending(cwd, w.ownerSession, w) ? "\u4F1A\u8BDD\u505C\u5199\u5F85\u6838\u5B9E\uFF0C\u8BF7\u8FD0\u884C doctor --session " + (w.ownerSession ?? "ID") + "\uFF0C\u5728\u72EC\u7ACB\u7EC8\u7AEF\u6267\u884C task reconcile-stop" : "\u505C\u5199\u5DF2\u767B\u8BB0\uFF0C\u8BF7\u7A0D\u540E\u67E5\u8BE2\u4EFB\u52A1\u72B6\u6001";
+    if (pendingRejection)
+      return "\u65E7\u64CD\u4F5C\u53F7\u5DF2\u88AB\u62D2\u7EDD\uFF0C\u8BF7\u5148\u6838\u5BF9\u7ED1\u5B9A\u5E76\u6267\u884C task status " + w.slug + " \u53D6\u65B0\u53F7\uFF0C\u539F\u64CD\u4F5C\u4E0D\u4F1A\u8865\u6267\u884C";
     if (damaged || w.pause?.unavailable) return "\u73B0\u573A\u65E0\u6CD5\u6838\u9A8C\uFF0C\u8BF7\u68C0\u67E5\u76EE\u5F55\u548C\u6587\u4EF6\u7C7B\u578B\uFF0C\u8FD0\u884C doctor --task " + w.slug;
+    if (blockers.includes("STALE_REQUEST")) return "\u73B0\u573A\u5DF2\u6539\u53D8\uFF0C\u8BF7\u5148\u6267\u884C task status " + w.slug + " \u5237\u65B0\u72B6\u6001";
+    if (!w.ownerSession && !done(w))
+      return "\u5F53\u524D\u6587\u7A3F\u672A\u7ED1\u5B9A\u3002\u5148\u6838\u5BF9\u539F\u4EFB\u52A1\u4E0E\u4F1A\u8BDD\uFF0C\u4F7F\u7528 task bind " + w.slug + " --session SID \u540E\u91CD\u65B0\u53D6\u53F7\u3002";
     if (!bound && !done(w)) return "\u7ED1\u5B9A\u5931\u6548\uFF0C\u8BF7\u8FD0\u884C doctor --task " + w.slug + " \u5E76\u6838\u5BF9\u4EA4\u63A5";
     if (unresolved.length)
-      return "\u5B58\u5728\u672A\u5F52\u5C5E\u56DE\u8C03\u3002\u8BF7\u5728\u72EC\u7ACB\u7EC8\u7AEF\u6267\u884C task reconcile-result --record " + unresolved[0].record;
+      return (unresolved[0].origin ? "\u5386\u53F2\u4EFB\u52A1 " + unresolved[0].origin.slug + " \u51FA\u73B0\u65B0\u8DEF\u5F84\u3002" : "\u5B58\u5728\u672A\u5F52\u5C5E\u56DE\u8C03\u3002") + "\u8BF7\u5728\u72EC\u7ACB\u7EC8\u7AEF\u6267\u884C task reconcile-result --record " + unresolved[0].record;
     if (needsReview) return "\u786E\u8BA4\u539F\u64CD\u4F5C\u5DF2\u7ECF\u505C\u6B62\u540E\uFF0C\u8BF7\u5728\u72EC\u7ACB\u7EC8\u7AEF\u6267\u884C task reconcile " + w.slug + " \u6838\u5BF9\u5DEE\u5F02";
     if (owner) return occupationReason(owner);
     if (guarded) return "\u8BF7\u5148\u8FD0\u884C doctor --session " + (w.ownerSession ?? "ID") + " \u6838\u5BF9\u5165\u53E3\u548C\u63A2\u6D4B\u7ED3\u679C";
-    if (w.holds.length && executable.includes("resume")) return "\u8BF7\u6838\u5BF9\u6682\u505C\u539F\u56E0\u548C\u6587\u4EF6\u53D8\u5316\uFF0C\u6062\u590D " + code(w);
-    if (blockers.includes("STALE_REQUEST")) return "\u73B0\u573A\u5DF2\u6539\u53D8\uFF0C\u8BF7\u5148\u6267\u884C task status " + w.slug + " \u5237\u65B0\u72B6\u6001";
+    if (w.stopLevel === "design" && executable.includes("revise"))
+      return "\u8BF7\u5148\u9000\u56DE\u8BBE\u8BA1\uFF0C\u6267\u884C design revise " + w.slug + "\uFF0C\u5C55\u793A\u65B0\u7A3F\u5E76\u91CD\u65B0\u786E\u8BA4\u3002";
+    if (w.holds.length && executable.includes("resume"))
+      return (w.stopLevel === "all-files" ? "\u5168\u90E8\u6587\u4EF6\u505C\u5199\u3002\u53EF\u5728\u72EC\u7ACB\u7EC8\u7AEF task resume " + w.slug + " \u9009\u62E9\u4EC5\u6539\u65B9\u6848\u3002" : "") + (input === "unobserved" ? "\u8BF7\u5728\u72EC\u7ACB\u7EC8\u7AEF\u6838\u5BF9\u5DEE\u5F02\u5E76\u6267\u884C task resume " + w.slug : "\u8BF7\u6838\u5BF9\u6682\u505C\u539F\u56E0\u548C\u6587\u4EF6\u53D8\u5316\uFF0C\u6062\u590D " + code(w));
     if (invalidProof || matchesSubmission === false) {
       if (reworkOwner) return occupationReason(reworkOwner);
       return invalidProof ? "\u9001\u5BA1\u51ED\u636E\u635F\u574F\uFF0C\u8BF7\u6838\u5BF9\u540E\u9000\u56DE 03 \u91CD\u65B0\u9001\u5BA1" : "\u6210\u679C\u6539\u53D8\uFF0C\u8BF7\u9000\u56DE 03 \u91CD\u65B0\u9A8C\u8BC1";
     }
     if (blockers.some((b) => b.includes("OUT_OF_SCOPE"))) return "\u8BF7\u5148\u89E3\u51B3\u8303\u56F4\u5360\u7528\u51B2\u7A81";
+    if (input === "unobserved" && executable.includes("answer") && !executable.includes("approve"))
+      return "\u8BF7\u7528\u6237\u5148\u5728\u72EC\u7ACB\u7EC8\u7AEF\u6267\u884C flowneo design answer " + w.slug;
+    if (input === "unobserved" && executable.includes("approve"))
+      return "\u5C55\u793A\u5B8C\u6574\u8BBE\u8BA1\u3002\u5F53\u524D\u4F1A\u8BDD\u672A\u89C2\u6D4B\u5230\u8F93\u5165\uFF0C\u8BF7\u7528\u6237\u5728\u72EC\u7ACB\u7EC8\u7AEF\u6267\u884C flowneo design approve " + w.slug;
+    if (input === "unobserved" && executable.includes("start"))
+      return "\u5F53\u524D\u4F1A\u8BDD\u672A\u89C2\u6D4B\u5230\u8F93\u5165\uFF0C\u8BF7\u7528\u6237\u5728\u72EC\u7ACB\u7EC8\u7AEF\u6267\u884C flowneo task start " + w.slug;
     return nextSteps[w.state];
   }
   return {
@@ -2134,7 +2196,7 @@ function inspect(cwd, w, viewer = w.ownerSession) {
     reworkBlockedBy: reworkOwner,
     blockers: [...new Set(blockers)],
     guardCoverage,
-    guardGuidance: guardCoverage === "workflow-only" ? "\u672C\u4F1A\u8BDD\u5C1A\u672A\u89C2\u5BDF\u5230\u6709\u6548\u5199\u524D\u68C0\u67E5\uFF0C\u8BF7\u6838\u5BF9 doctor --session \u548C Hook \u5165\u53E3\u3002\u6388\u6743\u7531\u7528\u6237\u5728\u72EC\u7ACB\u7EC8\u7AEF\u5B8C\u6210\u3002" : void 0,
+    guardGuidance: guardCoverage === "workflow-only" ? "\u672C\u4F1A\u8BDD\u5C1A\u672A\u89C2\u5BDF\u5230\u6709\u6548\u5199\u524D\u68C0\u67E5\uFF0C\u8BF7\u6838\u5BF9 doctor --session \u548C Hook \u5165\u53E3\u3002\u8BF7\u5355\u72EC\u6838\u5BF9\u8F93\u5165\u6E20\u9053\u3002" : void 0,
     nextAction: guidance(),
     pause: w.pause && { ...w.pause, id: code(w) },
     changes,
@@ -2147,13 +2209,16 @@ function inspect(cwd, w, viewer = w.ownerSession) {
     resultHolds: unresolved,
     verificationScope: "content-only",
     modeChecked: false,
-    inputCoverage: inputCoverage(cwd, viewer),
-    terminalAction: bound && executable.includes("approve") ? "flowneo design approve " + w.slug : bound && executable.includes("start") ? "flowneo task start " + w.slug : bound && executable.includes("resume") ? "flowneo task resume " + w.slug : void 0,
+    inputCoverage: input,
+    stopLevel: w.stopLevel ?? (w.holds.includes("paused") ? "unknown" : void 0),
+    channels: { hostInput: input === "observed" && !!viewer && bound, independentTerminal: true },
+    terminalAction: bound && executable.includes("approve") ? "flowneo design approve " + w.slug : bound && executable.includes("answer") ? "flowneo design answer " + w.slug : bound && executable.includes("start") ? "flowneo task start " + w.slug : bound && executable.includes("resume") ? "flowneo task resume " + w.slug : void 0,
     boundaryBlockers: reasons,
     replay: w.replay
   };
 }
 function refresh(cwd, w) {
+  refreshRejected(cwd, w);
   if (done(w)) return;
   const seq = w.seq;
   const clear = drainStops(cwd, w);
@@ -2253,6 +2318,8 @@ function execute(cwd, slug, c) {
           bindIndex(cwd, w);
         return { ...w, replay: { firstSeq: old.seq, lastSeq: events.at(-1).seq } };
       }
+      const checkRejected = () => requireFlow(!rejected(cwd, w, c.request), "STALE_REQUEST \u65E7\u53F7\u5DF2\u62D2\u7EDD\uFF0C\u8BF7\u91CD\u65B0\u53D6\u53F7");
+      checkRejected();
       const stopping2 = ["pause", "cancel", "revoke"].includes(action);
       if (!stopping2) {
         refresh(cwd, w);
@@ -2311,6 +2378,7 @@ function execute(cwd, slug, c) {
         case "pause":
           requireFlow(!w.holds.length, "PAUSED");
           w.holds.push(reason || "paused");
+          if (!reason) w.stopLevel = "development";
           event();
           break;
         case "reconcile": {
@@ -2347,12 +2415,26 @@ function execute(cwd, slug, c) {
           user();
           requireFlow(w.pause && !w.pause.unavailable && currentRequest(w, c), "STALE_REQUEST \u8BF7\u6838\u5BF9\u6682\u505C\u7F16\u53F7");
           requireFlow(stopContext(cwd, w).treeDigest === w.pause.treeDigest, "STALE_REQUEST \u73B0\u573A\u518D\u6B21\u53D8\u5316");
+          if (c.designOnly) {
+            requireFlow(evidence?.source === "local_interactive" && w.stopLevel === "all-files", "INTERACTIVE_REQUIRED");
+            requireFlow(
+              w.holds.every((h) => h === "paused" || h === "handoff"),
+              "RECONCILE_REQUIRED \u8BF7\u5148\u5904\u7406\u5176\u4ED6\u6682\u505C"
+            );
+            rememberRun(cwd, w);
+            w.holds = [];
+            w.policy.designMode = "required";
+            w.policy.policySource = "explicit";
+            invalidate(w, op, stageOf(w) === 1 ? 1 : 2, "\u7528\u6237\u89E3\u9664\u505C\u5199\uFF0C\u4EC5\u9000\u56DE\u65B9\u6848", evidence);
+            break;
+          }
           if (w.pause.reason === "unverified-write" && w.design && w.checks.pending) {
             const current = tree(cwd, w.design.scope);
             requireFlow(hash(current) === w.pause.treeDigest, "STALE_REQUEST");
             acceptTree(cwd, w, current);
             record(w, op, "accept_baseline", w.state, "\u7528\u6237\u6838\u5BF9\u540E\u4FDD\u7559\u73B0\u573A\uFF0C\u4E0D\u8FFD\u8BA4\u6B64\u524D\u64CD\u4F5C", evidence);
           }
+          requireFlow(w.stopLevel !== "design" || !protectedStage(w), "APPROVAL_REQUIRED \u8BF7\u5148\u9000\u56DE\u8BBE\u8BA1\u5E76\u91CD\u65B0\u786E\u8BA4");
           const checkpoint = w.pause.signature;
           w.holds = w.holds.filter((reason2) => reason2 !== w.pause.reason);
           if (w.state === "implementing" && !w.holds.length) {
@@ -2378,7 +2460,7 @@ function execute(cwd, slug, c) {
         case "revoke":
           user();
           rememberRun(cwd, w);
-          w.holds = w.holds.filter((h) => h === "unverified-write");
+          w.holds = w.holds.filter((h) => h === "unverified-write" || h === "paused" && w.stopLevel === "all-files");
           invalidate(w, op, w.policy.designMode === "waiver" ? 1 : 2, "\u7528\u6237\u64A4\u56DE", evidence);
           break;
         case "rescope":
@@ -2400,6 +2482,8 @@ function execute(cwd, slug, c) {
             try {
               start(cwd, w, op, user());
             } catch (e) {
+              checkRejected();
+              requireFlow(!stopping(cwd, w), "PAUSED \u5F85\u5904\u7406\u505C\u6B62\u8BF7\u6C42");
               save(cwd, w);
               throw e;
             }
@@ -2456,6 +2540,7 @@ function execute(cwd, slug, c) {
           throw Error("RECOVERY_REQUIRED \u8BF7\u4F7F\u7528\u5F52\u6863\u4E8B\u52A1");
       }
       if (!stopping2) requireFlow(!stopping(cwd, w), "PAUSED \u5F85\u5904\u7406\u505C\u6B62\u8BF7\u6C42");
+      checkRejected();
       updatePause(cwd, w);
       save(cwd, w);
       if (previous) {
@@ -2981,7 +3066,8 @@ function taskDetails(cwd, slug, session, repair, issues) {
     const current = inspect(cwd, w, session ?? w.ownerSession);
     if (current.pendingEvidence.length)
       issues.push("RECONCILE_REQUIRED " + current.pendingEvidence.length + " \u9879\u5F85\u6838\u5BF9\uFF0C\u8BF7\u6267\u884C task reconcile " + slug);
-    for (const b of current.blockers) if (/WORKTREE_UNAVAILABLE|STALE_REQUEST|INVALID_STATE/.test(b)) issues.push(b);
+    for (const b of current.blockers)
+      if (/WORKTREE_UNAVAILABLE|STALE_REQUEST|INVALID_STATE|REJECTED_REQUEST/.test(b)) issues.push(b);
     if (read(cwd, ".flow-neo/runtime/archive-" + slug + ".json") !== void 0)
       issues.push("RECOVERY_REQUIRED \u5F52\u6863\u4E8B\u52A1\u5C1A\u672A\u5B8C\u6210");
     return {
@@ -3102,7 +3188,11 @@ function diagnose(cwd, session, slug, repair = false, revisionNumber) {
   const exceptions2 = unresolved.length;
   const sessionStop = session ? stopPreview(cwd, session) : void 0;
   if (sessionStop) issues.push("STOP_PENDING \u8BF7\u5728\u72EC\u7ACB\u7EC8\u7AEF\u6267\u884C task reconcile-stop --session " + session);
-  if (exceptions2) issues.push("UNASSIGNED_RESULT " + exceptions2 + " \u4E2A\u56DE\u8C03\u7F3A\u5C11\u552F\u4E00\u5F52\u5C5E");
+  if (exceptions2)
+    issues.push(
+      "UNASSIGNED_RESULT " + exceptions2 + " \u4E2A\u56DE\u8C03\u76EE\u6807\u5F85\u6838\u5BF9\uFF0C\u8BF7\u6267\u884C task reconcile-result --record " + unresolved[0].record
+    );
+  const input = inputCoverage(cwd, session);
   return {
     protocol: 1,
     version,
@@ -3114,7 +3204,8 @@ function diagnose(cwd, session, slug, repair = false, revisionNumber) {
     historyAlerts,
     sessionStop,
     unassigned: unresolved,
-    inputCoverage: inputCoverage(cwd, session),
+    inputCoverage: input,
+    inputGuidance: input === "unobserved" ? "\u5C1A\u672A\u89C2\u6D4B\u5230\u672C\u4F1A\u8BDD\u7684\u8F93\u5165\uFF0C\u6838\u5BF9\u7ED1\u5B9A\u540E\u8BF7\u7528\u6237\u5728\u72EC\u7ACB\u7EC8\u7AEF\u786E\u8BA4\u3002" : void 0,
     history,
     bindingStatus,
     candidates: candidates2,
@@ -3225,9 +3316,14 @@ async function ask(cwd, w, action) {
       cancel: "\u53D6\u6D88",
       resume: "\u6062\u590D"
     };
-    const choice = parseIntent(await rl.question("\u8F93\u5165\u52A8\u4F5C\uFF08" + label[action] + "\uFF09\u548C\u7A7A\u683C\u53CA\u7F16\u53F7 " + id + "\n"));
+    const designOnly = action === "resume" && w.stopLevel === "all-files";
+    if (designOnly) label.resume = "\u6062\u590D / \u4EC5\u6539\u65B9\u6848";
+    if (action === "approve" && !w.ownerSession) label.approve = "\u6279\u51C6 / \u6309\u63A8\u8350\u6279\u51C6";
+    const reply = await rl.question("\u8F93\u5165\u52A8\u4F5C\uFF08" + label[action] + "\uFF09\u548C\u7A7A\u683C\u53CA\u7F16\u53F7 " + id + "\n");
+    if (designOnly && reply === "\u4EC5\u6539\u65B9\u6848 " + id) return { action, request: id, designOnly: true };
+    const choice = parseIntent(reply);
     requireFlow(
-      choice && choice.request === id && (choice.action === action || action === "approve" && choice.action === "approve-start"),
+      choice && choice.request === id && (choice.action === action || action === "approve" && w.ownerSession && choice.action === "approve-start"),
       "CANCELLED"
     );
     return choice;
@@ -3295,7 +3391,7 @@ async function runWorkflow(cwd, group, args2) {
         return reconcileStop(cwd, id, view.digest, reply2.slice(prefix.length));
       }
       const reply = await rl.question(
-        "\u786E\u8BA4\u539F\u64CD\u4F5C\u5DF2\u505C\u6B62\uFF0C\u6838\u5BF9\u4EE5\u4E0A\u8DEF\u5F84\u540E\u8BF7\u8F93\u5165 \u6838\u5BF9 " + token + "\u3002\u4EC5\u89E3\u9664\u8FD9\u4EFD\u8BC1\u636E\u7684\u9650\u5236\uFF0C\u6765\u6E90\u4ECD\u4E3A\u672A\u77E5\u3002\n"
+        "\u786E\u8BA4\u539F\u64CD\u4F5C\u5DF2\u505C\u6B62\uFF0C\u6838\u5BF9\u4EE5\u4E0A\u8DEF\u5F84\u540E\u8BF7\u8F93\u5165 \u6838\u5BF9 " + token + "\u3002\u4EC5\u89E3\u9664\u8FD9\u4EFD\u8BC1\u636E\u7684\u9650\u5236\uFF0C\u4FDD\u7559\u539F\u59CB\u5F52\u5C5E\u8BB0\u5F55\u3002\n"
       );
       requireFlow(reply === "\u6838\u5BF9 " + token, "CANCELLED");
       return reconcileResult(cwd, id, view.digest);

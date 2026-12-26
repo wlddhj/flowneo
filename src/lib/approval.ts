@@ -20,6 +20,7 @@ export interface Intent {
   recommend?: boolean
   reason?: string
   reviewDigest?: string
+  designOnly?: boolean
 }
 export const code = operationCode
 export function currentRequest(w: Workflow, input: Intent & { actionId?: string }) {
@@ -47,6 +48,19 @@ export function designRequested(text: string) {
       ),
   )
 }
+export function allFilesStop(text: string) {
+  return instructions(text).some((part) =>
+    part.split(/[，,]/u).some((clause) => {
+      const s = clause.trim()
+      if (!stopRequested(s)) return false
+      return (
+        /^(?:请你|请|麻烦你?|现在|先|暂时|立即|立刻|马上|务必)*(?:(?:别|不要|不许|勿|禁止|暂不|不用|不)(?:再|继续|进行)?(?:修改|改动|更改|改|动|写入?|编辑)(?:任何|所有|全部|一切)?的?文件|(?:暂停|停止)(?:所有|一切|全部|任何)(?:文件)?(?:写入|改动|修改|编辑))/.test(
+          s,
+        ) || /^(?:please\s+)?(?:do not|don't)\s+(?:modify|change|edit|write)\s+(?:(?:any|all)\s+)?files?[. ]*$/i.test(s)
+      )
+    }),
+  )
+}
 export function stopRequested(text: string) {
   const parts = instructions(text)
   if (
@@ -71,8 +85,10 @@ export function stopRequested(text: string) {
       /^(?:please\s+)?(?:stop|pause)\s+(?:editing|coding|implementation|development|writing)(?:\s+(?:code|files))?[. ]*$/i.test(
         s,
       ) ||
-      /^(?:please\s+)?(?:do not|don't)\s+(?:modify|change|edit|write)(?:\s+any)?\s+(?:files?|code)[. ]*$/i.test(s) ||
-      /^(?:别|不要|不许|勿|禁止|暂不|不用|不)(?:再|继续|进行)?(?:修改|改动|更改|改|动|写|做任何改动|做任何修改)/u.test(
+      /^(?:please\s+)?(?:do not|don't)\s+(?:modify|change|edit|write)(?:\s+(?:any|all))?\s+(?:files?|code)[. ]*$/i.test(
+        s,
+      ) ||
+      /^(?:别|不要|不许|勿|禁止|暂不|不用|不)(?:再|继续|进行)?(?:修改|改动|更改|改|动|写|编辑|做任何改动|做任何修改)/u.test(
         s,
       ) ||
       /^(?:暂停|停止|停下|停写|停|撤回|取消任务)(?:一下|所有|一切|继续|当前|本次|这次|开发|实施|编码|写入|修改|执行|任务|授权|审批|批准|工作|代码|\s|$|了)/u.test(

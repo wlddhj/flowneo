@@ -1,3 +1,4 @@
+import { verifyPackage } from './verify-dist.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -46,7 +47,7 @@ function oldWorkflows(dir, old, version) {
       assert.equal(read(file(base + state.legacy.backup + '/03-task-record.md')), 'legacy')
     }
   }
-  if (!['0.9.0', '0.9.1', '0.9.2'].includes(version)) return () => {}
+  if (!['0.9.0', '0.9.1', '0.9.2', '0.9.3'].includes(version)) return () => {}
   const sections = (titles) => titles.map((s) => '## ' + s + '\nA1 文件变更检查\n').join('\n')
   const data = (value) => '\n~~~flowneo\n' + JSON.stringify(value) + '\n~~~\n'
   const samples = []
@@ -210,7 +211,7 @@ function checkUpgrade(archive, index) {
   assert.equal(read(note), '本地笔记')
   assert.equal(read(config), '{"custom":true}')
   assert.equal(read(file('AGENTS.md')), '# 用户约定\n')
-  console.log(json(join(old, 'node_modules/flowneo/package.json')).version, '历史版本升级和冲突保护通过')
+  console.log(version, version === json(join(installed, 'package.json')).version ? '同版本重装与冲突保护通过' : '历史版本升级和冲突保护通过')
 }
 
 function checkProject(type) {
@@ -377,6 +378,7 @@ if (process.argv.includes('--append-system-prompt')) process.exitCode = 7
 try {
   const [pack] = JSON.parse(run(root, 'npm', ['pack', '--offline', '--ignore-scripts', '--json', '--pack-destination', temp]))
   install(tools, join(temp, pack.filename))
+  verifyPackage(installed, pack.files.map(f => f.path))
   assert.equal(json(join(installed, 'package.json')).version, json(join(root, 'package.json')).version)
   for (const type of ['no-package', 'commonjs', 'module']) checkProject(type)
   process.argv.slice(2).forEach(checkUpgrade)

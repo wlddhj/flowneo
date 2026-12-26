@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readdirSync, rmSync, lstatSync, utimesSync, writ
 import { join } from 'node:path'
 import { readProjectFile } from './install-files.ts'
 import { load, matches, projectLock, read, bindingFile } from './workflow-store.ts'
+import { overlaps } from './design.ts'
 import { stopping } from './claims.ts'
 import { pendingEvidence, resultHolds } from './observations.ts'
 import { stageOf, type Workflow } from './workflow.ts'
@@ -80,6 +81,8 @@ export function listTasks(cwd: string): TaskSummary[] {
   const dir = join(cwd, '.flow-neo/tasks')
   if (!existsSync(dir)) return []
   const out: TaskSummary[] = []
+  // 只在一次列表查询中复用。执行及写前检查仍从磁盘加载最新证据。
+  let results: ReturnType<typeof resultHolds> | undefined
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue
     try {
@@ -99,7 +102,7 @@ export function listTasks(cwd: string): TaskSummary[] {
           paused ||
           group === 'awaiting' ||
           !!pendingEvidence(cwd, w).length ||
-          !!resultHolds(cwd, (w.design ?? w.prior)?.scope ?? []).length
+          (results ??= resultHolds(cwd)).some((r) => overlaps((w.design ?? w.prior)?.scope ?? [], r.paths))
         out.push({
           slug: entry.name,
           task: w.task,

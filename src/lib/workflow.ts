@@ -127,6 +127,7 @@ export interface Workflow {
   seq: number
   updated: string
   holds: string[]
+  stopLevel?: 'all-files' | 'development' | 'design'
   pause?: Pause
   batches?: RunReference[]
   reconciled?: Record<string, string>
@@ -178,7 +179,7 @@ export function actions(w: Workflow): Action[] {
       'bind',
       'reconcile',
       ...(w.decision ? ['revoke' as const] : []),
-      ...(w.design ? ['revise' as const, 'rescope' as const] : []),
+      ...(w.design && w.stopLevel !== 'all-files' ? ['revise' as const, 'rescope' as const] : []),
     ]
   const allowed: Action[] = [...transitions[w.state], 'pause', 'cancel', 'bind']
   return allowed.filter((a) => !(a === 'start' && w.state === 'exploring' && w.policy.designMode !== 'waiver'))

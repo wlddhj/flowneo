@@ -282,6 +282,8 @@ function unbound(cwd: string, sid: string | null, op: Operation) {
     if (
       !sid &&
       !w.ownerSession &&
+      !w.holds.length &&
+      !stopping(cwd, w) &&
       (w.state === 'exploring' || w.state === 'draft') &&
       op.paths.length &&
       op.paths.every((p) => p === taskRoot(slug) + '/' + files[stageOf(w) - 1])

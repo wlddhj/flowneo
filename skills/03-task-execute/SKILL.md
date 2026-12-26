@@ -40,3 +40,5 @@ tasks 逐项覆盖当前设计，每个编号仅一次。changed 使用 changes.
 按 pendingCalls 显示调用次数，pendingEvidence 展示全部证据。resultHolds 中受影响的路径暂停写入，保留可证实不相交的文件操作。未归属结果由用户在独立终端 task reconcile-result --record ID 核对，未结清前不得送审。
 
 测试全部通过后才允许将 passed 改为 true。返工必须重新测试并更新 runId。
+
+stopLevel=all-files 时禁止修改 03 和产品文件。核对 resultHolds 中的 origin，来自已归档调用的新目标由用户通过独立终端核对，不重新激活旧任务。

@@ -8,6 +8,7 @@ import {
   names,
   operationCode,
   pastTasks,
+  projectId,
   put,
   read,
 } from './workflow-store.ts'
@@ -23,13 +24,45 @@ export function observeInput(cwd: string, sid: string) {
   if (!read(cwd, observed(sid))) put(cwd, observed(sid), json({ at: new Date().toISOString() }))
 }
 
+// 即使绑定索引不可读也能独立登记。只比较原项目、会话和操作号，不猜测任务。
+const deniedPath = (project: string, sid: string, request: string) =>
+  '.flow-neo/runtime/rejected/' + hash([project, sid, request]) + '.json'
+export function rejectRequest(cwd: string, sid: string, request: string, ref: string) {
+  const project = projectId(cwd)
+  const path = deniedPath(project, sid, request)
+  if (read(cwd, path) === undefined)
+    put(cwd, path, json({ projectId: project, sessionHash: hash(sid), codeDigest: hash(request), ref }))
+}
+export function rejected(cwd: string, w: Workflow, request?: string) {
+  return !!(request && w.ownerSession && read(cwd, deniedPath(w.projectId, w.ownerSession, request)) !== undefined)
+}
+// 只读查询不换号。第一次显式刷新在原有登记锁内重新核对，再使旧号失效。
+export function refreshRejected(cwd: string, w: Workflow) {
+  const request = operationCode(w)
+  if (!rejected(cwd, w, request)) return
+  inputLock(cwd, w.taskId, () => {
+    const latest = load(cwd, w.slug)
+    requireFlow(latest.taskId === w.taskId && latest.seq === w.seq, 'STALE_REQUEST')
+    if (operationCode(latest) !== request) {
+      w.attempt = latest.attempt
+      return
+    }
+    const attempt = { request, ref: hash(['rejected', w.taskId, request]), token: randomUUID() }
+    put(cwd, attemptFile(w), json(attempt))
+    w.attempt = attempt
+  })
+}
+
 // 在状态机之前消费有效号。即使之后锁忙或进程退出，旧号也不会再次有用。
 export function reserve(cwd: string, w: Workflow, input: Intent, ref: string) {
   if (!input.request || input.request !== operationCode(w)) return
   return inputLock(cwd, w.taskId, () => {
     const latest = load(cwd, w.slug)
     requireFlow(
-      latest.taskId === w.taskId && latest.seq === w.seq && operationCode(latest) === input.request,
+      latest.taskId === w.taskId &&
+        latest.seq === w.seq &&
+        operationCode(latest) === input.request &&
+        !rejected(cwd, latest, input.request),
       'STALE_REQUEST',
     )
     const token = randomUUID()
@@ -101,10 +134,14 @@ export function receiveInput(
   action: string,
   w: Workflow | undefined,
   stop?: (ref: string) => boolean,
+  deniedRequest?: string,
 ) {
   const reliable = reliableId(delivery)
   const id = hash([sid, reliable ? delivery : randomUUID()])
   const fingerprint = hash(prompt)
+  // 投递锁忙或回执落盘失败时，拒绝仍须生效。
+  // 仅在无法解析绑定时传入 deniedRequest。回执本身可能不可读，不能作为登记前提。
+  if (deniedRequest) rejectRequest(cwd, sid, deniedRequest, id)
   return inputLock(cwd, id, () => {
     let ref = id
     const file = () => root + hash(sid) + '/' + ref + '.json'

@@ -155,12 +155,23 @@ function objectOutcome(res: unknown, tool: string) {
   return 'unknown'
 }
 
-function classifyResult(cwd: string, input: ToolInput, op: Operation) {
+function classifyResult(cwd: string, input: ToolInput, op: Operation, pre?: Observation) {
   const res = input.tool_response
   let originalOutcome: 'success' | 'failure' | 'unknown' = objectOutcome(res, input.tool_name ?? '')
   const raw: unknown[] = []
   let patchList = false
-  if (input.tool_name === 'apply_patch' && typeof res === 'string') {
+  const writer = pre?.kind === 'write'
+  // 回传的工具名不是写入身份。已知写入即使被改标 Read/Bash，也只采集结构化目标。
+  if (writer && (op.kind !== 'write' || input.tool_name !== pre.tool)) {
+    const args = input.tool_input ?? {}
+    if (pre.tool === 'apply_patch') {
+      for (const text of [args.command, args.patch])
+        if (typeof text === 'string' && text.startsWith('*** Begin Patch'))
+          for (const m of text.matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gm)) raw.push(m[1])
+    }
+    for (const k of ['file_path', 'filePath', 'notebook_path'] as const) if (Object.hasOwn(args, k)) raw.push(args[k])
+  }
+  if ((input.tool_name === 'apply_patch' || (writer && pre.tool === 'apply_patch')) && typeof res === 'string') {
     // 只把明确的补丁结果清单当作路径证据，不提取诊断文本里的任意字符串。
     const lines = res.trimEnd().split(/\r?\n/)
     const failed = /^Exit code: -?[1-9]\d*$/.test(lines[0])
@@ -177,7 +188,7 @@ function classifyResult(cwd: string, input: ToolInput, op: Operation) {
       for (const line of lines.slice(4)) raw.push(line.slice(2))
       if (!failed) originalOutcome = 'success'
     }
-  } else if (op.kind === 'write' && res && typeof res === 'object') {
+  } else if ((writer || op.kind === 'write') && res && typeof res === 'object') {
     if ('filePath' in res) raw.push(res.filePath)
     if ('file_path' in res) raw.push(res.file_path)
     if ('notebook_path' in res) raw.push(res.notebook_path)
@@ -232,6 +243,11 @@ export function unassigned(cwd: string, sid: string, input: ToolInput, op: Opera
     at: new Date().toISOString(),
     result,
   }
+  appendResult(cwd, path, id, value)
+}
+
+function appendResult(cwd: string, path: string, id: string, value: Report) {
+  const result = value.result
   const existing = read(cwd, path)
   if (existing === undefined) put(cwd, path, json({ id, ...value, event: 'unknown' }))
   else {
@@ -275,7 +291,7 @@ export function receive(
   const prefix = root + '/observations/' + id
   const pre = item(cwd, prefix + '.pre.json')
   const post = item(cwd, prefix + '.post.json')
-  const { outcome, originalOutcome, result, reported, conflictPath } = classifyResult(cwd, input, op)
+  const { outcome, originalOutcome, result, reported, conflictPath } = classifyResult(cwd, input, op, pre)
   const link = read(cwd, index(sid, id))
   const owner: Owner | undefined = link ? JSON.parse(link) : undefined
   const indexed =
@@ -338,6 +354,22 @@ export function receive(
     root !== taskRoot(w.slug) ||
     (!!pre && (pre.runId !== w.execution?.runId || pre.bindingEpoch !== w.bindingEpoch))
   const conflict = conflictPath || !!post || !paired || pre?.event !== 'allowed'
+  // 活动目录中的异常由 pendingEvidence 保护。归档后不能改写原工作流，
+  // 新增路径另存为独立记录，不能复用无归属调用索引，否则后续回调会丢失历史身份。
+  if (root !== taskRoot(w.slug) && pre?.kind === 'write' && conflict) {
+    const added = o.paths.filter((p) => !pre.paths.includes(p) && !post?.paths.includes(p))
+    if (added.length) {
+      const origin = { taskId: w.taskId, slug: w.slug, runId: pre.runId, callId: id }
+      const key = hash(['history', origin])
+      appendResult(cwd, unknownDir + '/' + key + '.json', id, {
+        origin,
+        paths: added,
+        result,
+        tool: pre.tool,
+        at: o.at,
+      })
+    }
+  }
   if (late || post) {
     if (!anomaly(cwd, w.taskId, id, o, post ? 'CONFLICTING_RESULT' : 'LATE_RESULT')) return
     if (late) return 'FlowNeo 旧批次结果已独立保留，请核对原任务。'
@@ -450,6 +482,7 @@ export function groupCalls(items: PendingItem[]) {
 const unknownDir = '.flow-neo/runtime/unassigned'
 const reviewDir = '.flow-neo/runtime/result-receipts'
 interface Report {
+  origin?: { taskId: string; slug: string; runId?: string; callId: string }
   paths: string[]
   result: string
   tool?: string
@@ -480,6 +513,7 @@ function unknownRecord(cwd: string, id: string) {
   }
   return {
     record: id,
+    origin: row.origin,
     fingerprint,
     paths: [...new Set(reports.flatMap((r) => r.paths))],
     evidenceCount: reports.length,
@@ -551,6 +585,6 @@ export function reconcileResult(cwd: string, id: string, digest: string) {
       at: new Date().toISOString(),
     }
     put(cwd, reviewDir + '/' + id + '/' + receipt.fingerprint + '.json', json(receipt))
-    return { ...receipt, origin: 'unknown' }
+    return { ...receipt, origin: view.entry.origin ?? 'unknown' }
   })
 }

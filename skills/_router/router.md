@@ -30,6 +30,7 @@
 ## 流转纪律
 
 - 明确停写或要求先确认再写时立即暂停，锁忙待落盘也禁止写入，展示 pause.id、增删改和未知项。仅用当前核对编号恢复，批准和开工另行处理。缺失回调同批次可继续，切换、返工、送审前有 pendingEvidence 确认原操作已停止后请用户独立终端 task reconcile SLUG，取消不释放未结路径。归属冲突立即停写。异常查 doctor --task SLUG。
+- stopLevel=all-files 时连工作流文稿也停写。用户可在独立终端 task resume SLUG 选择仅改方案。REJECTED_REQUEST 先核对绑定再查 task status 取号。
 - 每个阶段只用最新 requestId。批准、恢复、交付或有效操作失败后重新取号。重投只展示回执，组合指令部分成功时不得补开工。inputCoverage 与 guardCoverage 分开核对。
 - 会话停写待定时请用户在独立终端 task reconcile-stop --session ID。无归属结果用 task reconcile-result --record ID，保护受影响路径，禁止交接与交付，核对不代替恢复。
 - 查询 task status SLUG --session ID 和 design show SLUG --session ID --read-only。任何拒绝均停下并说明原因。不得调用用户确认入口代答，不用模拟、代理、模板或口头转述代替用户。

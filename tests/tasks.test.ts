@@ -1,4 +1,7 @@
-import { describe, expect, it, beforeEach, afterEach } from 'vitest'
+import * as projectFiles from '../src/lib/install-files.ts'
+import { create } from '../src/lib/workflow-store.ts'
+import { postTool } from '../src/lib/guard.ts'
+import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -78,4 +81,23 @@ describe('parseSessionId', () => {
     expect(parseSessionId('{"foo":1}')).toBeNull()
     expect(parseSessionId('')).toBeNull()
   })
+})
+
+it('单次任务列表只遍历一次待归属记录，下次查询仍看到新增记录', () => {
+  for (let i = 0; i < 10; i++) create(dir, 'task' + i, 's' + i)
+  const report = (id: number) => postTool(dir, 'other', {
+    tool_name: 'Write', tool_use_id: String(id), tool_input: { file_path: 'lib/a' }, tool_response: { success: true },
+  })
+  for (let n = 0; n < 40; n++) report(n)
+  const reads = vi.spyOn(projectFiles, 'readProjectFile')
+  try {
+    for (const count of [40, 41]) {
+      reads.mockClear()
+      expect(listTasks(dir)).toHaveLength(10)
+      expect(reads.mock.calls.filter(([, file]) => file.includes('/runtime/unassigned/') && file.endsWith('.json'))).toHaveLength(count)
+      report(count)
+    }
+  } finally {
+    reads.mockRestore()
+  }
 })
