@@ -4,13 +4,23 @@ import { version } from '../../package.json'
 import { randomUUID } from 'node:crypto'
 import {
   drainStops,
+  sessionPending,
   occupation,
   occupationReason,
   protectedStage,
   requireFree,
   stopping as stopPending,
 } from './claims.ts'
-import { legacyIssue, pendingEvidence, requireSettled, receiptDir } from './observations.ts'
+import { inputCoverage } from './input-receipts.ts'
+import {
+  groupCalls,
+  resultHolds,
+  requireResultFree,
+  legacyIssue,
+  pendingEvidence,
+  requireSettled,
+  receiptDir,
+} from './observations.ts'
 import { archive } from './archive.ts'
 import { checkedConfig } from './config.ts'
 import {
@@ -27,7 +37,7 @@ import {
   type Operation,
   type Workflow,
 } from './workflow.ts'
-import { authorize, checkUser, code, decide, validDecision, type Intent } from './approval.ts'
+import { authorize, checkUser, code, currentRequest, decide, validDecision, type Intent } from './approval.ts'
 import {
   acceptTree,
   adoptBatch,
@@ -70,7 +80,14 @@ export interface Command extends Intent {
   cliFingerprint?: string
 }
 export function command(w: Workflow, input: Intent, evidence?: Evidence): Command {
-  return { ...input, taskId: w.taskId, session: w.ownerSession, expected: w.seq, actionId: randomUUID(), evidence }
+  return {
+    ...input,
+    taskId: w.taskId,
+    session: w.ownerSession,
+    expected: w.seq,
+    actionId: randomUUID(),
+    evidence,
+  }
 }
 
 export function coverage(cwd: string, sid: string | null) {
@@ -98,6 +115,7 @@ export function checkStart(cwd: string, w: Workflow, acquiring = true) {
   requireFlow(!w.holds.length && validDecision(w) && !drift(cwd, w), 'APPROVAL_REQUIRED')
   requireFlow(w.ownerSession && matches(cwd, w, w.ownerSession), 'BINDING_CONFLICT')
   guardCheck(cwd, w)
+  if (acquiring) requireResultFree(cwd, w.design!.scope)
   requireFree(cwd, w, acquiring)
 }
 function start(cwd: string, w: Workflow, op: Operation, evidence: Evidence, rework = false) {
@@ -175,7 +193,7 @@ export function reconciliation(cwd: string, w: Workflow) {
           items.flatMap((item) => item.paths),
         )
   const digest = hash([w.taskId, w.seq, w.bindingEpoch, w.state, w.execution?.runId, w.holds, context, items])
-  return { items, context, digest }
+  return { items, pendingCalls: groupCalls(items), context, digest }
 }
 function updatePause(cwd: string, w: Workflow, external = false) {
   if (!w.holds.length || done(w)) {
@@ -230,6 +248,7 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
   const bound = viewer === w.ownerSession && (!viewer || matches(cwd, w, viewer))
   if (!done(w) && !bound) blockers.push('BINDING_CONFLICT')
   let guardCoverage: ReturnType<typeof coverage> = 'workflow-only'
+  let observedTree: string | undefined
   let matchesSubmission: boolean | undefined
   let changes: ReturnType<typeof changeSet> | undefined
   let pending: ReturnType<typeof pendingEvidence> = []
@@ -241,9 +260,10 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
     if (['archive_pending', 'retained'].includes(w.state)) verifyProofs(cwd, w)
     if (!done(w) && w.execution && w.design && w.checks.baseline) {
       const live = tree(cwd, w.design.scope)
+      observedTree = hash(live)
       changes = changeSet(cwd, w, live)
       if (['reviewing', 'delivering'].includes(w.state)) {
-        matchesSubmission = hash(live) === w.checks.tree && !w.checks.reviewChanged
+        matchesSubmission = observedTree === w.checks.tree && !w.checks.reviewChanged
         if (!matchesSubmission) blockers.push('RESULT_CHANGED')
         else
           try {
@@ -256,7 +276,7 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
       !done(w) &&
       w.design &&
       w.checks.pending &&
-      hash(tree(cwd, w.design.scope)) !== w.checks.pending &&
+      (observedTree = hash(tree(cwd, w.design.scope))) !== w.checks.pending &&
       !w.holds.includes('unverified-write')
     )
       blockers.push('STALE_REQUEST')
@@ -285,6 +305,8 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
       blockers.push(e instanceof Error ? e.message : String(e))
     }
   }
+  const unresolved = resultHolds(cwd, (w.design ?? w.prior)?.scope ?? [])
+  if (unresolved.length) reasons.push('UNASSIGNED_RESULT')
   const needsReview = !!pending.length || (done(w) && w.holds.includes('unverified-write'))
   if (needsReview) reasons.push('RECONCILE_REQUIRED')
   const available = actions(w)
@@ -300,13 +322,12 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
     )
       return false
     if (blockers.includes('STOP_PENDING')) return false
-    if (owner && ['approve-start', 'start', 'resume', 'return', 'pass', 'finish', 'bind'].includes(action))
-      return false
+    if (owner && ['approve-start', 'start', 'resume', 'return', 'pass', 'finish', 'bind'].includes(action)) return false
     if ((guarded || reworkOwner) && action === 'return') return false
     if (damaged && !['pause', 'cancel', 'revoke', 'revise', 'rescope'].includes(action)) return false
     if (!bound && !done(w) && !['bind', 'reconcile', 'cancel', 'revoke'].includes(action)) return false
     if (
-      needsReview &&
+      (needsReview || unresolved.length) &&
       [
         'finish',
         'pass',
@@ -339,9 +360,14 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
     return true
   })
   function guidance() {
-    if (blockers.includes('STOP_PENDING')) return '停写已登记，请稍后查询任务状态'
+    if (blockers.includes('STOP_PENDING'))
+      return sessionPending(cwd, w.ownerSession, w)
+        ? '会话停写待核实，请运行 doctor --session ' + (w.ownerSession ?? 'ID') + '，在独立终端执行 task reconcile-stop'
+        : '停写已登记，请稍后查询任务状态'
     if (damaged || w.pause?.unavailable) return '现场无法核验，请检查目录和文件类型，运行 doctor --task ' + w.slug
     if (!bound && !done(w)) return '绑定失效，请运行 doctor --task ' + w.slug + ' 并核对交接'
+    if (unresolved.length)
+      return '存在未归属回调。请在独立终端执行 task reconcile-result --record ' + unresolved[0].record
     if (needsReview) return '确认原操作已经停止后，请在独立终端执行 task reconcile ' + w.slug + ' 核对差异'
     if (owner) return occupationReason(owner)
     if (guarded) return '请先运行 doctor --session ' + (w.ownerSession ?? 'ID') + ' 核对入口和探测结果'
@@ -366,7 +392,16 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
     bindingEpoch: w.bindingEpoch,
     revision: w.revision,
     requestId: code(w),
-    approvalRequestId: w.design?.requestId,
+    purpose: w.pause
+      ? 'resume'
+      : w.state === 'pending'
+        ? 'approval'
+        : w.state === 'approved'
+          ? 'start'
+          : ['archive_pending', 'retained'].includes(w.state)
+            ? 'archive'
+            : w.state,
+    approvalRequestId: w.decision?.requestId ?? (w.state === 'pending' && !w.pause ? code(w) : w.design?.requestId),
     archive: w.archive?.target,
     runId: w.execution?.runId,
     scope: w.design?.scope,
@@ -408,12 +443,26 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
         ? '本会话尚未观察到有效写前检查，请核对 doctor --session 和 Hook 入口。授权由用户在独立终端完成。'
         : undefined,
     nextAction: guidance(),
-    pause: w.pause,
+    pause: w.pause && { ...w.pause, id: code(w) },
     changes,
     matchesSubmission,
+    observedTree,
     legacyGap: legacyIssue(w),
     reviewedEvidence: Object.keys(w.reconciled ?? {}),
     pendingEvidence: pending,
+    pendingCalls: groupCalls(pending),
+    resultHolds: unresolved,
+    verificationScope: 'content-only' as const,
+    modeChecked: false,
+    inputCoverage: inputCoverage(cwd, viewer),
+    terminalAction:
+      bound && executable.includes('approve')
+        ? 'flowneo design approve ' + w.slug
+        : bound && executable.includes('start')
+          ? 'flowneo task start ' + w.slug
+          : bound && executable.includes('resume')
+            ? 'flowneo task resume ' + w.slug
+            : undefined,
     boundaryBlockers: reasons,
     replay: w.replay,
   }
@@ -503,7 +552,7 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
         requireFlow(
           evidence?.source === 'local_interactive' &&
             c.expected === w.seq &&
-            c.request === code(w) &&
+            currentRequest(w, c) &&
             c.reviewDigest === preview.digest &&
             preview.items.length &&
             !('unavailable' in preview.context),
@@ -557,11 +606,7 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
         refresh(cwd, w)
         if (w.design) drift(cwd, w)
       }
-      requireFlow(
-        c.expected === w.seq &&
-          (!c.request || c.request === code(w) || (action === 'revoke' && c.request === w.design?.requestId)),
-        'STALE_REQUEST',
-      )
+      requireFlow(c.expected === w.seq && (!c.request || currentRequest(w, c)), 'STALE_REQUEST')
       legacyGap(w)
       requireFlow(
         actions(w).includes(action) ||
@@ -570,18 +615,9 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
       )
       if (
         !stopping &&
-        [
-          'return',
-          'finish',
-          'pass',
-          'keep',
-          'bind',
-          'resume',
-          'approve-start',
-          'start',
-          'revise',
-          'rescope',
-        ].includes(action)
+        ['return', 'finish', 'pass', 'keep', 'bind', 'resume', 'approve-start', 'start', 'revise', 'rescope'].includes(
+          action,
+        )
       )
         requireSettled(cwd, w)
       if (!stopping && action !== 'reconcile' && w.design && w.checks.pending && !w.holds.length) {
@@ -620,6 +656,7 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
         case 'bind': {
           requireFlow(session, 'BINDING_CONFLICT')
           if (w.ownerSession && !matches(cwd, w, session)) user()
+          requireFlow(!sessionPending(cwd, session), 'STOP_PENDING')
           requireFlow(canSwitch(cwd, session, slug), 'BINDING_CONFLICT 请先暂停当前任务')
           if (matches(cwd, w, session)) return w
           if (protectedStage(w) && !w.holds.length) requireFree(cwd, w)
@@ -643,7 +680,7 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
           const actor = user()
           requireFlow(actor.source === 'local_interactive' || w.context === 'simulation', 'INTERACTIVE_REQUIRED')
           const preview = reconciliation(cwd, w)
-          requireFlow(c.reviewDigest === preview.digest && c.request === code(w), 'STALE_REQUEST 核对对象变化')
+          requireFlow(c.reviewDigest === preview.digest && currentRequest(w, c), 'STALE_REQUEST 核对对象变化')
           requireFlow(
             !('unavailable' in preview.context) && (preview.items.length || w.holds.includes('unverified-write')),
             'INVALID_TRANSITION 没有可核对项或现场不可读',
@@ -671,7 +708,7 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
         }
         case 'resume':
           user()
-          requireFlow(w.pause && !w.pause.unavailable && c.request === w.pause.id, 'STALE_REQUEST 请核对暂停编号')
+          requireFlow(w.pause && !w.pause.unavailable && currentRequest(w, c), 'STALE_REQUEST 请核对暂停编号')
           requireFlow(stopContext(cwd, w).treeDigest === w.pause.treeDigest, 'STALE_REQUEST 现场再次变化')
           if (w.pause.reason === 'unverified-write' && w.design && w.checks.pending) {
             const current = tree(cwd, w.design.scope)
@@ -733,7 +770,7 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
           }
           break
         case 'start':
-          requireFlow(c.request === code(w), 'STALE_REQUEST')
+          requireFlow(currentRequest(w, c), 'STALE_REQUEST')
           if (w.state === 'exploring') {
             submit(cwd, w, true)
             authorize(w, op, user(), true)

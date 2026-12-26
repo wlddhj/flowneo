@@ -5,7 +5,7 @@ description: FlowNeo 阶段四代码审查。只读核验已完成的变更和�
 
 # 阶段四：代码自查审查
 
-先确认 task status SLUG --session ID 处于 reviewing，读取 design show SLUG --session ID、选择表和 03 记录。比对当前 runId、任务全集、累计净变化与本轮差异。核对未知记录、移出范围遗留和核对事件，不把文件差异归因给未确认的调用。存在 pendingEvidence 时先请用户在独立终端核对。审查阶段只允许直接编辑 04-code-review.md。复测需要写入时使用隔离副本或退回 03。
+先确认 task status SLUG --session ID 处于 reviewing，读取 design show SLUG --session ID --read-only、选择表和 03 记录。比对当前 runId、任务全集、累计净变化与本轮差异。核对未知记录、移出范围遗留和核对事件，不把文件差异归因给未确认的调用。存在 pendingEvidence 时先请用户在独立终端核对。审查阶段只允许直接编辑 04-code-review.md。复测需要写入时使用隔离副本或退回 03。
 
 ## 审查清单（逐项执行）
 
@@ -36,6 +36,8 @@ description: FlowNeo 阶段四代码审查。只读核验已完成的变更和�
 ## 送审现场
 
 使用 review inspect SLUG --session ID --run-id RUN_ID 核对本轮、累计、移出范围及未知项。truncated 为真时用 --cursor 加 nextCursor 继续，现场变化后从头读取。旧记录 digest-only 只证明整体是否一致。不得据此猜测逐行变化。遇到占用或未结项先核对，matchesSubmission 为假时退回 03 重测。查询不刷新状态，通过时重新核验。
+
+verificationScope=content-only 表示仅核验内容。独立检查 git diff --summary HEAD 和新文件可执行位。resultHolds 未结清不得通过。
 
 ## 流转
 

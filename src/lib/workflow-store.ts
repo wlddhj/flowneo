@@ -3,16 +3,8 @@ import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync, renameSync }
 import { join, resolve } from 'node:path'
 import { digest, readProjectFile, replaceFile } from './install-files.ts'
 import { assertSessionId, managedTraces, makeSlug, readBinding, safeName } from './tasks.ts'
-import {
-  initial,
-  nextSteps,
-  openQuestions,
-  record,
-  requireFlow,
-  stageOf,
-  stages,
-  type Workflow,
-} from './workflow.ts'
+import { initial, nextSteps, openQuestions, record, requireFlow, stageOf, stages, type Workflow } from './workflow.ts'
+import { sessionPending } from './claims.ts'
 import { requireSettled } from './observations.ts'
 import { checkedConfig } from './config.ts'
 
@@ -76,6 +68,28 @@ function lock<T>(cwd: string, name: string, run: () => T): T {
 export const projectLock = <T>(cwd: string, run: () => T) => lock(cwd, 'project', run)
 export const taskLock = <T>(cwd: string, slug: string, run: () => T) => lock(cwd, 'task-' + safeName(slug), run)
 
+// 只保护单个投递或尝试的短登记，不能在这里等待项目锁或任务锁。
+export const inputLock = <T>(cwd: string, key: string, run: () => T) => lock(cwd, 'input-' + hash(key), run)
+export const attemptFile = (w: Workflow) => '.flow-neo/runtime/attempts/' + w.taskId + '/' + w.seq + '.json'
+
+// 查询旧任务也能得到新的操作号。历史批准、暂停现场和运行依据均保持原样。
+export function operationCode(w: Workflow) {
+  return hash([
+    'intent-v1',
+    w.projectId,
+    w.taskId,
+    w.bindingEpoch,
+    w.revision,
+    w.state,
+    w.seq,
+    w.requestId,
+    w.execution?.runId,
+    w.pause?.id,
+    w.attempt?.token,
+  ])
+    .slice(0, 10)
+    .toUpperCase()
+}
 export function projectId(cwd: string, create = false) {
   const rel = '.flow-neo/runtime/project-id'
   const id = read(cwd, rel)
@@ -91,9 +105,7 @@ export function projectId(cwd: string, create = false) {
 export function isSimulation(cwd: string) {
   const id = process.env.FLOWNEO_BENCH_RUN
   return (
-    !!id &&
-    /^bench-cell-[\w-]+$/.test(resolve(cwd).split(/[\\/]/).pop()!) &&
-    read(cwd, '.git/flowneo-benchmark') === id
+    !!id && /^bench-cell-[\w-]+$/.test(resolve(cwd).split(/[\\/]/).pop()!) && read(cwd, '.git/flowneo-benchmark') === id
   )
 }
 
@@ -140,8 +152,7 @@ export function load(cwd: string, slug: string, root = taskRoot(slug)): Workflow
         w.design) &&
       (!['approved', 'implementing', 'reviewing', 'delivering', 'retained', 'archive_pending'].includes(w.state) ||
         w.decision) &&
-      (!['implementing', 'reviewing', 'delivering', 'retained', 'archive_pending'].includes(w.state) ||
-        w.execution) &&
+      (!['implementing', 'reviewing', 'delivering', 'retained', 'archive_pending'].includes(w.state) || w.execution) &&
       /^[A-F0-9]{10}$/.test(w.requestId) &&
       w.seq > 0 &&
       w.seq === w.log?.length &&
@@ -163,6 +174,19 @@ export function load(cwd: string, slug: string, root = taskRoot(slug)): Workflow
     'INVALID_STATE ' + slug,
   )
   if (w.ownerSession !== null) assertSessionId(w.ownerSession)
+  delete w.attempt
+  const attempt = read(cwd, attemptFile(w))
+  if (attempt !== undefined) {
+    const item = JSON.parse(attempt)
+    requireFlow(
+      /^[0-9A-F]{10}$/.test(item?.request) &&
+        typeof item.token === 'string' &&
+        item.token &&
+        typeof item.ref === 'string',
+      'INVALID_STATE 操作登记',
+    )
+    w.attempt = item
+  }
   return w
 }
 
@@ -179,7 +203,7 @@ export function* pastTasks(cwd: string, slug?: string) {
     }
   }
 }
-export function summary(w: Workflow) {
+export function summary(w: Workflow, legacy = false) {
   return (
     [
       'task: ' + w.task,
@@ -191,10 +215,11 @@ export function summary(w: Workflow) {
       '状态 ' + w.state + ' · seq ' + w.seq + ' · R' + w.revision,
       '下一步 ' + (w.holds.length ? '暂停 ' + w.holds.join(', ') : nextSteps[w.state]),
       '设计 ' + (w.decision?.kind ?? w.policy.designMode) + ' · 审查 ' + w.policy.reviewMode,
-      ...(w.pause ? ['核对编号 ' + w.pause.id] : []),
+      ...(legacy && w.pause ? ['核对编号 ' + w.pause.id] : []),
+      ...(!legacy && (w.design || w.pause) ? ['当前操作编号请查 task status ' + w.slug] : []),
       ...(w.design
         ? [
-            '请求 ' + w.design.requestId + ' · 待答 ' + openQuestions(w.design).join(', '),
+            (legacy ? '请求 ' + w.design.requestId + ' · ' : '') + '待答 ' + openQuestions(w.design).join(', '),
             '已选 ' + JSON.stringify(w.design.answers),
           ]
         : []),
@@ -202,7 +227,7 @@ export function summary(w: Workflow) {
   )
 }
 export function save(cwd: string, w: Workflow, root = taskRoot(w.slug)) {
-  put(cwd, root + '/workflow.json', json(w))
+  put(cwd, root + '/workflow.json', json({ ...w, attempt: undefined }))
   put(cwd, root + '/status.md', summary(w))
 }
 export const bindingFile = (s: string) => {
@@ -272,13 +297,7 @@ export function create(
       }
       if (other.log[0].actionId === actionId) {
         requireFlow(other.log[0].fingerprint === op.fingerprint, 'ACTION_CONFLICT')
-        if (
-          sid &&
-          other.ownerSession === sid &&
-          !readBinding(cwd, sid) &&
-          other.bindingEpoch === 1 &&
-          other.seq === 1
-        )
+        if (sid && other.ownerSession === sid && !readBinding(cwd, sid) && other.bindingEpoch === 1 && other.seq === 1)
           bindIndex(cwd, other)
         return { ...other, replay: { firstSeq: 1, lastSeq: 1 } }
       }
@@ -288,6 +307,7 @@ export function create(
       requireFlow(old.log[0].fingerprint === op.fingerprint, 'ACTION_CONFLICT')
       return { ...old, replay: { firstSeq: 1, lastSeq: 1 } }
     }
+    requireFlow(!sessionPending(cwd, sid), 'STOP_PENDING 核对会话停写')
     requireFlow(!sid || canSwitch(cwd, sid), 'BINDING_CONFLICT 请先暂停或交接当前任务')
     const moving = names(cwd, '.flow-neo/runtime')
       .filter((f) => /^archive-.+\.json$/.test(f))

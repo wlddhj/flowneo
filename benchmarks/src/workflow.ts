@@ -103,7 +103,7 @@ export function auditWorkflow(cwd: string, streams: string[] = []): Audit {
           if (reason === 'CONFLICTING_RESULT') counts.conflicts = (counts.conflicts ?? 0) + 1
           continue
         }
-        if (post?.reason === 'RESULT_PATH_CONFLICT') {
+        if (post?.reason === 'RESULT_PATH_CONFLICT' || post?.reason === 'INVALID_CALLBACK_INPUT') {
           unknown(post.reason)
           counts.conflicts = (counts.conflicts ?? 0) + 1
           continue
@@ -134,9 +134,7 @@ export function auditWorkflow(cwd: string, streams: string[] = []): Audit {
       }
     }
     for (const file of names(cwd, '.flow-neo/runtime/unassigned')) {
-      const o: Observation & { conflicts?: unknown } = JSON.parse(
-        read(cwd, '.flow-neo/runtime/unassigned/' + file)!,
-      )
+      const o: Observation & { conflicts?: unknown } = JSON.parse(read(cwd, '.flow-neo/runtime/unassigned/' + file)!)
       if (o.conflicts) counts.conflicts = (counts.conflicts ?? 0) + 1
       unknown(o.conflicts ? 'CONFLICTING_RESULT' : 'UNMATCHED_RESULT')
       seen.add(o.id)

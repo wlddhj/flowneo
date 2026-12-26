@@ -75,7 +75,7 @@ codex plugin marketplace upgrade flowneo-marketplace
 codex plugin list --marketplace flowneo-marketplace
 ```
 
-在 `flowneo@flowneo-marketplace` 这一行确认状态为 `installed, enabled`，版本号与目标版本一致。比如升级到 v0.9.2 后，`VERSION` 应显示 `0.9.2`。更新命令跟随市场配置的 Git 分支或标签，未固定版本时会获取最新提交。
+在 `flowneo@flowneo-marketplace` 这一行确认状态为 `installed, enabled`，版本号与目标版本一致。比如升级到 v0.9.3 后，`VERSION` 应显示 `0.9.3`。更新命令跟随市场配置的 Git 分支或标签，未固定版本时会获取最新提交。
 
 更新后新建 Codex 会话。若桌面客户端仍显示旧版，请完全退出后重新打开。在 `/hooks` 中核对 FlowNeo 的 Hook 定义，确认来源和命令后再信任。
 
@@ -134,11 +134,17 @@ $flowneo-multi-agent-discussion 管理员切换租户后，登录续期应该保
 | `Q1 选 B 8F02B331AC` | 保存部分答案并刷新请求编号 |
 | `批准 8F02B331AC` | 所有问题均已回答后批准，等待开工 |
 | `按推荐批准并开工 8F02B331AC` | 仅补齐允许采用推荐值的未答项，批准并检查开工条件 |
-| `开工 8F02B331AC` | 针对已批准的方案或符合条件的免设计任务开工 |
-| `暂停 8F02B331AC` | 保存断点并发出独立核对编号，也可直接说“先别改代码” |
+| `开工 031DFB2658` | 针对已批准的方案或符合条件的免设计任务开工 |
+| `暂停 AA4D0D1723` | 保存断点并发出独立核对编号，也可直接说“先别改代码” |
 | `恢复 21F4EDD9BA` | 仅解除这个编号对应的暂停原因，保留原阶段与其他限制 |
-| `撤回 8F02B331AC` | 停止后续受控写入，保留现场 |
-| `归档 8F02B331AC` 或 `保留 8F02B331AC` | 仅在交付完成后处理归档选择 |
+| `撤回 AA4D0D1723` | 停止后续受控写入，保留现场 |
+| `归档 406812FE32` 或 `保留 406812FE32` | 仅在交付完成后处理归档选择 |
+
+**分步操作要重新取号。** 例如，批准后查看 `task status SLUG --session SID`，用返回的 `requestId` 单独开工。答题、批准、换绑、暂停、恢复、重新送审及归档决定都会换号。组合操作只完成批准时，等待阻塞解除，再使用当前号开工。已登记的有效号即使执行失败也会失效。单纯查询、过期回复不会消耗新号。
+
+输入 Hook 收到可靠事件编号时，重复投递仅展示原回执和当前提示。首次结果为 `pending` 时先核实现场，程序不会后台补办。没有可靠事件编号时，操作号仍可防止重复授权，跨任务重复停写可能需要人工核对。回执只存摘要、目标和结果，暂不自动删除。
+
+`inputCoverage` 表示当前会话是否曾观察到输入 Hook，`guardCoverage` 描述写前检查。两者不能相互替代。若回复后任务没有变化，先查看 `doctor --session SID`，由用户在独立终端按提示使用 `flowneo design approve SLUG`、`flowneo task start SLUG` 等命令。发布成功也不会自动补签任务。
 
 未答、含糊回复和工具失败都会保留断点。01 或 02 除换行以外的变更会使旧批准失效。发现提前写入时先核对文件差异，确认保留现场后再恢复。已发出的外部操作可能仍在运行。
 
@@ -181,7 +187,7 @@ flowneo design diff order-export --revision 1
 - `task list` 查看任务。没有会话 ID 时可显式选中任务查看或准备草稿，匿名工具不继承执行权。需要自动执行前用 `task bind SLUG --session SID` 明确绑定。交接需要用户确认。
 - `task pause SLUG --session SID` 暂停并保留断点。用户可用 `恢复 编号` 或交互终端的 `task resume SLUG` 恢复。
 - `doctor --task SLUG` 核对主状态、绑定、快照和生成摘要。先查看预览，确认后加 `--repair-summary` 备份旧摘要并重建。主状态损坏时保留现场，从可信副本比对，禁止从摘要推断批准。
-- 从 v0.9.0 或 v0.9.1 升级时统一项目与插件入口，先核对 `doctor --session SID` 和任务状态。可验证的旧批准继续有效，缺失的跨轮依据须按提示核对。已交付的旧 05 沿用原规则，旧任务被重复回调卡住时先核对交付证据，再单独归档。
+- 从 v0.9.0 至 v0.9.2 升级时统一项目与插件入口，先核对 `doctor --session SID` 和任务状态。可验证的旧批准继续有效，缺失的跨轮依据须按提示核对。已交付的旧 05 沿用原规则，旧任务被重复回调卡住时先核对交付证据，再单独归档。
 - `task migrate SLUG` 只预览旧任务，核对后追加 `--apply TOKEN` 备份并迁移。已有 03 记录会保留，后续工作需重新授权。历史目录保持只读。
 - `archive move SLUG` 可稍后迁移已保留的任务。迁移中断用 `archive recover SLUG`。源和目标有冲突时保留两处，待人工核对。
 
@@ -194,17 +200,28 @@ flowneo design diff order-export --revision 1
 - 结果明确失败且调用和路径一致时可以结案。返回路径与输入矛盾时记为未知，暂停并保护相关文件。确认原操作已停止后，由用户在独立终端执行 `flowneo task reconcile SLUG`。取消任务的回执单独保存，不重新开工。保留完整任务和运行目录，旧工具无法识别新增停写记录，降级前先停写并在备份副本验证。
 - 以 `executableActions`、`userRequired`、`blockers` 和 `nextAction` 决定下一步。`allowedActions` 只列阶段支持的动作。`archive_pending` 需要用户选择保留或归档。
 
+### 停写归属与未归属结果
+
+- 停写时绑定丢失或错代，会话和候选任务先冻结。在独立终端运行 `flowneo task reconcile-stop --session SID`，核对候选和现场，按提示选择一个目标或输入 `*` 保留所有候选的暂停。之后仍需核对绑定和当前暂停号。
+- 写前要求同一文件的所有路径字段指向同一目标。补丁的两份正文必须一致。回调损坏时会保留能够核实的路径并暂停原任务。
+- `pendingCalls` 按调用分组，`pendingEvidence` 保留每条证据。无唯一归属的结果列在 `doctor` 的 `unassigned` 中。受影响的任务可继续写入能证明不相交的文件，不能用不透明的命令写入，也不能送审、交接或归档。
+- 确认原操作已停止后，由用户在独立终端运行 `flowneo task reconcile-result --record ID`。核对当前文件和影响范围。结果来源保持未知，新证据会再次触发保护。
+
 ### 只读审查与版本核对
 
 ```sh
 flowneo review inspect SLUG --session SID --run-id RUN_ID --limit 100
 flowneo review inspect SLUG --session SID --run-id RUN_ID --cursor NEXT_CURSOR
 flowneo doctor --task SLUG --revision 1
+flowneo design show SLUG --revision 1 --read-only
+flowneo design diff SLUG --revision 1 --read-only
 ```
 
 `review inspect` 仅供审查或交付中的绑定会话使用，不刷新状态。使用 `nextCursor` 翻页，每页 1 至 500 条，默认 100。批次或现场改变时从头查询。输出本轮、累计、移出范围、未知项和送审后的变化。新 03 仅保存相对路径与摘要，超过 10,000 项或 2 MiB 时仅保留全树摘要。旧批次若缺少清单则显示 `digest-only`，无法恢复历史正文。成果改变先核对冲突，退回 03 重新验证，实际通过与交付时仍会复查。
 
-01 验收章节用行首、列表项或表格首列定义唯一 A 编号，02 覆盖所有编号。先回答父问题，改答会清空依赖链上的旧选择。按推荐批准不会代答人工必选项。`design show` 与 `design diff` 仍会刷新当前保护状态，`manifest` 反映提交时的清单，`decisions` 显示当时选择和批准、撤回，`carriedFrom` 标出沿用来源。`integrity` 为 `partial` 时只参考有依据的字段，损坏时用 `doctor --task SLUG --revision N` 定位，禁止补签。
+01 验收章节用行首、列表项或表格首列定义唯一 A 编号，02 覆盖所有编号。先回答父问题，改答会清空依赖链上的旧选择。按推荐批准不会代答人工必选项。`design show` 与 `design diff` 默认刷新当前保护状态。加 `--read-only` 时仅核验，不写状态和绑定。快照完整不代表现场仍可批准。`manifest` 反映提交时的清单，`decisions` 显示当时选择和批准、撤回，`carriedFrom` 标出沿用来源。`integrity` 为 `partial` 时只参考有依据的字段，损坏时用 `doctor --task SLUG --revision N` 定位，禁止补签。
+
+`verificationScope=content-only` 和 `modeChecked=false` 表明自动核验仅覆盖文件内容。送审和交付前另用 `git diff --summary HEAD` 核对已跟踪文件模式，并检查新文件的可执行位。升级后只使用新显示的编号，回退前先停写、备份并核对新增记录。旧入口无法识别新增限制时保持只读。
 
 ### 写前检查的范围
 
@@ -276,7 +293,7 @@ Claude Code 与 Codex 可通过同步 PreToolUse 在工具执行前拒绝请求�
 npm run typecheck                       # 插件、基准程序和测试
 npm test                                # 离线回归
 npm run lint                            # 插件结构、Router 上限、双端同步、manifest URI
-npm run bump-version -- --check          # 五处版本一致性
+npm run bump-version -- --check          # 六处版本一致性，含锁文件根包
 npm run test:package                    # 离线打包、安装、执行 Hook、卸载与基准 CLI 验收
 npm run bench -- --selftest             # 基准评分器参照自检（good 必过 / bad 必抓，无 API 消耗）
 npm run bench -- --run --stamp my-run   # 调用真实模型，会产生费用，详见 benchmarks/README.md

@@ -23,8 +23,7 @@ function sandbox() {
     return raw ? JSON.parse(raw).hookSpecificOutput : {}
   }
   const sid = 'test-host'
-  const prompt = (prompt: string, turn_id?: string) =>
-    hook('user-prompt-submit', { session_id: sid, prompt, turn_id })
+  const prompt = (prompt: string, turn_id?: string) => hook('user-prompt-submit', { session_id: sid, prompt, turn_id })
   const write = (n: number, content: string) => put(cwd, '.flow-neo/tasks/demo/' + files[n - 1], content)
   return { cwd, cli, hook, sid, prompt, write }
 }
@@ -41,7 +40,12 @@ it('独立 Node 进程实际执行 CLI 和四个 Hook，批准、开工和归档
   write(2, doc(2, manifest))
   let state = cli('design', 'submit', 'demo', '--session', sid)
   expect(hook('session-start', { session_id: sid }).additionalContext).toContain('pending')
-  const tool = { session_id: sid, tool_name: 'Write', tool_input: { file_path: 'test.js' }, tool_use_id: 'pre' }
+  const tool = {
+    session_id: sid,
+    tool_name: 'Write',
+    tool_input: { file_path: 'test.js' },
+    tool_use_id: 'pre',
+  }
   expect(hook('pre-tool-use', tool).permissionDecision).toBe('deny')
   expect(prompt('继续').additionalContext).toContain('APPROVAL_REQUIRED')
   const old = state.requestId
@@ -58,7 +62,9 @@ it('独立 Node 进程实际执行 CLI 和四个 Hook，批准、开工和归档
   expect(pipe.stderr).toContain('INTERACTIVE_REQUIRED')
   prompt('按推荐批准 ' + state.requestId, 't3')
   expect(status().state).toBe('approved')
-  prompt('开工 ' + state.requestId, 't4')
+  const startId = status().requestId
+  expect(startId).not.toBe(state.requestId)
+  prompt('开工 ' + startId, 't4')
   state = status()
   expect(state.canImplement).toBe(true)
   expect(cli('task', 'status', 'demo', '--session', 'other').canImplement).toBe(false)
@@ -76,7 +82,7 @@ it('独立 Node 进程实际执行 CLI 和四个 Hook，批准、开工和归档
   expect(cli('review', 'pass', 'demo', '--session', sid).state).toBe('delivering')
   write(5, doc(5, { runId: state.runId, changed: ['test.js'] }))
   expect(finish().state).toBe('archive_pending')
-  expect(prompt('归档 ' + state.requestId, 't5').additionalContext).toContain('archived')
+  expect(prompt('归档 ' + status().requestId, 't5').additionalContext).toContain('archived')
   expect(cli('task', 'list')).toEqual([])
 }, 15000)
 

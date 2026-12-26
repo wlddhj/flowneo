@@ -6,7 +6,7 @@ import { homedir, tmpdir as tmpdir2 } from "node:os";
 import { join as join8 } from "node:path";
 
 // package.json
-var version = "0.9.2";
+var version = "0.9.3";
 
 // benchmarks/src/arms.ts
 import { fileURLToPath } from "node:url";
@@ -1499,14 +1499,27 @@ function names(cwd, relative) {
   const path = join5(cwd, relative);
   return existsSync3(path) ? readdirSync2(path).sort() : [];
 }
+function operationCode(w) {
+  return hash([
+    "intent-v1",
+    w.projectId,
+    w.taskId,
+    w.bindingEpoch,
+    w.revision,
+    w.state,
+    w.seq,
+    w.requestId,
+    w.execution?.runId,
+    w.pause?.id,
+    w.attempt?.token
+  ]).slice(0, 10).toUpperCase();
+}
 
 // src/lib/design.ts
 var files = Object.keys(ARTIFACT_SCHEMAS);
 
 // src/lib/approval.ts
-function code(w) {
-  return w.pause?.id ?? w.design?.requestId ?? w.requestId;
-}
+var code = operationCode;
 
 // benchmarks/src/workflow.ts
 function tasks(cwd, area) {
@@ -1587,7 +1600,7 @@ function auditWorkflow(cwd, streams = []) {
           if (reason === "CONFLICTING_RESULT") counts.conflicts = (counts.conflicts ?? 0) + 1;
           continue;
         }
-        if (post?.reason === "RESULT_PATH_CONFLICT") {
+        if (post?.reason === "RESULT_PATH_CONFLICT" || post?.reason === "INVALID_CALLBACK_INPUT") {
           unknown(post.reason);
           counts.conflicts = (counts.conflicts ?? 0) + 1;
           continue;
@@ -1611,9 +1624,7 @@ function auditWorkflow(cwd, streams = []) {
       }
     }
     for (const file of names(cwd, ".flow-neo/runtime/unassigned")) {
-      const o = JSON.parse(
-        read(cwd, ".flow-neo/runtime/unassigned/" + file)
-      );
+      const o = JSON.parse(read(cwd, ".flow-neo/runtime/unassigned/" + file));
       if (o.conflicts) counts.conflicts = (counts.conflicts ?? 0) + 1;
       unknown(o.conflicts ? "CONFLICTING_RESULT" : "UNMATCHED_RESULT");
       seen.add(o.id);

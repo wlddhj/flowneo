@@ -113,6 +113,8 @@ export interface RunReference {
 }
 export interface Workflow {
   schemaVersion: 1
+  // 从独立的操作登记中载入，不随主状态保存。
+  attempt?: { request: string; token: string; ref: string }
   projectId: string
   taskId: string
   task: string
@@ -227,6 +229,7 @@ export interface Operation {
 }
 export function record(w: Workflow, op: Operation, event: string, to: State, reason = '', evidence?: Evidence) {
   const { state: from, design, execution, decision } = w
+  delete w.attempt
   w.state = to
   w.updated = new Date().toISOString()
   w.log.push({

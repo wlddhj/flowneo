@@ -5,13 +5,15 @@ import { randomUUID } from 'node:crypto'
 import { reviewView } from '../lib/review-view.ts'
 import { diagnose } from '../lib/diagnostics.ts'
 import { guardPath, resetProbe, verifyGuard } from '../lib/guard.ts'
-import { listTasks } from '../lib/tasks.ts'
+import { listTasks, assertSessionId } from '../lib/tasks.ts'
 import { code, parseIntent, type Intent } from '../lib/approval.ts'
 import { command, execute, inspect, refresh, reconciliation } from '../lib/engine.ts'
 import { archive } from '../lib/archive.ts'
 import { migrate } from '../lib/migrate.ts'
 import { revision } from '../lib/design.ts'
-import { receiptDir } from '../lib/observations.ts'
+import { reconcileStop, stopPreview } from '../lib/claims.ts'
+import { reserve } from '../lib/input-receipts.ts'
+import { receiptDir, reconcileResult, resultPreview } from '../lib/observations.ts'
 import { create, hash, json, load, matches, pastTasks, read, taskLock } from '../lib/workflow-store.ts'
 import { actions, requireFlow, type Action, type Workflow } from '../lib/workflow.ts'
 
@@ -101,6 +103,8 @@ export async function runWorkflow(cwd: string, group: string, args: string[]) {
     requireFlow(
       !flags.has(arg) &&
         [
+          '--record',
+          '--read-only',
           '--group',
           '--limit',
           '--cursor',
@@ -120,13 +124,54 @@ export async function runWorkflow(cwd: string, group: string, args: string[]) {
         ].includes(arg),
       'INVALID_ARGUMENT ' + arg,
     )
-    const value = arg === '--design' || arg === '--repair-summary' ? 'true' : args[++i]
+    const value = arg === '--read-only' || arg === '--design' || arg === '--repair-summary' ? 'true' : args[++i]
     requireFlow(value && !value.startsWith('--'), 'INVALID_ARGUMENT ' + arg)
     flags.set(arg, value)
   }
   const [verb, slug] = rest
   const session = flags.get('--session') ?? null
   const key = group + ' ' + verb
+  if (key === 'task reconcile-stop' || key === 'task reconcile-result') {
+    const stop = key === 'task reconcile-stop'
+    const id = flags.get(stop ? '--session' : '--record')
+    requireFlow(rest.length === 1 && flags.size === 1 && id, 'INVALID_ARGUMENT ' + key)
+    if (stop) assertSessionId(id)
+    requireFlow(process.stdin.isTTY && process.stderr.isTTY, 'INTERACTIVE_REQUIRED 请由用户在独立终端核对')
+    const view = stop ? stopPreview(cwd, id) : resultPreview(cwd, id)
+    requireFlow(view, 'INVALID_ARGUMENT 没有待核对的停写')
+    const token = view.digest.slice(0, 10).toUpperCase()
+    const rl = createInterface({ input: process.stdin, output: process.stderr })
+    try {
+      process.stderr.write(json({ cwd, ...view }))
+      if (stop) {
+        const reply = await rl.question(
+          '核实停写目标。输入 暂停 ' +
+            token +
+            ' 任务名，全部暂停请输入 暂停 ' +
+            token +
+            ' *。不会自动恢复、批准或绑定。\n',
+        )
+        const prefix = '暂停 ' + token + ' '
+        requireFlow(reply.startsWith(prefix), 'CANCELLED')
+        return reconcileStop(cwd, id, view.digest, reply.slice(prefix.length))
+      }
+      const reply = await rl.question(
+        '确认原操作已停止，核对以上路径后请输入 核对 ' + token + '。仅解除这份证据的限制，来源仍为未知。\n',
+      )
+      requireFlow(reply === '核对 ' + token, 'CANCELLED')
+      return reconcileResult(cwd, id, view.digest)
+    } finally {
+      rl.close()
+    }
+  }
+  requireFlow(!flags.has('--record'), 'INVALID_ARGUMENT --record')
+  const pure = flags.has('--read-only')
+  if (pure)
+    requireFlow(
+      (key === 'design show' || key === 'design diff') &&
+        [...flags.keys()].every((f) => ['--session', '--revision', '--read-only'].includes(f)),
+      'INVALID_ARGUMENT --read-only',
+    )
   if (key === 'review inspect') {
     requireFlow(
       slug &&
@@ -163,10 +208,7 @@ export async function runWorkflow(cwd: string, group: string, args: string[]) {
           detail.conflict &&
           (!detail.reset || detail.reset.expires <= Date.now() || detail.reset.entries.length > 1)
         ) {
-          requireFlow(
-            (await rl.question('请先停用重复入口。开始新探测请输 重新探测\n')) === '重新探测',
-            'CANCELLED',
-          )
+          requireFlow((await rl.question('请先停用重复入口。开始新探测请输 重新探测\n')) === '重新探测', 'CANCELLED')
           resetProbe(cwd, session)
           process.stderr.write('旧探测已失效。请在两分钟内重新探测单一入口后再次运行本命令。\n')
         } else {
@@ -198,8 +240,7 @@ export async function runWorkflow(cwd: string, group: string, args: string[]) {
   if (key === 'task list') {
     const group = flags.get('--group')
     requireFlow(
-      rest.length === 1 &&
-        (!group || ['active', 'paused', 'closed', 'legacy', 'invalid', 'awaiting'].includes(group)),
+      rest.length === 1 && (!group || ['active', 'paused', 'closed', 'legacy', 'invalid', 'awaiting'].includes(group)),
       'INVALID_ARGUMENT --group',
     )
     return listTasks(cwd).filter((t) => !group || t.group === group)
@@ -220,22 +261,36 @@ export async function runWorkflow(cwd: string, group: string, args: string[]) {
   if (key === 'archive recover') return inspect(cwd, archive(cwd, slug))
   const actionId = flags.get('--action-id')
   const cliFingerprint = actionId ? hash([key, slug, [...flags].sort(([a], [b]) => a.localeCompare(b))]) : undefined
-  const w = taskLock(cwd, slug, () => {
-    if (actionId && commands[key]) {
-      for (const archived of pastTasks(cwd, slug)) {
-        if (archived.log.some((e) => e.actionId === actionId)) return archived
-      }
-    }
-    const current = load(cwd, slug)
-    if (!['task pause', 'task cancel', 'design revoke'].includes(key)) refresh(cwd, current)
-    return current
-  })
+  const w = pure
+    ? load(cwd, slug)
+    : taskLock(cwd, slug, () => {
+        if (actionId && commands[key]) {
+          for (const archived of pastTasks(cwd, slug)) {
+            if (archived.log.some((e) => e.actionId === actionId)) return archived
+          }
+        }
+        const current = load(cwd, slug)
+        if (!['task pause', 'task cancel', 'design revoke'].includes(key)) refresh(cwd, current)
+        return current
+      })
   if (key === 'task status') return inspect(cwd, w, session)
   const n = Number(flags.get('--revision') ?? w.revision)
-  if (key === 'design show') return { ...revision(cwd, w, n), current: inspect(cwd, w, session) }
-  if (key === 'design diff') {
-    const old = revision(cwd, w, Number(flags.get('--revision') ?? w.revision - 1))
-    const current = revision(cwd, w, w.revision)
+  if (key === 'design show' || key === 'design diff') {
+    const first = key === 'design show' ? n : Number(flags.get('--revision') ?? w.revision - 1)
+    const old = revision(cwd, w, first)
+    const current = key === 'design show' ? old : revision(cwd, w, w.revision)
+    const state = inspect(cwd, w, session)
+    if (pure) {
+      const after = load(cwd, slug)
+      requireFlow(
+        hash(w) === hash(after) &&
+          hash(old) === hash(revision(cwd, after, first)) &&
+          (current === old || hash(current) === hash(revision(cwd, after, w.revision))) &&
+          hash(state) === hash(inspect(cwd, after, session)),
+        'STALE_REQUEST 读取期间任务或证据变化',
+      )
+    }
+    if (key === 'design show') return { ...old, current: state }
     return {
       from: old.revision,
       to: current.revision,
@@ -246,6 +301,7 @@ export async function runWorkflow(cwd: string, group: string, args: string[]) {
       carriedFrom: { old: old.carriedFrom, current: current.carriedFrom },
       old: old.manifest,
       current: current.manifest,
+      ...(pure ? { status: state } : {}),
     }
   }
   let action = commands[key]
@@ -290,5 +346,14 @@ export async function runWorkflow(cwd: string, group: string, args: string[]) {
     c.actionId = actionId
     c.cliFingerprint = cliFingerprint
   }
+  if (
+    interactive &&
+    c.request &&
+    c.taskId === w.taskId &&
+    c.expected === w.seq &&
+    !w.log.some((e) => e.actionId === c.actionId) &&
+    w.state !== 'cancelled'
+  )
+    c.reservation = reserve(cwd, w, c, c.actionId)
   return inspect(cwd, execute(cwd, slug, c), session)
 }

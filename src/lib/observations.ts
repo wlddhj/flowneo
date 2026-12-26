@@ -1,6 +1,6 @@
-import { projectPath } from './design.ts'
+import { projectPath, overlaps, tree } from './design.ts'
 import { randomUUID } from 'node:crypto'
-import { hash, json, names, put, read, taskRoot } from './workflow-store.ts'
+import { hash, json, names, put, read, taskRoot, projectLock, load } from './workflow-store.ts'
 import { done, record, requireFlow, type Workflow } from './workflow.ts'
 import type { Operation, ToolInput } from './guard.ts'
 
@@ -35,6 +35,7 @@ export interface PendingItem {
   reason: string
   paths: string[]
   fingerprint: string
+  callId?: string
   runId?: string
   revision?: number
 }
@@ -97,7 +98,10 @@ export function register(cwd: string, w: Workflow, sid: string, input: ToolInput
   put(
     cwd,
     path,
-    json({ ...observation(w, sid, input, op, id, reason ? 'denied' : 'allowed'), reason: reason?.split(' ')[1] }),
+    json({
+      ...observation(w, sid, input, op, id, reason ? 'denied' : 'allowed'),
+      reason: reason?.split(' ')[1],
+    }),
   )
   put(cwd, pointer, json(owner))
   return reason
@@ -139,12 +143,7 @@ export function locate(cwd: string, sid: string, id: string) {
 function objectOutcome(res: unknown, tool: string) {
   if (!res || typeof res !== 'object' || Array.isArray(res)) return 'unknown'
   const r = res as Record<string, unknown>
-  if (
-    r.success === false ||
-    r.is_error === true ||
-    r.error ||
-    (typeof r.exit_code === 'number' && r.exit_code !== 0)
-  )
+  if (r.success === false || r.is_error === true || r.error || (typeof r.exit_code === 'number' && r.exit_code !== 0))
     return 'failure'
   if (r.success === true || r.is_error === false || r.exit_code === 0) return 'success'
   if (
@@ -181,9 +180,10 @@ function classifyResult(cwd: string, input: ToolInput, op: Operation) {
   } else if (op.kind === 'write' && res && typeof res === 'object') {
     if ('filePath' in res) raw.push(res.filePath)
     if ('file_path' in res) raw.push(res.file_path)
+    if ('notebook_path' in res) raw.push(res.notebook_path)
   }
   const reported: string[] = []
-  let conflictPath = false
+  let conflictPath = !!op.invalid
   for (const value of raw) {
     try {
       if (typeof value !== 'string') throw Error('INVALID_PATH')
@@ -193,9 +193,13 @@ function classifyResult(cwd: string, input: ToolInput, op: Operation) {
     }
   }
   if (patchList) {
-    if (originalOutcome === 'failure' || hash([...reported].sort()) !== hash([...op.paths].sort()))
-      conflictPath = true
+    if (originalOutcome === 'failure' || hash([...reported].sort()) !== hash([...op.paths].sort())) conflictPath = true
   } else if (reported.some((path) => !op.paths.includes(path))) conflictPath = true
+  if (res && typeof res === 'object' && op.kind === 'write') {
+    const detail = res as Record<string, unknown>
+    const positive = detail.success === true || detail.is_error === false || detail.exit_code === 0
+    if (positive && originalOutcome === 'failure') conflictPath = true
+  }
   const outcome = conflictPath ? 'unknown' : originalOutcome
   const result = hash([
     input.tool_name,
@@ -203,6 +207,7 @@ function classifyResult(cwd: string, input: ToolInput, op: Operation) {
     op.paths,
     outcome,
     ...(conflictPath ? [reported, raw.length, originalOutcome] : []),
+    ...(op.invalid ? [op.invalid] : []),
   ])
   return { outcome, originalOutcome, result, reported, conflictPath } as const
 }
@@ -213,6 +218,9 @@ function anomaly(cwd: string, taskId: string, id: string, o: Observation, reason
   if (read(cwd, path) !== undefined) return false
   put(cwd, path, json(body))
   return true
+}
+export function resultPaths(cwd: string, input: ToolInput, op: Operation) {
+  return [...new Set([...op.paths, ...classifyResult(cwd, input, op).reported])]
 }
 export function unassigned(cwd: string, sid: string, input: ToolInput, op: Operation) {
   const id = hash(input.tool_use_id || randomUUID())
@@ -318,6 +326,7 @@ export function receive(
     if (reported.length === 1) o.reportedPath = reported[0]
     o.paths = [...new Set([...o.paths, ...reported])]
   }
+  if (op.invalid) o.reason = op.invalid
   if (pre) {
     o.revision = pre.revision
     o.requestId = pre.requestId
@@ -406,13 +415,142 @@ export function pendingEvidence(cwd: string, w: Workflow): PendingItem[] {
   }
   for (const file of names(cwd, exceptions(w.taskId))) {
     const o = item(cwd, exceptions(w.taskId) + '/' + file)
-    if (o) add(file, o.reason ?? 'CONFLICTING_RESULT', o.paths, o, o)
+    if (o) {
+      const count = list.length
+      add(file, o.reason ?? 'CONFLICTING_RESULT', o.paths, o, o)
+      if (list.length > count) list[count].callId = o.id
+    }
   }
   const gap = legacyIssue(w)
   if (gap) add('legacy', gap, [], gap)
   return list
 }
 export function requireSettled(cwd: string, w: Workflow) {
+  requireResultFree(cwd, (w.design ?? w.prior)?.scope ?? [])
   const pending = pendingEvidence(cwd, w)
   requireFlow(!pending.length, 'RECONCILE_REQUIRED ' + pending.length + ' 项，请执行 task reconcile ' + w.slug)
+}
+
+export function groupCalls(items: PendingItem[]) {
+  const groups = new Map<string, PendingItem[]>()
+  for (const item of items) {
+    const id = item.callId ?? item.id
+    if (!groups.has(id)) groups.set(id, [])
+    groups.get(id)!.push(item)
+  }
+  return [...groups].map(([id, entries]) => ({
+    id,
+    paths: [...new Set(entries.flatMap((e) => e.paths))],
+    evidenceCount: entries.length,
+    reasons: entries.map((e) => e.reason),
+    fingerprints: entries.map((e) => e.fingerprint),
+  }))
+}
+
+const unknownDir = '.flow-neo/runtime/unassigned'
+const reviewDir = '.flow-neo/runtime/result-receipts'
+interface Report {
+  paths: string[]
+  result: string
+  tool?: string
+  at: string
+}
+function unknownRecord(cwd: string, id: string) {
+  requireFlow(/^[a-f0-9]{64}$/.test(id), 'INVALID_ARGUMENT --record')
+  const raw = read(cwd, unknownDir + '/' + id + '.json')
+  if (raw === undefined) return
+  const row = JSON.parse(raw) as Report & { id: string; conflicts?: Record<string, Report> }
+  const reports = [row, ...Object.values(row.conflicts ?? {})]
+  requireFlow(
+    typeof row.id === 'string' &&
+      reports.every(
+        (r) => Array.isArray(r.paths) && r.paths.every((p) => typeof p === 'string') && typeof r.result === 'string',
+      ),
+    'INVALID_STATE 未归属回调',
+  )
+  const fingerprint = hash(row)
+  const receipt = read(cwd, reviewDir + '/' + id + '/' + fingerprint + '.json')
+  if (receipt !== undefined) {
+    const saved = JSON.parse(receipt)
+    requireFlow(
+      saved.record === id && saved.fingerprint === fingerprint && saved.source === 'local_interactive',
+      'INVALID_STATE 回调核对记录',
+    )
+    return
+  }
+  return {
+    record: id,
+    fingerprint,
+    paths: [...new Set(reports.flatMap((r) => r.paths))],
+    evidenceCount: reports.length,
+    tool: row.tool,
+    at: row.at,
+  }
+}
+
+export function resultHolds(cwd: string, ranges?: string[]) {
+  return names(cwd, unknownDir)
+    .filter((f) => f.endsWith('.json'))
+    .flatMap((f) => {
+      const item = unknownRecord(cwd, f.slice(0, -5))
+      return item && (!ranges || overlaps(ranges, item.paths)) ? [item] : []
+    })
+}
+
+export function requireResultFree(cwd: string, ranges: string[], opaque = false) {
+  const item = resultHolds(cwd, opaque ? undefined : ranges)[0]
+  if (item) throw Error('UNASSIGNED_RESULT 请由用户在独立终端执行 task reconcile-result --record ' + item.record)
+}
+
+export function resultPreview(cwd: string, id: string) {
+  const entry = unknownRecord(cwd, id)
+  requireFlow(entry, 'INVALID_ARGUMENT 记录不存在或已经核对')
+  const paths = entry.paths.filter((p) => !/^\.flow-neo(?:\/|$)/i.test(p))
+  const current = tree(cwd, paths)
+  const affected = names(cwd, '.flow-neo/tasks').flatMap((slug) => {
+    let w: Workflow
+    try {
+      w = load(cwd, slug)
+    } catch (e) {
+      if (String(e).includes('MIGRATION_REQUIRED')) return []
+      throw e
+    }
+    const scope = (w.design ?? w.prior)?.scope ?? []
+    if (!overlaps(scope, paths)) return []
+    const baseline = w.checks.baseline && JSON.parse(w.checks.baseline)
+    return [
+      {
+        slug,
+        taskId: w.taskId,
+        seq: w.seq,
+        epoch: w.bindingEpoch,
+        state: w.state,
+        changes: paths
+          .filter((p) => overlaps(scope, [p]))
+          .map((p) => ({
+            path: p,
+            before: baseline ? (baseline[p] ?? null) : 'unknown',
+            current: current[p] ?? null,
+          })),
+      },
+    ]
+  })
+  const data = { entry, current, affected }
+  return { ...data, digest: hash(data) }
+}
+
+export function reconcileResult(cwd: string, id: string, digest: string) {
+  return projectLock(cwd, () => {
+    const view = resultPreview(cwd, id)
+    requireFlow(view.digest === digest, 'STALE_REQUEST 证据或现场改变')
+    const receipt = {
+      record: id,
+      fingerprint: view.entry.fingerprint,
+      digest,
+      source: 'local_interactive',
+      at: new Date().toISOString(),
+    }
+    put(cwd, reviewDir + '/' + id + '/' + receipt.fingerprint + '.json', json(receipt))
+    return { ...receipt, origin: 'unknown' }
+  })
 }

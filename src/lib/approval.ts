@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { pruneAnswers, approvalHash } from './design.ts'
-import { hash } from './workflow-store.ts'
+import { hash, operationCode } from './workflow-store.ts'
 import {
   openQuestions,
   record,
@@ -13,6 +13,7 @@ import {
 } from './workflow.ts'
 
 export interface Intent {
+  reservation?: string
   action: Action
   request?: string
   answers?: Record<string, string>
@@ -20,17 +21,19 @@ export interface Intent {
   reason?: string
   reviewDigest?: string
 }
-export function code(w: Workflow) {
-  return w.pause?.id ?? w.design?.requestId ?? w.requestId
+export const code = operationCode
+export function currentRequest(w: Workflow, input: Intent & { actionId?: string }) {
+  if (input.reservation)
+    return (
+      w.attempt?.token === input.reservation && w.attempt.ref === input.actionId && w.attempt.request === input.request
+    )
+  return input.request === code(w)
 }
 
 // 自然语言只收紧权限。引用、条件和功能讨论不能构成肯定操作。
 function instructions(text: string) {
   return text
-    .replace(
-      /~{3}[\s\S]*?~{3}|`{3}[\s\S]*?`{3}|‘[^’]*’|“[^”]*”|「[^」]*」|《[^》]*》|['"][^'"\n]*['"]|`[^`\n]*`/g,
-      '',
-    )
+    .replace(/~{3}[\s\S]*?~{3}|`{3}[\s\S]*?`{3}|‘[^’]*’|“[^”]*”|「[^」]*」|《[^》]*》|['"][^'"\n]*['"]|`[^`\n]*`/g, '')
     .split(/[。！!；;\n]/u)
     .map((x) => x.trim())
     .filter((x) => !/^(?:如果|假如|假设|要是|示例|例如|比如|>|#)/u.test(x))
@@ -68,9 +71,7 @@ export function stopRequested(text: string) {
       /^(?:please\s+)?(?:stop|pause)\s+(?:editing|coding|implementation|development|writing)(?:\s+(?:code|files))?[. ]*$/i.test(
         s,
       ) ||
-      /^(?:please\s+)?(?:do not|don't)\s+(?:modify|change|edit|write)(?:\s+any)?\s+(?:files?|code)[. ]*$/i.test(
-        s,
-      ) ||
+      /^(?:please\s+)?(?:do not|don't)\s+(?:modify|change|edit|write)(?:\s+any)?\s+(?:files?|code)[. ]*$/i.test(s) ||
       /^(?:别|不要|不许|勿|禁止|暂不|不用|不)(?:再|继续|进行)?(?:修改|改动|更改|改|动|写|做任何改动|做任何修改)/u.test(
         s,
       ) ||
@@ -121,7 +122,7 @@ export function checkUser(w: Workflow, evidence?: Evidence): asserts evidence is
 }
 export function decide(w: Workflow, op: Operation, input: Intent, evidence: Evidence) {
   const d = w.design!
-  requireFlow(d.requestId === input.request && w.bindingEpoch === d.issuedTo, 'STALE_REQUEST')
+  requireFlow(currentRequest(w, input) && w.bindingEpoch === d.issuedTo, 'STALE_REQUEST')
   pruneAnswers(d)
   const before = hash(d.answers)
   for (const [id, choice] of Object.entries(input.answers ?? {})) {
@@ -162,6 +163,7 @@ export function decide(w: Workflow, op: Operation, input: Intent, evidence: Evid
     }
   }
   requireFlow(!openQuestions(d).length, 'APPROVAL_REQUIRED 待答 ' + openQuestions(d).join(','))
+  d.requestId = input.request!
   authorize(w, op, evidence, false)
 }
 export function authorize(w: Workflow, op: Operation, evidence: Evidence, waiver: boolean) {
@@ -185,12 +187,9 @@ export function validDecision(w: Workflow) {
   if (!d || !a || a.requestId !== d.requestId || a.approvedDigest !== approvalHash(d) || openQuestions(d).length)
     return false
   const e = w.log[a.seq - 1]
-  if (e?.decision?.decisionId !== a.decisionId || e.revision !== d.revision || e.requestId !== d.requestId)
-    return false
+  if (e?.decision?.decisionId !== a.decisionId || e.revision !== d.revision || e.requestId !== d.requestId) return false
   if (a.kind === 'policy_waiver')
-    return (
-      a.source === 'policy' && w.policy.designMode === 'waiver' && !d.designDigest && e.event === 'policy_waiver'
-    )
+    return a.source === 'policy' && w.policy.designMode === 'waiver' && !d.designDigest && e.event === 'policy_waiver'
   return (
     e.event === 'approve' &&
     d.designDigest !== null &&

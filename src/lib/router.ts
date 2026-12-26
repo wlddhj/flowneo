@@ -1,7 +1,8 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { load, read, summary, taskRoot, taskLock, matches } from './workflow-store.ts'
+import { load, read, operationCode, summary, taskRoot, taskLock, matches } from './workflow-store.ts'
 import { inspect, refresh } from './engine.ts'
+import { sessionPending } from './claims.ts'
 import { stageOf } from './workflow.ts'
 import { touchBinding, listTasks, readBinding, managedTraces } from './tasks.ts'
 import { readConfig } from './config.ts'
@@ -26,7 +27,12 @@ const RE_STAGE = /^stage:\s*(.*)$/m
 export function readStatus(cwd: string, slug: string): TaskStatus | null {
   if (read(cwd, taskRoot(slug) + '/workflow.json') !== undefined || managedTraces(cwd, taskRoot(slug))) {
     const w = load(cwd, slug)
-    return { task: w.task, slug, stage: String(stageOf(w)), raw: summary(w) }
+    return {
+      task: w.task,
+      slug,
+      stage: String(stageOf(w)),
+      raw: summary(w) + '当前操作号 ' + operationCode(w) + '\n',
+    }
   }
   const raw = read(cwd, taskRoot(slug) + '/status.md')
   if (!raw) return null
@@ -95,6 +101,8 @@ export function buildSessionContext(cwd: string, pluginRoot: string | undefined,
 /** 按项目配置和会话进度构造提醒。讨论由 01 技能主持，Hook 不派发代理。 */
 export function buildTurnReminder(cwd: string, sessionId: string | null): string {
   const config = readConfig(cwd)
+  if (sessionId && sessionPending(cwd, sessionId))
+    return '【FlowNeo】会话停写待核实，用户请在独立终端执行 task reconcile-stop --session ' + sessionId
   const slug = sessionId ? readBinding(cwd, sessionId) : null
   if (slug && (read(cwd, taskRoot(slug) + '/workflow.json') !== undefined || managedTraces(cwd, taskRoot(slug)))) {
     return taskLock(cwd, slug, () => {
@@ -127,6 +135,8 @@ export function buildTurnReminder(cwd: string, sessionId: string | null): string
         [...view.blockers, ...view.boundaryBlockers].join(',') +
         ' · 写前覆盖 ' +
         view.guardCoverage +
+        ' · 输入 ' +
+        view.inputCoverage +
         (w.state === 'exploring' && config.stages.multiAgentDiscussion
           ? ' · 调用一次 flowneo-multi-agent-discussion'
           : '')

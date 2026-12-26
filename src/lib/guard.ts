@@ -2,37 +2,39 @@ import { version } from '../../package.json'
 import { join } from 'node:path'
 import { existsSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
-import { register, locate, receive, unassigned, alreadyUnassigned } from './observations.ts'
+import {
+  register,
+  locate,
+  receive,
+  unassigned,
+  alreadyUnassigned,
+  requireResultFree,
+  resultPaths,
+} from './observations.ts'
 export type { Observation } from './observations.ts'
 import { contains, files, overlaps, projectPath } from './design.ts'
-import { claims, stopping } from './claims.ts'
+import { claims, stopping, sessionPending } from './claims.ts'
 import { refresh, writable } from './engine.ts'
 import { readBinding, touchBinding } from './tasks.ts'
 import { done, requireFlow, stageOf, type Workflow } from './workflow.ts'
-import {
-  projectLock,
-  hash,
-  json,
-  load,
-  matches,
-  names,
-  put,
-  read,
-  save,
-  taskLock,
-  taskRoot,
-} from './workflow-store.ts'
+import { projectLock, hash, json, load, matches, names, put, read, save, taskLock, taskRoot } from './workflow-store.ts'
 import { checkedConfig } from './config.ts'
 
 export interface ToolInput {
   tool_name?: string
-  tool_input?: { command?: string; file_path?: string; filePath?: string; patch?: string; notebook_path?: string }
+  tool_input?: {
+    command?: string
+    file_path?: string
+    filePath?: string
+    patch?: string
+    notebook_path?: string
+  }
   tool_use_id?: string
   tool_response?: unknown
   turn_id?: string
   cwd?: string
 }
-export type Operation = { kind: 'read' | 'write' | 'opaque' | 'unknown'; paths: string[] }
+export type Operation = { kind: 'read' | 'write' | 'opaque' | 'unknown'; paths: string[]; invalid?: string }
 
 const readTools = new Set([
   'Read',
@@ -62,9 +64,7 @@ function safeCommand(command: string) {
       /^(?:task|design|review|archive|doctor)(?: [\p{L}\p{N}_.:/-]+)*$/u.test(rest) &&
       !rest.includes(' --verify-tool ') &&
       !rest.includes(' --repair-summary') &&
-      !/^(?:task (?:start|cancel|resume|reconcile)|design (?:approve|answer|revoke)|archive (?:move|keep))\b/.test(
-        rest,
-      )
+      !/^(?:task (?:start|cancel|resume|reconcile)|design (?:approve|answer|revoke)|archive (?:move|keep))\b/.test(rest)
     )
   }
   return (
@@ -80,23 +80,60 @@ export function classify(cwd: string, input: ToolInput): Operation {
   if (name === 'Bash' || name === 'shell_command') {
     return { kind: safeCommand(args.command ?? '') ? 'read' : 'opaque', paths: [] }
   }
-  const raw: string[] = []
   if (writeTools.has(name)) {
-    const file = args.file_path ?? args.filePath ?? args.notebook_path
-    if (file) raw.push(file)
-  } else if (name === 'apply_patch') {
-    const lines = (args.command ?? args.patch ?? '').replace(/\r\n/g, '\n').trimEnd().split('\n')
-    requireFlow(lines.shift() === '*** Begin Patch' && lines.pop() === '*** End Patch', 'INVALID_PATCH')
-    for (const line of lines) {
-      if (!line.startsWith('***')) continue
-      if (line === '*** End of File') continue
-      const m = line.match(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/)
-      requireFlow(m && m[1] === m[1].trim(), 'INVALID_PATCH')
-      raw.push(m[1])
-    }
+    const paths = ['file_path', 'filePath', 'notebook_path']
+      .filter((k) => Object.hasOwn(args, k))
+      .map((k) => projectPath(cwd, args[k as keyof typeof args]!, true))
+    requireFlow(paths.length && new Set(paths).size === 1, 'INPUT_PATH_CONFLICT 文件目标不一致或缺失')
+    return { kind: 'write', paths: [paths[0]] }
   }
-  if (!raw.length) return { kind: 'unknown', paths: [] }
-  return { kind: 'write', paths: raw.map((path) => projectPath(cwd, path, true)) }
+  if (name !== 'apply_patch') return { kind: 'unknown', paths: [] }
+  const bodies = ['command', 'patch']
+    .filter((k) => Object.hasOwn(args, k))
+    .map((k) => {
+      const value = args[k as keyof typeof args]
+      requireFlow(typeof value === 'string', 'INVALID_PATCH')
+      return value.replace(/\r\n/g, '\n').replace(/\n$/, '')
+    })
+  requireFlow(bodies.length && new Set(bodies).size === 1, 'INVALID_PATCH 补丁正文不一致或缺失')
+  const lines = bodies[0].split('\n')
+  requireFlow(lines.shift() === '*** Begin Patch' && lines.pop() === '*** End Patch', 'INVALID_PATCH')
+  const paths: string[] = []
+  for (const line of lines) {
+    if (!line.startsWith('***') || line === '*** End of File') continue
+    const m = line.match(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/)
+    requireFlow(m && m[1] === m[1].trim(), 'INVALID_PATCH')
+    paths.push(projectPath(cwd, m[1], true))
+  }
+  requireFlow(paths.length, 'INVALID_PATCH 缺少目标')
+  return { kind: 'write', paths }
+}
+
+// 回传正文可能被宿主截断。独立保留可验证目标，不能因此把异常降成普通缺失。
+function callbackOperation(cwd: string, input: ToolInput): Operation {
+  try {
+    const op = classify(cwd, input)
+    if (op.kind !== 'unknown') return op
+    throw Error('UNVERIFIED_TOOL')
+  } catch {
+    const args = input.tool_input ?? {}
+    const paths = new Set<string>()
+    const collect = (path: unknown) => {
+      if (typeof path === 'string')
+        try {
+          paths.add(projectPath(cwd, path, true))
+        } catch {
+          /* 无法核实的路径不读取。 */
+        }
+    }
+    if (input.tool_name === 'apply_patch') {
+      for (const text of [args.command, args.patch])
+        if (typeof text === 'string')
+          for (const match of text.matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gm))
+            collect(match[1])
+    } else [args.file_path, args.filePath, args.notebook_path].forEach(collect)
+    return { kind: 'write', paths: [...paths], invalid: 'INVALID_CALLBACK_INPUT' }
+  }
 }
 export function guardPath(sid: string) {
   return '.flow-neo/runtime/guard-' + hash(sid) + '.json'
@@ -120,8 +157,7 @@ function guardInfo(cwd: string, sid: string): GuardInfo | undefined {
 export function observeHost(cwd: string, sid: string, entry: string) {
   const old = guardInfo(cwd, sid)
   const conflict =
-    !!old &&
-    (old.entry !== entry || old.protocol !== 1 || old.conflict || (!!old.version && old.version !== version))
+    !!old && (old.entry !== entry || old.protocol !== 1 || old.conflict || (!!old.version && old.version !== version))
   if (old?.reset && !old.reset.entries.includes(entry)) old.reset.entries.push(entry)
   put(
     cwd,
@@ -213,6 +249,7 @@ function check(cwd: string, w: Workflow, sid: string, op: Operation, tool: strin
   const draft = !['pending', 'approved'].includes(w.state)
   if (op.kind === 'write' && op.paths.every((p) => p === artifact) && draft) return
   writable(cwd, w)
+  requireResultFree(cwd, op.kind === 'write' ? op.paths : w.design!.scope)
   requireFlow(op.kind !== 'unknown', 'UNVERIFIED_TOOL ' + tool)
   if (w.policy.guard === 'required') {
     const detail = JSON.parse(read(cwd, guardPath(sid)) ?? '{}')
@@ -228,6 +265,8 @@ function check(cwd: string, w: Workflow, sid: string, op: Operation, tool: strin
   )
 }
 function unbound(cwd: string, sid: string | null, op: Operation) {
+  requireFlow(!sessionPending(cwd, sid), 'STOP_PENDING 核对会话停写')
+  requireResultFree(cwd, op.paths, op.kind !== 'write')
   for (const slug of names(cwd, '.flow-neo/tasks')) {
     let w
     try {
@@ -275,7 +314,11 @@ export function preTool(cwd: string, sid: string | null, input: ToolInput, entry
         put(
           cwd,
           path,
-          json({ ...JSON.parse(read(cwd, path) ?? '{}'), lastDeniedProbe: input.tool_name, probeTime: Date.now() }),
+          json({
+            ...JSON.parse(read(cwd, path) ?? '{}'),
+            lastDeniedProbe: input.tool_name,
+            probeTime: Date.now(),
+          }),
         ),
       )
       return 'FLOWNEO_PROBE 已拒绝探测写入'
@@ -315,36 +358,66 @@ export function preTool(cwd: string, sid: string | null, input: ToolInput, entry
 }
 
 export function postTool(cwd: string, sid: string | null, input: ToolInput) {
-  if (!sid || !existsSync(join(cwd, '.flow-neo'))) return
-  const op = classify(cwd, input)
-  if (op.kind === 'read') return
+  if (!existsSync(join(cwd, '.flow-neo'))) return
+  if (!sid) {
+    const op = callbackOperation(cwd, input)
+    if (op.kind === 'write' && names(cwd, '.flow-neo/tasks').length && resultPaths(cwd, input, op).length) {
+      projectLock(cwd, () => unassigned(cwd, '', input, op))
+      return 'FlowNeo 回调缺少可信会话，已单独记录。使用 doctor 核对。'
+    }
+    return
+  }
   return projectLock(cwd, () => {
     const id = hash(input.tool_use_id || randomUUID())
+    const orphan = input.tool_use_id && alreadyUnassigned(cwd, sid, id)
+    let found: ReturnType<typeof locate>
+    try {
+      found = !orphan && input.tool_use_id ? locate(cwd, sid, id) : undefined
+    } catch (e) {
+      const op = callbackOperation(cwd, input)
+      if (op.kind === 'write') unassigned(cwd, sid, input, op)
+      throw e
+    }
+    const op = callbackOperation(cwd, input)
+    if (op.kind === 'read' && !found) return
     // 首次没有归属的调用不能因为当前绑定变化而获得新的归属。
-    if (input.tool_use_id && alreadyUnassigned(cwd, sid, id)) {
+    if (orphan) {
       unassigned(cwd, sid, input, op)
       return
     }
-    const found = input.tool_use_id ? locate(cwd, sid, id) : undefined
-    const slug = found?.owner.slug ?? readBinding(cwd, sid)
+    let slug: string | null | undefined = found?.owner.slug
+    if (!slug)
+      try {
+        slug = readBinding(cwd, sid)
+      } catch {
+        slug = null
+      }
     if (!slug) {
       if (op.kind === 'write' && names(cwd, '.flow-neo/tasks').length) unassigned(cwd, sid, input, op)
       return
     }
     const root = found?.root ?? taskRoot(slug)
-    if (read(cwd, root + '/workflow.json') === undefined) return
-    return taskLock(cwd, slug, () => {
-      const w = load(cwd, slug, root)
-      if (root === taskRoot(slug)) touchBinding(cwd, w, sid)
+    const target = slug
+    if (read(cwd, root + '/workflow.json') === undefined) {
+      if (op.kind === 'write') unassigned(cwd, sid, input, op)
+      return
+    }
+    return taskLock(cwd, target, () => {
+      const w = load(cwd, target, root)
+      if (root === taskRoot(target)) touchBinding(cwd, w, sid)
       if (found) requireFlow(found.owner.taskId === w.taskId, 'RECOVERY_REQUIRED 原任务不存在')
       if (!found) {
-        const current = taskRoot(slug) + '/' + files[stageOf(w) - 1]
-        if (op.paths.length && op.paths.every((p) => p === current) && !['pending', 'approved'].includes(w.state))
+        const current = taskRoot(target) + '/' + files[stageOf(w) - 1]
+        const paths = resultPaths(cwd, input, op)
+        if (
+          !op.invalid &&
+          paths.length &&
+          paths.every((p) => p === current) &&
+          !['pending', 'approved'].includes(w.state)
+        )
           return
-        if (!overlaps(w.design?.scope ?? [], op.paths) || !matches(cwd, w, sid) || done(w)) {
-          unassigned(cwd, sid, input, op)
-          return 'FlowNeo 缺少唯一归属，已单独记录。'
-        }
+        unassigned(cwd, sid, input, op)
+        return 'FlowNeo 缺少唯一归属，已单独记录。受影响路径暂停，使用 doctor 核对。'
       }
       const before = hash(w)
       const result = receive(cwd, root, w, sid, input, op, id)

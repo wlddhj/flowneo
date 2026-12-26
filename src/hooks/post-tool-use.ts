@@ -31,6 +31,7 @@ try {
 }
 
 const filePath = input.tool_input?.file_path ?? input.tool_input?.filePath ?? ''
+if (typeof filePath !== 'string') process.exit(0)
 const fileName = basename(filePath)
 
 // 仅校验 .flow-neo 下的 FlowNeo 工件（01~05），其余文件不拦截

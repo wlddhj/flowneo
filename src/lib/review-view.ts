@@ -7,10 +7,7 @@ import { requireFlow } from './workflow.ts'
 export function reviewView(cwd: string, slug: string, session: string | null, flags: Map<string, string>) {
   const w = load(cwd, slug)
   requireFlow(session && matches(cwd, w, session), 'BINDING_CONFLICT')
-  requireFlow(
-    ['reviewing', 'delivering'].includes(w.state) && w.execution && w.design,
-    'INVALID_TRANSITION 尚未送审',
-  )
+  requireFlow(['reviewing', 'delivering'].includes(w.state) && w.execution && w.design, 'INVALID_TRANSITION 尚未送审')
   const runId = w.execution.runId
   requireFlow(!flags.has('--run-id') || flags.get('--run-id') === runId, 'STALE_REQUEST 批次已变化')
   requireFlow(!drift(cwd, w), 'STALE_REQUEST 设计已改变')
@@ -24,14 +21,23 @@ export function reviewView(cwd: string, slug: string, session: string | null, fl
   const current = tree(cwd, w.design.scope)
   const matchesSubmission = w.checks.tree === hash(current)
   requireFlow(
-    (matchesSubmission && !w.checks.reviewChanged) === state.matchesSubmission,
+    hash(current) === state.observedTree && (matchesSubmission && !w.checks.reviewChanged) === state.matchesSubmission,
     'STALE_REQUEST 请重新核验现场',
   )
   if (matchesSubmission && !w.checks.reviewChanged) verifyProofs(cwd, w, current)
   const changes = changeSet(cwd, w, current)
   const since = before && differences(before, current)
   const paths = [...new Set([...Object.values(changes).flat(), ...Object.values(since ?? {}).flat()])].sort()
-  const digest = hash([w.taskId, w.seq, runId, current, paths, state.pendingEvidence, state.blockers])
+  const digest = hash([
+    w.taskId,
+    w.seq,
+    runId,
+    current,
+    paths,
+    state.pendingEvidence,
+    state.resultHolds,
+    state.blockers,
+  ])
   const cursor = flags.get('--cursor') ?? '0-' + digest
   const [index, id, ...extra] = cursor.split('-')
   const start = Number(index)
@@ -48,10 +54,7 @@ export function reviewView(cwd: string, slug: string, session: string | null, fl
   const page = (obj: Record<string, string[]>) =>
     Object.fromEntries(Object.entries(obj).map(([k, v]) => [k, v.filter((p) => set.has(p))]))
   const after = load(cwd, slug)
-  requireFlow(
-    hash(after) === hash(w) && matches(cwd, after, session) && !drift(cwd, after),
-    'STALE_REQUEST 任务已改变',
-  )
+  requireFlow(hash(after) === hash(w) && matches(cwd, after, session) && !drift(cwd, after), 'STALE_REQUEST 任务已改变')
   const truncated = start + limit < paths.length
   return {
     slug,
@@ -67,9 +70,22 @@ export function reviewView(cwd: string, slug: string, session: string | null, fl
     total: paths.length,
     truncated,
     nextCursor: truncated ? start + limit + '-' + digest : undefined,
-    files: [...set].map((path) => ({ path, current: current[path] ?? null, submitted: before?.[path] ?? null })),
-    evidence: { submission: w.checks[3], review: w.checks[4], tree: w.checks.tree, currentTree: hash(current) },
+    files: [...set].map((path) => ({
+      path,
+      current: current[path] ?? null,
+      submitted: before?.[path] ?? null,
+    })),
+    evidence: {
+      submission: w.checks[3],
+      review: w.checks[4],
+      tree: w.checks.tree,
+      currentTree: hash(current),
+    },
     pendingCount: state.pendingEvidence.length,
+    pendingCallCount: state.pendingCalls.length,
+    resultHolds: state.resultHolds,
+    verificationScope: state.verificationScope,
+    modeChecked: state.modeChecked,
     blockers: state.blockers,
     occupation: state.occupation && {
       ...state.occupation,

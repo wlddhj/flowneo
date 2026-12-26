@@ -15,7 +15,9 @@ const shell = (command: string) => ({ tool_name: 'Bash', tool_input: { command }
 const patch = (...paths: string[]) => ({
   tool_name: 'apply_patch',
   tool_use_id: 'patch',
-  tool_input: { command: '*** Begin Patch\n' + paths.map((p) => '*** ' + p).join('\n') + '\n*** End Patch\n' },
+  tool_input: {
+    command: '*** Begin Patch\n' + paths.map((p) => '*** ' + p).join('\n') + '\n*** End Patch\n',
+  },
 })
 
 it('按阶段保护工件，冻结正文，无编号和跨会话不得使用待确认范围', () => {
@@ -65,8 +67,8 @@ it('未收到对应写前检查的成功写入暂停，保留用户文件', () =
   const f = fixture()
   f.pending()
   expect(postTool(f.cwd, 's1', write())).toContain('暂停')
-  expect(f.current().holds).toContain('unverified-write')
-  expect(() => f.step('approve-start', { recommend: true })).toThrow('INVALID_TRANSITION')
+  expect(f.current().holds).toEqual([])
+  expect(() => f.step('approve-start', { recommend: true })).toThrow('UNASSIGNED_RESULT')
 })
 it('required 要求探测且只授权同工具，双入口拒绝', () => {
   const f = fixture({ config: { workflow: { guard: 'required' } } })
@@ -116,10 +118,7 @@ it('带中文和空格的任务创建命令不会被误判为业务写入，部�
 
 it.each([
   ['Exit code: 0\nWall time: 0.1 seconds\nOutput:\nSuccess. Updated the following files:\nA test.js\n', 'success'],
-  [
-    'Exit code: 0\nWall time: 0.1 seconds\nOutput:\nSuccess. Updated the following files:\nA different.js\n',
-    'unknown',
-  ],
+  ['Exit code: 0\nWall time: 0.1 seconds\nOutput:\nSuccess. Updated the following files:\nA different.js\n', 'unknown'],
   ['Exit code: 1\nOutput:\nerror', 'failure'],
   ['Exit code: 0', 'unknown'],
   ['Success. Updated the following files:\nA test.js', 'unknown'],

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { requireSettled } from './observations.ts'
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
-import { checkUser, code, validDecision } from './approval.ts'
+import { checkUser, currentRequest, validDecision } from './approval.ts'
 import { drift, verifyProofs } from './design.ts'
 import type { Command } from './engine.ts'
 import { record, requireFlow, type Workflow } from './workflow.ts'
@@ -109,7 +109,7 @@ export function archive(cwd: string, slug: string, c?: Command, interrupt?: () =
       if (w.policy.archiveStrategy !== 'auto') {
         checkUser(w, c.evidence)
         requireFlow(
-          c.request === code(w) && (matches(cwd, w, c.session) || c.evidence.source === 'local_interactive'),
+          currentRequest(w, c) && (matches(cwd, w, c.session) || c.evidence.source === 'local_interactive'),
           'STALE_REQUEST',
         )
       }
@@ -118,9 +118,7 @@ export function archive(cwd: string, slug: string, c?: Command, interrupt?: () =
       verifyProofs(cwd, w)
       const date = new Date()
       const base =
-        new Date(+date - date.getTimezoneOffset() * 60000).toISOString().slice(0, 10).replaceAll('-', '') +
-        '-' +
-        slug
+        new Date(+date - date.getTimezoneOffset() * 60000).toISOString().slice(0, 10).replaceAll('-', '') + '-' + slug
       const used = names(cwd, '.flow-neo/history')
       let target = base
       for (let i = 2; used.includes(target); i++) target = base + '-' + i
@@ -128,7 +126,12 @@ export function archive(cwd: string, slug: string, c?: Command, interrupt?: () =
       put(cwd, journal, json({ ...w.archive, taskId: w.taskId }))
       record(
         w,
-        { actionId: c.actionId, fingerprint: hash(c), cliFingerprint: c.cliFingerprint, inputSeq: c.expected },
+        {
+          actionId: c.actionId,
+          fingerprint: hash(c),
+          cliFingerprint: c.cliFingerprint,
+          inputSeq: c.expected,
+        },
         'move',
         'archiving',
         w.policy.archiveStrategy,

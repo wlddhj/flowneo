@@ -1,3 +1,6 @@
+import { stopPreview } from './claims.ts'
+import { resultHolds } from './observations.ts'
+import { inputCoverage } from './input-receipts.ts'
 import { validDecision } from './approval.ts'
 import { drift, revision } from './design.ts'
 import { randomUUID } from 'node:crypto'
@@ -34,15 +37,12 @@ function installation(cwd: string, target: 'claude' | 'codex', issues: string[])
     const hooks = Array.isArray(entries)
       ? entries.flatMap((e) => (Array.isArray(e?.hooks) && (e.matcher ?? '') === def.matcher ? e.hooks : []))
       : []
-    const count = hooks.filter(
-      (h) => h?.type === 'command' && h.command === 'node ' + path && h.async !== true,
-    ).length
+    const count = hooks.filter((h) => h?.type === 'command' && h.command === 'node ' + path && h.async !== true).length
     registrations[name] = count
     if (count !== 1) issues.push(settings + ' ' + name + ' 有效注册数量 ' + count)
     if (manifest && !manifest.files?.[path]) issues.push('清单缺少脚本记录 ' + path)
     if (bytes === undefined) issues.push('缺少脚本 ' + path)
-    else if (manifest?.files?.[path] && digest(bytes) !== manifest.files[path])
-      issues.push('脚本与清单不同 ' + path)
+    else if (manifest?.files?.[path] && digest(bytes) !== manifest.files[path]) issues.push('脚本与清单不同 ' + path)
   }
   return {
     target,
@@ -58,7 +58,7 @@ function taskDetails(cwd: string, slug: string, session: string | null, repair: 
     const w = load(cwd, slug)
     const expected = summary(w)
     const original = read(cwd, root + '/status.md')
-    const valid = original === expected
+    const valid = original === expected || original === summary(w, true)
     let backup: string | undefined
     if (!valid) {
       if (repair && w.design)
@@ -77,9 +77,7 @@ function taskDetails(cwd: string, slug: string, session: string | null, repair: 
       issues.push('BINDING_CONFLICT 请核对绑定并显式交接')
     const current = inspect(cwd, w, session ?? w.ownerSession)
     if (current.pendingEvidence.length)
-      issues.push(
-        'RECONCILE_REQUIRED ' + current.pendingEvidence.length + ' 项待核对，请执行 task reconcile ' + slug,
-      )
+      issues.push('RECONCILE_REQUIRED ' + current.pendingEvidence.length + ' 项待核对，请执行 task reconcile ' + slug)
     for (const b of current.blockers) if (/WORKTREE_UNAVAILABLE|STALE_REQUEST|INVALID_STATE/.test(b)) issues.push(b)
     if (read(cwd, '.flow-neo/runtime/archive-' + slug + '.json') !== undefined)
       issues.push('RECOVERY_REQUIRED 归档事务尚未完成')
@@ -93,13 +91,7 @@ function taskDetails(cwd: string, slug: string, session: string | null, repair: 
   })
 }
 
-export function diagnose(
-  cwd: string,
-  session: string | null,
-  slug?: string,
-  repair = false,
-  revisionNumber?: number,
-) {
+export function diagnose(cwd: string, session: string | null, slug?: string, repair = false, revisionNumber?: number) {
   const issues: string[] = []
   const config = inspectConfig(cwd)
   const installations = []
@@ -201,12 +193,13 @@ export function diagnose(
   for (const archived of pastTasks(cwd)) {
     const dir = '.flow-neo/runtime/exceptions/' + hash(archived.taskId)
     const count = names(cwd, dir).filter((file) => !archived.reconciled?.[file]).length
-    if (count)
-      historyAlerts.push({ taskId: archived.taskId, target: archived.archive?.target, count, records: dir })
+    if (count) historyAlerts.push({ taskId: archived.taskId, target: archived.archive?.target, count, records: dir })
   }
-  if (historyAlerts.length)
-    issues.push('LATE_RESULT 历史任务收到新证据，请查阅 historyAlerts 并另行核对，不改动历史')
-  const exceptions = names(cwd, '.flow-neo/runtime/unassigned').length
+  if (historyAlerts.length) issues.push('LATE_RESULT 历史任务收到新证据，请查阅 historyAlerts 并另行核对，不改动历史')
+  const unresolved = resultHolds(cwd)
+  const exceptions = unresolved.length
+  const sessionStop = session ? stopPreview(cwd, session) : undefined
+  if (sessionStop) issues.push('STOP_PENDING 请在独立终端执行 task reconcile-stop --session ' + session)
   if (exceptions) issues.push('UNASSIGNED_RESULT ' + exceptions + ' 个回调缺少唯一归属')
   return {
     protocol: 1,
@@ -217,6 +210,9 @@ export function diagnose(
     tasks,
     installations,
     historyAlerts,
+    sessionStop,
+    unassigned: unresolved,
+    inputCoverage: inputCoverage(cwd, session),
     history,
     bindingStatus,
     candidates,

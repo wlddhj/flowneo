@@ -122,11 +122,7 @@ it('已取消任务通过独立核对结清，不改写终态', () => {
   preTool(a.cwd, 's1', file)
   a.step('cancel')
   const w = a.current()
-  const c = command(
-    w,
-    { action: 'reconcile', request: code(w), reviewDigest: reconciliation(a.cwd, w).digest },
-    local,
-  )
+  const c = command(w, { action: 'reconcile', request: code(w), reviewDigest: reconciliation(a.cwd, w).digest }, local)
   expect(view(a).executableActions).toContain('reconcile')
   execute(a.cwd, w.slug, c)
   execute(a.cwd, w.slug, c)
@@ -173,7 +169,10 @@ it.each(['仅说明', 'A1 检查\nA1 重复', '参见 A1'])('01 校验 %s', (t) 
 })
 it('先答依赖项不能生效', () => {
   const f = fixture()
-  f.pending({ ...manifest, questions: [manifest.questions[0], { ...manifest.questions[1], depends: ['Q1'] }] })
+  f.pending({
+    ...manifest,
+    questions: [manifest.questions[0], { ...manifest.questions[1], depends: ['Q1'] }],
+  })
   expect(() => f.step('answer', { answers: { Q2: 'A' } })).toThrow(/依赖/)
 })
 it('版本查询区分提交和批准，损坏正文不能用于比较', async () => {
@@ -221,12 +220,15 @@ it.each(['start', 'review', 'delivery', 'rework'])(
           compete(a.cwd, 's2', '开工 ' + code(b.current())),
         ])
         const active = [a, b].filter(
-          (f) =>
-            ['implementing', 'reviewing', 'delivering'].includes(f.current().state) && !f.current().holds.length,
+          (f) => ['implementing', 'reviewing', 'delivering'].includes(f.current().state) && !f.current().holds.length,
         )
         expect(active.length, out.join()).toBe(shared ? 1 : 2)
         const allowedA = !preTool(a.cwd, 's1', file)
-        const allowedB = !preTool(a.cwd, 's2', { ...file, tool_input: { file_path: target }, tool_use_id: 'other' })
+        const allowedB = !preTool(a.cwd, 's2', {
+          ...file,
+          tool_input: { file_path: target },
+          tool_use_id: 'other',
+        })
         expect(allowedA).toBe(active.includes(a) && a.current().state === 'implementing')
         expect(allowedB).toBe(active.includes(b))
         if (shared) expect(allowedA && allowedB).toBe(false)
@@ -244,8 +246,16 @@ it('只读分页拒绝跨任务、旧批次和过期游标，缺少旧明细仅�
     runWorkflow(a.cwd, 'review', ['inspect', 'demo', '--session', 's1', '--limit', '1', ...args])
   const page = (await query()) as { nextCursor: string }
   expect(JSON.stringify(page)).not.toContain('very-private')
-  expect(page).toMatchObject({ matchesSubmission: true, total: 2, truncated: true, files: [{ path: 'src/a' }] })
-  expect(await query('--cursor', page.nextCursor)).toMatchObject({ truncated: false, files: [{ path: 'src/b' }] })
+  expect(page).toMatchObject({
+    matchesSubmission: true,
+    total: 2,
+    truncated: true,
+    files: [{ path: 'src/a' }],
+  })
+  expect(await query('--cursor', page.nextCursor)).toMatchObject({
+    truncated: false,
+    files: [{ path: 'src/b' }],
+  })
   await expect(query('--run-id', 'wrong')).rejects.toThrow(/STALE/)
   await expect(runWorkflow(a.cwd, 'review', ['inspect', 'demo', '--session', 's2'])).rejects.toThrow(/BINDING/)
   put(a.cwd, 'src/b', 'drift')
@@ -346,12 +356,17 @@ it('旧式、损坏、暂停及待办分别筛选，非法参数被拒绝', asyn
   put(f.cwd, '.flow-neo/tasks/bad/workflow.json', '{')
   put(f.cwd, '.flow-neo/tasks/old/status.md', 'task: old\nstage: 2\n')
   const list = (group: string) => runWorkflow(f.cwd, 'task', ['list', '--group', group])
-  for (const [group, slug] of Object.entries({ legacy: 'old', invalid: 'bad', paused: 'demo', awaiting: 'second' }))
+  for (const [group, slug] of Object.entries({
+    legacy: 'old',
+    invalid: 'bad',
+    paused: 'demo',
+    awaiting: 'second',
+  }))
     expect(await list(group)).toMatchObject([{ slug, group }])
   await expect(list('anything')).rejects.toThrow(/INVALID_ARGUMENT/)
-  await expect(
-    runWorkflow(f.cwd, 'review', ['inspect', 'demo', '--session', 's1', '--limit', '10']),
-  ).rejects.toThrow(/INVALID_TRANSITION/)
+  await expect(runWorkflow(f.cwd, 'review', ['inspect', 'demo', '--session', 's1', '--limit', '10'])).rejects.toThrow(
+    /INVALID_TRANSITION/,
+  )
 })
 
 it('免设计转强制设计后旧版仍能核验', () => {
@@ -359,7 +374,10 @@ it('免设计转强制设计后旧版仍能核验', () => {
   f.write(1, doc(1, { ...manifest, questions: [] }))
   f.step('start')
   prompt(f.cwd, '先给我看完整方案，确认后再开发。')
-  expect(revision(f.cwd, f.current(), 1)).toMatchObject({ integrity: 'verified', decisions: { status: 'revoked' } })
+  expect(revision(f.cwd, f.current(), 1)).toMatchObject({
+    integrity: 'verified',
+    decisions: { status: 'revoked' },
+  })
 })
 it('已损坏的送审清单禁止通过，允许退回重测', async () => {
   const f = fixture()
@@ -391,7 +409,8 @@ it('已登记但未完成的停写先阻断，状态损坏时明确告警', () =
   expect(view(f).executableActions).toEqual([])
   expect(preTool(f.cwd, 's1', file)).toContain('PAUSED')
   put(f.cwd, f.root + '/workflow.json', '{')
-  expect(prompt(f.cwd, '停写')).toContain('未能登记')
+  expect(prompt(f.cwd, '停写')).toContain('归属待核实')
+  expect(diagnose(f.cwd, 's1').sessionStop?.invalid).toContain('demo')
 })
 it('有效消息续期，代次不匹配的旧索引只报告不清理', () => {
   const f = fixture()
@@ -454,8 +473,7 @@ it('错误批次和非法页长不能开始审查命令', async () => {
   a.run()
   a.finish()
   const q = (...args: string[]) => runWorkflow(a.cwd, 'review', ['inspect', 'demo', '--session', 's1', ...args])
-  for (const value of ['0', '501', '1e2', '1.5'])
-    await expect(q('--limit', value)).rejects.toThrow(/INVALID_ARGUMENT/)
+  for (const value of ['0', '501', '1e2', '1.5']) await expect(q('--limit', value)).rejects.toThrow(/INVALID_ARGUMENT/)
   await expect(q('--cursor', 'broken')).rejects.toThrow(/STALE_REQUEST/)
   await expect(q('--group', 'active')).rejects.toThrow(/INVALID_ARGUMENT/)
 })
@@ -499,11 +517,7 @@ it('发版复查 取消后核对不能复用主日志中的操作编号', () => 
   a.run()
   preTool(a.cwd, 's1', file)
   const w = a.step('cancel')
-  const c = command(
-    w,
-    { action: 'reconcile', request: code(w), reviewDigest: reconciliation(a.cwd, w).digest },
-    local,
-  )
+  const c = command(w, { action: 'reconcile', request: code(w), reviewDigest: reconciliation(a.cwd, w).digest }, local)
   c.actionId = w.log.at(-1)!.actionId
   expect(() => execute(a.cwd, w.slug, c)).toThrow(/ACTION_CONFLICT/)
   expect(view(a).pendingEvidence).toHaveLength(1)

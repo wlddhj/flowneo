@@ -7,7 +7,7 @@ const config = JSON.parse(readFileSync(resolve(root, '.version-bump.json'), 'utf
 
 function readVersion(file) {
   const content = JSON.parse(readFileSync(resolve(root, file), 'utf8'))
-  return file === '.claude-plugin/marketplace.json' ? content.plugins[0].version : content.version
+  return file === '.claude-plugin/marketplace.json' ? content.plugins?.[0]?.version : content.version
 }
 
 function writeVersion(file, version) {
@@ -33,8 +33,14 @@ if (!target) {
 
 if (target === '--check') {
   const versions = config.files.map((f) => ({ file: f, version: readVersion(f) }))
+  const lock = JSON.parse(readFileSync(resolve(root, 'package-lock.json'), 'utf8'))
+  versions.push({ file: 'package-lock.json#packages[""].version', version: lock.packages?.['']?.version })
   const unique = new Set(versions.map((v) => v.version))
-  if (unique.size > 1) {
+  if (
+    versions.length !== 6 ||
+    unique.size !== 1 ||
+    versions.some((v) => typeof v.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(v.version))
+  ) {
     console.error('版本漂移：')
     for (const v of versions) console.error(`  ${v.file}: ${v.version}`)
     process.exit(1)
@@ -49,4 +55,4 @@ if (!/^\d+\.\d+\.\d+$/.test(target)) {
 }
 
 for (const f of config.files) writeVersion(f, target)
-console.log(`已同步版本到 ${config.files.length} 处 → ${target}`)
+console.log(`已同步 ${config.files.length} 个文件中的版本 → ${target}`)

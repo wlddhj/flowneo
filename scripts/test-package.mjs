@@ -46,7 +46,7 @@ function oldWorkflows(dir, old, version) {
       assert.equal(read(file(base + state.legacy.backup + '/03-task-record.md')), 'legacy')
     }
   }
-  if (!['0.9.0', '0.9.1'].includes(version)) return () => {}
+  if (!['0.9.0', '0.9.1', '0.9.2'].includes(version)) return () => {}
   const sections = (titles) => titles.map((s) => '## ' + s + '\nA1 文件变更检查\n').join('\n')
   const data = (value) => '\n~~~flowneo\n' + JSON.stringify(value) + '\n~~~\n'
   const samples = []
@@ -101,7 +101,7 @@ function oldWorkflows(dir, old, version) {
       put(
         file(base + '05-archive-summary.md'),
         sections(['功能总结', '变更文件清单', '核心实现复盘', '遗留问题与迭代建议', '工件索引']) +
-          (version === '0.9.1' ? data({ runId: state.runId, changed: [name + '.txt'] }) : ''),
+          (version !== '0.9.0' ? data({ runId: state.runId, changed: [name + '.txt'] }) : ''),
       )
       const delivered = call('task', 'finish')
       assert.equal(delivered.state, 'archive_pending')
@@ -121,6 +121,11 @@ function oldWorkflows(dir, old, version) {
     for (const { name, base, raw, plan } of samples) {
       const state = cli('task', 'status', name, '--session', name)
       const after = read(file(base + 'workflow.json'))
+      const previousState = JSON.parse(raw)
+      assert.notEqual(state.requestId, previousState.pause?.id ?? previousState.design?.requestId)
+      assert.equal(state.verificationScope, 'content-only')
+      assert.equal(state.runId, previousState.execution?.runId)
+      assert.deepEqual(state.decision, previousState.decision)
       if (version === '0.9.0' && name === 'paused') {
         // 0.9.0 尚无暂停编号。首次查询补发编号，原有事件和实施依据必须保留。
         const previous = JSON.parse(raw)

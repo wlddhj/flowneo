@@ -2,7 +2,8 @@ import { existsSync, mkdirSync, readdirSync, rmSync, lstatSync, utimesSync, writ
 import { join } from 'node:path'
 import { readProjectFile } from './install-files.ts'
 import { load, matches, projectLock, read, bindingFile } from './workflow-store.ts'
-import { pendingEvidence } from './observations.ts'
+import { stopping } from './claims.ts'
+import { pendingEvidence, resultHolds } from './observations.ts'
 import { stageOf, type Workflow } from './workflow.ts'
 
 export function safeName(s: string): string {
@@ -86,7 +87,7 @@ export function listTasks(cwd: string): TaskSummary[] {
       const current = readProjectFile(cwd, root + 'workflow.json')
       if (current) {
         const w = load(cwd, entry.name)
-        const paused = !!w.holds.length
+        const paused = !!w.holds.length || stopping(cwd, w)
         const group = ['retained', 'cancelled', 'archived'].includes(w.state)
           ? 'closed'
           : paused
@@ -94,7 +95,11 @@ export function listTasks(cwd: string): TaskSummary[] {
             : ['pending', 'approved', 'archive_pending', 'archiving'].includes(w.state)
               ? 'awaiting'
               : 'active'
-        const needsAttention = paused || group === 'awaiting' || !!pendingEvidence(cwd, w).length
+        const needsAttention =
+          paused ||
+          group === 'awaiting' ||
+          !!pendingEvidence(cwd, w).length ||
+          !!resultHolds(cwd, (w.design ?? w.prior)?.scope ?? []).length
         out.push({
           slug: entry.name,
           task: w.task,

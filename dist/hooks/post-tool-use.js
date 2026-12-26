@@ -7,8 +7,8 @@ import { existsSync as existsSync4 } from "node:fs";
 import { randomUUID as randomUUID6 } from "node:crypto";
 
 // src/lib/design.ts
-import { existsSync as existsSync3, realpathSync, renameSync as renameSync3, readdirSync as readdirSync3, lstatSync as lstatSync3, readFileSync as readFileSync2, rmSync as rmSync4 } from "node:fs";
-import { join as join4, relative, resolve as resolve2, sep, isAbsolute } from "node:path";
+import { existsSync as existsSync3, realpathSync, renameSync as renameSync3, readdirSync as readdirSync3, lstatSync as lstatSync3, readFileSync as readFileSync2, rmSync as rmSync5 } from "node:fs";
+import { join as join5, relative, resolve as resolve2, sep, isAbsolute } from "node:path";
 
 // src/lib/install-files.ts
 import { randomUUID, createHash } from "node:crypto";
@@ -131,11 +131,15 @@ function sections(content) {
 
 // src/lib/workflow-store.ts
 import { randomUUID as randomUUID3 } from "node:crypto";
-import { existsSync as existsSync2, mkdirSync as mkdirSync3, readdirSync as readdirSync2, rmSync as rmSync3, writeFileSync as writeFileSync3, renameSync as renameSync2 } from "node:fs";
-import { join as join3, resolve } from "node:path";
+import { existsSync as existsSync2, mkdirSync as mkdirSync3, readdirSync as readdirSync2, rmSync as rmSync4, writeFileSync as writeFileSync3, renameSync as renameSync2 } from "node:fs";
+import { join as join4, resolve } from "node:path";
 
 // src/lib/tasks.ts
-import { existsSync, mkdirSync as mkdirSync2, readdirSync, rmSync as rmSync2, lstatSync as lstatSync2, utimesSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { existsSync, mkdirSync as mkdirSync2, readdirSync, rmSync as rmSync3, lstatSync as lstatSync2, utimesSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { join as join3 } from "node:path";
+
+// src/lib/claims.ts
+import { rmSync as rmSync2 } from "node:fs";
 import { join as join2 } from "node:path";
 
 // src/lib/workflow.ts
@@ -163,6 +167,7 @@ var requestCode = () => randomUUID2().replaceAll("-", "").slice(0, 10).toUpperCa
 var done = (w) => ["cancelled", "archived", "retained", "archive_pending", "archiving"].includes(w.state);
 function record(w, op, event, to, reason = "", evidence) {
   const { state: from, design, execution, decision } = w;
+  delete w.attempt;
   w.state = to;
   w.updated = (/* @__PURE__ */ new Date()).toISOString();
   w.log.push({
@@ -209,6 +214,36 @@ var nextSteps = {
   cancelled: "\u5DF2\u53D6\u6D88\uFF0C\u53EA\u8BFB"
 };
 
+// src/lib/claims.ts
+var stopDir = (w) => ".flow-neo/runtime/stops/" + w.taskId;
+function stops(cwd, w) {
+  return names(cwd, stopDir(w)).filter((f) => f.endsWith(".json"));
+}
+function drainStops(cwd, w) {
+  const paths = [];
+  for (const file of stops(cwd, w)) {
+    const path = stopDir(w) + "/" + file;
+    const raw = read(cwd, path);
+    if (!raw) throw Error("INVALID_STATE \u505C\u5199\u8BB0\u5F55");
+    const item2 = JSON.parse(raw);
+    requireFlow(
+      item2.taskId === w.taskId && item2.projectId === w.projectId && item2.epoch <= w.bindingEpoch && typeof item2.ref === "string" && file === hash(item2.ref) + ".json",
+      "INVALID_STATE \u505C\u5199\u8BB0\u5F55"
+    );
+    if (!done(w) && !w.log.some((e) => e.actionId === item2.ref)) {
+      if (!w.holds.includes("paused")) w.holds.push("paused");
+      record(w, { actionId: item2.ref, fingerprint: "stop" }, "pause", w.state, "\u7528\u6237\u8BF7\u6C42\u505C\u5199", {
+        source: w.context === "simulation" ? "simulation" : "host_input",
+        ref: item2.ref
+      });
+    }
+    paths.push(path);
+  }
+  return () => {
+    for (const path of paths) rmSync2(join2(cwd, path), { force: true });
+  };
+}
+
 // src/lib/tasks.ts
 function safeName(s) {
   if (!s || !/^[\p{L}\p{N}_-][\p{L}\p{N}_.-]{0,159}$/u.test(s) || s.endsWith(".")) throw Error("INVALID_NAME");
@@ -225,11 +260,11 @@ function readBinding(cwd, sessionId) {
   return slug ? safeName(slug) : null;
 }
 function managedTraces(cwd, root) {
-  return ["revisions", "runs", "observations", "legacy"].some((name) => existsSync(join2(cwd, root, name))) || !!readProjectFile(cwd, root.replace(/\/$/, "") + "/status.md")?.toString().includes(" \xB7 seq ");
+  return ["revisions", "runs", "observations", "legacy"].some((name) => existsSync(join3(cwd, root, name))) || !!readProjectFile(cwd, root.replace(/\/$/, "") + "/status.md")?.toString().includes(" \xB7 seq ");
 }
 function touchBinding(cwd, w, sid) {
   if (!sid || !matches(cwd, w, sid)) return;
-  const path = join2(cwd, bindingFile(sid));
+  const path = join3(cwd, bindingFile(sid));
   const stat = lstatSync2(path, { throwIfNoEntry: false });
   if (stat?.isFile() && Date.now() - stat.mtimeMs >= 6e4) utimesSync(path, /* @__PURE__ */ new Date(), /* @__PURE__ */ new Date());
 }
@@ -296,19 +331,19 @@ var json = (x) => JSON.stringify(x, null, 2) + "\n";
 var hash = (x) => digest(JSON.stringify(x));
 function put(cwd, path, data) {
   readProjectFile(cwd, path);
-  replaceFile(join3(cwd, path), Buffer.from(data), 384);
+  replaceFile(join4(cwd, path), Buffer.from(data), 384);
 }
 function read(cwd, path) {
   return readProjectFile(cwd, path)?.toString("utf8");
 }
 function names(cwd, relative2) {
   read(cwd, relative2 + "/.flowneo-check");
-  const path = join3(cwd, relative2);
+  const path = join4(cwd, relative2);
   return existsSync2(path) ? readdirSync2(path).sort() : [];
 }
 function lock(cwd, name, run) {
   const rel = ".flow-neo/runtime/" + name + ".lock";
-  const path = join3(cwd, rel);
+  const path = join4(cwd, rel);
   const body = json({ pid: process.pid, id: randomUUID3() });
   const start = Date.now();
   for (; ; ) {
@@ -331,7 +366,7 @@ function lock(cwd, name, run) {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
       continue;
     }
-    mkdirSync3(join3(cwd, ".flow-neo/runtime"), { recursive: true });
+    mkdirSync3(join4(cwd, ".flow-neo/runtime"), { recursive: true });
     try {
       writeFileSync3(path, body, { flag: "wx", mode: 384 });
       break;
@@ -342,11 +377,12 @@ function lock(cwd, name, run) {
   try {
     return run();
   } finally {
-    if (read(cwd, rel) === body) rmSync3(path);
+    if (read(cwd, rel) === body) rmSync4(path);
   }
 }
 var projectLock = (cwd, run) => lock(cwd, "project", run);
 var taskLock = (cwd, slug, run) => lock(cwd, "task-" + safeName(slug), run);
+var attemptFile = (w) => ".flow-neo/runtime/attempts/" + w.taskId + "/" + w.seq + ".json";
 function projectId(cwd, create = false) {
   const rel = ".flow-neo/runtime/project-id";
   const id = read(cwd, rel);
@@ -379,9 +415,19 @@ function load(cwd, slug, root = taskRoot(slug)) {
     "INVALID_STATE " + slug
   );
   if (w.ownerSession !== null) assertSessionId(w.ownerSession);
+  delete w.attempt;
+  const attempt = read(cwd, attemptFile(w));
+  if (attempt !== void 0) {
+    const item2 = JSON.parse(attempt);
+    requireFlow(
+      /^[0-9A-F]{10}$/.test(item2?.request) && typeof item2.token === "string" && item2.token && typeof item2.ref === "string",
+      "INVALID_STATE \u64CD\u4F5C\u767B\u8BB0"
+    );
+    w.attempt = item2;
+  }
   return w;
 }
-function summary(w) {
+function summary(w, legacy = false) {
   return [
     "task: " + w.task,
     "slug: " + w.slug,
@@ -392,15 +438,16 @@ function summary(w) {
     "\u72B6\u6001 " + w.state + " \xB7 seq " + w.seq + " \xB7 R" + w.revision,
     "\u4E0B\u4E00\u6B65 " + (w.holds.length ? "\u6682\u505C " + w.holds.join(", ") : nextSteps[w.state]),
     "\u8BBE\u8BA1 " + (w.decision?.kind ?? w.policy.designMode) + " \xB7 \u5BA1\u67E5 " + w.policy.reviewMode,
-    ...w.pause ? ["\u6838\u5BF9\u7F16\u53F7 " + w.pause.id] : [],
+    ...legacy && w.pause ? ["\u6838\u5BF9\u7F16\u53F7 " + w.pause.id] : [],
+    ...!legacy && (w.design || w.pause) ? ["\u5F53\u524D\u64CD\u4F5C\u7F16\u53F7\u8BF7\u67E5 task status " + w.slug] : [],
     ...w.design ? [
-      "\u8BF7\u6C42 " + w.design.requestId + " \xB7 \u5F85\u7B54 " + openQuestions(w.design).join(", "),
+      (legacy ? "\u8BF7\u6C42 " + w.design.requestId + " \xB7 " : "") + "\u5F85\u7B54 " + openQuestions(w.design).join(", "),
       "\u5DF2\u9009 " + JSON.stringify(w.design.answers)
     ] : []
   ].join("\n") + "\n";
 }
 function save(cwd, w, root = taskRoot(w.slug)) {
-  put(cwd, root + "/workflow.json", json(w));
+  put(cwd, root + "/workflow.json", json({ ...w, attempt: void 0 }));
   put(cwd, root + "/status.md", summary(w));
 }
 var bindingFile = (s) => {
@@ -437,37 +484,32 @@ function projectPath(cwd, raw, allowTask = false) {
   );
   let path = cwd;
   for (const item2 of rel.split("/")) {
-    path = join4(path, item2);
+    path = join5(path, item2);
     const st = lstatSync3(path, { throwIfNoEntry: false });
     requireFlow(!st || st.isDirectory() || st.isFile() && st.nlink === 1, "OUT_OF_SCOPE \u94FE\u63A5\u6216\u7279\u6B8A\u8DEF\u5F84 " + rel);
   }
   return rel;
 }
-var contains = (scope, path) => scope.some((s) => s.endsWith("/") ? path.startsWith(s) : path === s);
-var overlaps = (a, b) => {
-  const fold = (s) => s.normalize().toLowerCase();
-  return a.some((x) => b.some((y) => contains([fold(x)], fold(y)) || contains([fold(y)], fold(x))));
-};
 function validateScope(cwd, s) {
   requireFlow(
     typeof s === "string" && !isAbsolute(s) && s.replace(/\/$/, "") === projectPath(cwd, s),
     "OUT_OF_SCOPE \u53EA\u63A5\u53D7\u76F8\u5BF9\u6587\u4EF6\u548C\u4EE5 / \u7ED3\u5C3E\u7684\u76EE\u5F55"
   );
-  const st = lstatSync3(join4(cwd, s), { throwIfNoEntry: false });
+  const st = lstatSync3(join5(cwd, s), { throwIfNoEntry: false });
   requireFlow(!st || st.isDirectory() === s.endsWith("/"), "OUT_OF_SCOPE \u6587\u4EF6\u6216\u76EE\u5F55\u4E0D\u5339\u914D");
 }
 function tree(cwd, scope) {
   const out = /* @__PURE__ */ Object.create(null);
   function collect(s) {
     validateScope(cwd, s);
-    if (!existsSync3(join4(cwd, s))) return;
+    if (!existsSync3(join5(cwd, s))) return;
     if (s.endsWith("/")) {
-      for (const f of readdirSync3(join4(cwd, s), { withFileTypes: true }).sort(
+      for (const f of readdirSync3(join5(cwd, s), { withFileTypes: true }).sort(
         (a, b) => a.name.localeCompare(b.name)
       )) {
         collect(s + f.name + (f.isDirectory() ? "/" : ""));
       }
-    } else out[s] = digest(readFileSync2(join4(cwd, s)));
+    } else out[s] = digest(readFileSync2(join5(cwd, s)));
   }
   for (const s of scope) collect(s);
   return out;
@@ -631,9 +673,10 @@ function classifyResult(cwd, input2, op) {
   } else if (op.kind === "write" && res && typeof res === "object") {
     if ("filePath" in res) raw.push(res.filePath);
     if ("file_path" in res) raw.push(res.file_path);
+    if ("notebook_path" in res) raw.push(res.notebook_path);
   }
   const reported = [];
-  let conflictPath = false;
+  let conflictPath = !!op.invalid;
   for (const value of raw) {
     try {
       if (typeof value !== "string") throw Error("INVALID_PATH");
@@ -643,16 +686,21 @@ function classifyResult(cwd, input2, op) {
     }
   }
   if (patchList) {
-    if (originalOutcome === "failure" || hash([...reported].sort()) !== hash([...op.paths].sort()))
-      conflictPath = true;
+    if (originalOutcome === "failure" || hash([...reported].sort()) !== hash([...op.paths].sort())) conflictPath = true;
   } else if (reported.some((path) => !op.paths.includes(path))) conflictPath = true;
+  if (res && typeof res === "object" && op.kind === "write") {
+    const detail = res;
+    const positive = detail.success === true || detail.is_error === false || detail.exit_code === 0;
+    if (positive && originalOutcome === "failure") conflictPath = true;
+  }
   const outcome = conflictPath ? "unknown" : originalOutcome;
   const result = hash([
     input2.tool_name,
     op.kind,
     op.paths,
     outcome,
-    ...conflictPath ? [reported, raw.length, originalOutcome] : []
+    ...conflictPath ? [reported, raw.length, originalOutcome] : [],
+    ...op.invalid ? [op.invalid] : []
   ]);
   return { outcome, originalOutcome, result, reported, conflictPath };
 }
@@ -662,6 +710,9 @@ function anomaly(cwd, taskId, id, o, reason) {
   if (read(cwd, path) !== void 0) return false;
   put(cwd, path, json(body));
   return true;
+}
+function resultPaths(cwd, input2, op) {
+  return [.../* @__PURE__ */ new Set([...op.paths, ...classifyResult(cwd, input2, op).reported])];
 }
 function unassigned(cwd, sid, input2, op) {
   const id = hash(input2.tool_use_id || randomUUID4());
@@ -710,6 +761,7 @@ function receive(cwd, root, w, sid, input2, op, id) {
     if (reported.length === 1) o.reportedPath = reported[0];
     o.paths = [.../* @__PURE__ */ new Set([...o.paths, ...reported])];
   }
+  if (op.invalid) o.reason = op.invalid;
   if (pre) {
     o.revision = pre.revision;
     o.requestId = pre.requestId;
@@ -785,43 +837,15 @@ function pendingEvidence(cwd, w) {
   }
   for (const file of names(cwd, exceptions(w.taskId))) {
     const o = item(cwd, exceptions(w.taskId) + "/" + file);
-    if (o) add(file, o.reason ?? "CONFLICTING_RESULT", o.paths, o, o);
+    if (o) {
+      const count = list.length;
+      add(file, o.reason ?? "CONFLICTING_RESULT", o.paths, o, o);
+      if (list.length > count) list[count].callId = o.id;
+    }
   }
   const gap = legacyIssue(w);
   if (gap) add("legacy", gap, [], gap);
   return list;
-}
-
-// src/lib/claims.ts
-import { rmSync as rmSync5 } from "node:fs";
-import { join as join5 } from "node:path";
-var stopDir = (w) => ".flow-neo/runtime/stops/" + w.taskId;
-function stops(cwd, w) {
-  return names(cwd, stopDir(w)).filter((f) => f.endsWith(".json"));
-}
-function drainStops(cwd, w) {
-  const paths = [];
-  for (const file of stops(cwd, w)) {
-    const path = stopDir(w) + "/" + file;
-    const raw = read(cwd, path);
-    if (!raw) throw Error("INVALID_STATE \u505C\u5199\u8BB0\u5F55");
-    const item2 = JSON.parse(raw);
-    requireFlow(
-      item2.taskId === w.taskId && item2.projectId === w.projectId && item2.epoch <= w.bindingEpoch && typeof item2.ref === "string" && file === hash(item2.ref) + ".json",
-      "INVALID_STATE \u505C\u5199\u8BB0\u5F55"
-    );
-    if (!done(w) && !w.log.some((e) => e.actionId === item2.ref)) {
-      if (!w.holds.length) w.holds.push("paused");
-      record(w, { actionId: item2.ref, fingerprint: "stop" }, "pause", w.state, "\u7528\u6237\u8BF7\u6C42\u505C\u5199", {
-        source: w.context === "simulation" ? "simulation" : "host_input",
-        ref: item2.ref
-      });
-    }
-    paths.push(path);
-  }
-  return () => {
-    for (const path of paths) rmSync5(join5(cwd, path), { force: true });
-  };
 }
 
 // src/lib/engine.ts
@@ -954,9 +978,7 @@ function safeCommand(command) {
   );
   if (cli) {
     const rest = command.slice(cli.length).replace(/^task new (?:"[\p{L}\p{N} _./:-]+"|'[\p{L}\p{N} _./:-]+')(?= |$)/u, "task new NAME");
-    return /^(?:task|design|review|archive|doctor)(?: [\p{L}\p{N}_.:/-]+)*$/u.test(rest) && !rest.includes(" --verify-tool ") && !rest.includes(" --repair-summary") && !/^(?:task (?:start|cancel|resume|reconcile)|design (?:approve|answer|revoke)|archive (?:move|keep))\b/.test(
-      rest
-    );
+    return /^(?:task|design|review|archive|doctor)(?: [\p{L}\p{N}_.:/-]+)*$/u.test(rest) && !rest.includes(" --verify-tool ") && !rest.includes(" --repair-summary") && !/^(?:task (?:start|cancel|resume|reconcile)|design (?:approve|answer|revoke)|archive (?:move|keep))\b/.test(rest);
   }
   return /^(?:pwd|ls|cat|head|tail|wc|grep|rg)(?: [\p{L}\p{N}_.:/-]+)*$/u.test(command) && !command.includes("--pre") && !command.includes("--hostname-bin");
 }
@@ -967,54 +989,109 @@ function classify(cwd, input2) {
   if (name === "Bash" || name === "shell_command") {
     return { kind: safeCommand(args.command ?? "") ? "read" : "opaque", paths: [] };
   }
-  const raw = [];
   if (writeTools.has(name)) {
-    const file = args.file_path ?? args.filePath ?? args.notebook_path;
-    if (file) raw.push(file);
-  } else if (name === "apply_patch") {
-    const lines = (args.command ?? args.patch ?? "").replace(/\r\n/g, "\n").trimEnd().split("\n");
-    requireFlow(lines.shift() === "*** Begin Patch" && lines.pop() === "*** End Patch", "INVALID_PATCH");
-    for (const line of lines) {
-      if (!line.startsWith("***")) continue;
-      if (line === "*** End of File") continue;
-      const m = line.match(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/);
-      requireFlow(m && m[1] === m[1].trim(), "INVALID_PATCH");
-      raw.push(m[1]);
-    }
+    const paths2 = ["file_path", "filePath", "notebook_path"].filter((k) => Object.hasOwn(args, k)).map((k) => projectPath(cwd, args[k], true));
+    requireFlow(paths2.length && new Set(paths2).size === 1, "INPUT_PATH_CONFLICT \u6587\u4EF6\u76EE\u6807\u4E0D\u4E00\u81F4\u6216\u7F3A\u5931");
+    return { kind: "write", paths: [paths2[0]] };
   }
-  if (!raw.length) return { kind: "unknown", paths: [] };
-  return { kind: "write", paths: raw.map((path) => projectPath(cwd, path, true)) };
+  if (name !== "apply_patch") return { kind: "unknown", paths: [] };
+  const bodies = ["command", "patch"].filter((k) => Object.hasOwn(args, k)).map((k) => {
+    const value = args[k];
+    requireFlow(typeof value === "string", "INVALID_PATCH");
+    return value.replace(/\r\n/g, "\n").replace(/\n$/, "");
+  });
+  requireFlow(bodies.length && new Set(bodies).size === 1, "INVALID_PATCH \u8865\u4E01\u6B63\u6587\u4E0D\u4E00\u81F4\u6216\u7F3A\u5931");
+  const lines = bodies[0].split("\n");
+  requireFlow(lines.shift() === "*** Begin Patch" && lines.pop() === "*** End Patch", "INVALID_PATCH");
+  const paths = [];
+  for (const line of lines) {
+    if (!line.startsWith("***") || line === "*** End of File") continue;
+    const m = line.match(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/);
+    requireFlow(m && m[1] === m[1].trim(), "INVALID_PATCH");
+    paths.push(projectPath(cwd, m[1], true));
+  }
+  requireFlow(paths.length, "INVALID_PATCH \u7F3A\u5C11\u76EE\u6807");
+  return { kind: "write", paths };
+}
+function callbackOperation(cwd, input2) {
+  try {
+    const op = classify(cwd, input2);
+    if (op.kind !== "unknown") return op;
+    throw Error("UNVERIFIED_TOOL");
+  } catch {
+    const args = input2.tool_input ?? {};
+    const paths = /* @__PURE__ */ new Set();
+    const collect = (path) => {
+      if (typeof path === "string")
+        try {
+          paths.add(projectPath(cwd, path, true));
+        } catch {
+        }
+    };
+    if (input2.tool_name === "apply_patch") {
+      for (const text of [args.command, args.patch])
+        if (typeof text === "string")
+          for (const match of text.matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gm))
+            collect(match[1]);
+    } else [args.file_path, args.filePath, args.notebook_path].forEach(collect);
+    return { kind: "write", paths: [...paths], invalid: "INVALID_CALLBACK_INPUT" };
+  }
 }
 function postTool(cwd, sid, input2) {
-  if (!sid || !existsSync4(join6(cwd, ".flow-neo"))) return;
-  const op = classify(cwd, input2);
-  if (op.kind === "read") return;
+  if (!existsSync4(join6(cwd, ".flow-neo"))) return;
+  if (!sid) {
+    const op = callbackOperation(cwd, input2);
+    if (op.kind === "write" && names(cwd, ".flow-neo/tasks").length && resultPaths(cwd, input2, op).length) {
+      projectLock(cwd, () => unassigned(cwd, "", input2, op));
+      return "FlowNeo \u56DE\u8C03\u7F3A\u5C11\u53EF\u4FE1\u4F1A\u8BDD\uFF0C\u5DF2\u5355\u72EC\u8BB0\u5F55\u3002\u4F7F\u7528 doctor \u6838\u5BF9\u3002";
+    }
+    return;
+  }
   return projectLock(cwd, () => {
     const id = hash(input2.tool_use_id || randomUUID6());
-    if (input2.tool_use_id && alreadyUnassigned(cwd, sid, id)) {
+    const orphan = input2.tool_use_id && alreadyUnassigned(cwd, sid, id);
+    let found;
+    try {
+      found = !orphan && input2.tool_use_id ? locate(cwd, sid, id) : void 0;
+    } catch (e) {
+      const op2 = callbackOperation(cwd, input2);
+      if (op2.kind === "write") unassigned(cwd, sid, input2, op2);
+      throw e;
+    }
+    const op = callbackOperation(cwd, input2);
+    if (op.kind === "read" && !found) return;
+    if (orphan) {
       unassigned(cwd, sid, input2, op);
       return;
     }
-    const found = input2.tool_use_id ? locate(cwd, sid, id) : void 0;
-    const slug = found?.owner.slug ?? readBinding(cwd, sid);
+    let slug = found?.owner.slug;
+    if (!slug)
+      try {
+        slug = readBinding(cwd, sid);
+      } catch {
+        slug = null;
+      }
     if (!slug) {
       if (op.kind === "write" && names(cwd, ".flow-neo/tasks").length) unassigned(cwd, sid, input2, op);
       return;
     }
     const root = found?.root ?? taskRoot(slug);
-    if (read(cwd, root + "/workflow.json") === void 0) return;
-    return taskLock(cwd, slug, () => {
-      const w = load(cwd, slug, root);
-      if (root === taskRoot(slug)) touchBinding(cwd, w, sid);
+    const target = slug;
+    if (read(cwd, root + "/workflow.json") === void 0) {
+      if (op.kind === "write") unassigned(cwd, sid, input2, op);
+      return;
+    }
+    return taskLock(cwd, target, () => {
+      const w = load(cwd, target, root);
+      if (root === taskRoot(target)) touchBinding(cwd, w, sid);
       if (found) requireFlow(found.owner.taskId === w.taskId, "RECOVERY_REQUIRED \u539F\u4EFB\u52A1\u4E0D\u5B58\u5728");
       if (!found) {
-        const current = taskRoot(slug) + "/" + files[stageOf(w) - 1];
-        if (op.paths.length && op.paths.every((p) => p === current) && !["pending", "approved"].includes(w.state))
+        const current = taskRoot(target) + "/" + files[stageOf(w) - 1];
+        const paths = resultPaths(cwd, input2, op);
+        if (!op.invalid && paths.length && paths.every((p) => p === current) && !["pending", "approved"].includes(w.state))
           return;
-        if (!overlaps(w.design?.scope ?? [], op.paths) || !matches(cwd, w, sid) || done(w)) {
-          unassigned(cwd, sid, input2, op);
-          return "FlowNeo \u7F3A\u5C11\u552F\u4E00\u5F52\u5C5E\uFF0C\u5DF2\u5355\u72EC\u8BB0\u5F55\u3002";
-        }
+        unassigned(cwd, sid, input2, op);
+        return "FlowNeo \u7F3A\u5C11\u552F\u4E00\u5F52\u5C5E\uFF0C\u5DF2\u5355\u72EC\u8BB0\u5F55\u3002\u53D7\u5F71\u54CD\u8DEF\u5F84\u6682\u505C\uFF0C\u4F7F\u7528 doctor \u6838\u5BF9\u3002";
       }
       const before = hash(w);
       const result = receive(cwd, root, w, sid, input2, op, id);
@@ -1049,6 +1126,7 @@ try {
   process.exit(0);
 }
 var filePath = input.tool_input?.file_path ?? input.tool_input?.filePath ?? "";
+if (typeof filePath !== "string") process.exit(0);
 var fileName = basename(filePath);
 if (!filePath.includes(".flow-neo") || !(fileName in ARTIFACT_SCHEMAS)) process.exit(0);
 if (!existsSync5(filePath)) process.exit(0);

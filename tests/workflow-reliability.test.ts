@@ -8,6 +8,7 @@ import { preTool, postTool, resetProbe, verifyGuard } from '../src/lib/guard.ts'
 import { put, read, save, hash, create } from '../src/lib/workflow-store.ts'
 import { code } from '../src/lib/approval.ts'
 import { command, execute, inspect, refresh, reconciliation } from '../src/lib/engine.ts'
+import { resultHolds, reconcileResult, resultPreview } from '../src/lib/observations.ts'
 import { auditWorkflow } from '../benchmarks/src/workflow.ts'
 
 function run(cwd: string, args: string[], input?: { prompt: string; turn_id: string }) {
@@ -45,17 +46,15 @@ it.each([
   expect(pre(f.cwd)).toContain('PAUSED')
   expect(f.current().holds).not.toHaveLength(0)
 })
-it.each([
-  '暂停功能的界面是怎么设计的？',
-  '“请暂停开发”是什么意思？',
-  '暂停开发后如何恢复',
-  '如果暂停开发，如何恢复？',
-])('讨论不改变授权 %s', (text) => {
-  const f = fixture()
-  f.run()
-  prompt(f.cwd, text)
-  expect(f.current().holds).toEqual([])
-})
+it.each(['暂停功能的界面是怎么设计的？', '“请暂停开发”是什么意思？', '暂停开发后如何恢复', '如果暂停开发，如何恢复？'])(
+  '讨论不改变授权 %s',
+  (text) => {
+    const f = fixture()
+    f.run()
+    prompt(f.cwd, text)
+    expect(f.current().holds).toEqual([])
+  },
+)
 it('核对后现场再次变化，拒绝旧编号并显示增量', () => {
   const f = fixture()
   const old = f.pending()
@@ -160,9 +159,7 @@ it('目录类型异常仍可停写并取消', () => {
   const f = fixture()
   f.pending()
   put(f.cwd, 'src', 'type changed')
-  expect(run(f.cwd, ['task', 'status', 'demo', '--session', 's1']).blockers.join(' ')).toContain(
-    'WORKTREE_UNAVAILABLE',
-  )
+  expect(run(f.cwd, ['task', 'status', 'demo', '--session', 's1']).blockers.join(' ')).toContain('WORKTREE_UNAVAILABLE')
   expect(f.step('pause').holds.length).toBeGreaterThan(0)
   expect(f.step('cancel').state).toBe('cancelled')
 })
@@ -393,8 +390,7 @@ it('诊断给出摘要预览，显式修复有备份且不更改主状态', () =
 it('入口冲突不能复用旧探测，单一入口重新拒绝并确认才恢复', () => {
   const f = fixture({ config: { workflow: { guard: 'required' } } })
   f.pending()
-  const probe = (entry: string) =>
-    preTool(f.cwd, 's1', file('probe', '.flow-neo/runtime/probe-' + hash('s1')), entry)
+  const probe = (entry: string) => preTool(f.cwd, 's1', file('probe', '.flow-neo/runtime/probe-' + hash('s1')), entry)
   probe('one')
   verifyGuard(f.cwd, 's1', 'Write')
   probe('two')
@@ -583,6 +579,9 @@ it('复审：已标为无法归属的回调重投，不得归入新绑定', () =
   f.step('pause')
   const b = fixture({ cwd: f.cwd, name: 'second' })
   b.pending({ ...manifest, scope: ['other.js'] })
+  expect(() => b.step('approve-start', { recommend: true })).toThrow('UNASSIGNED_RESULT')
+  const id = resultHolds(f.cwd)[0].record
+  reconcileResult(f.cwd, id, resultPreview(f.cwd, id).digest)
   const before = b.step('approve-start', { recommend: true })
   post(f.cwd, orphan)
   expect(b.current()).toEqual(before)
