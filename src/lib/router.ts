@@ -127,7 +127,7 @@ export function buildTurnReminder(cwd: string, sessionId: string | null): string
         view.state +
         ' · ' +
         view.nextAction +
-        (view.stopLevel ? ' · 停写层级 ' + view.stopLevel : '') +
+        (view.effectiveStopLevel ? ' · 停写层级 ' + view.effectiveStopLevel : '') +
         ' · 请求 ' +
         view.requestId +
         ' · 待答 ' +

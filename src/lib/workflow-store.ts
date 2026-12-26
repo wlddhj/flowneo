@@ -163,6 +163,16 @@ export function load(cwd: string, slug: string, root = taskRoot(slug)): Workflow
       w.log.every((e, i) => e?.seq === i + 1 && e.from === (i ? w.log[i - 1].to : 'exploring')) &&
       w.log.at(-1)?.to === w.state &&
       Array.isArray(w.holds) &&
+      (w.designReview === undefined ||
+        (typeof w.designReview?.ref === 'string' &&
+          w.designReview.ref.length > 0 &&
+          Number.isSafeInteger(w.designReview.revision) &&
+          w.designReview.revision >= 0 &&
+          w.designReview.revision <= w.revision &&
+          Number.isSafeInteger(w.designReview.minimumRevision) &&
+          w.designReview.minimumRevision >= 1 &&
+          w.designReview.minimumRevision <= w.revision + 1 &&
+          w.designReview.minimumRevision >= w.designReview.revision)) &&
       (w.stopLevel === undefined ||
         (['all-files', 'development', 'design'].includes(w.stopLevel) && w.holds.includes('paused'))) &&
       w.holds.every((h) => typeof h === 'string' && h.length > 0) &&

@@ -3,7 +3,7 @@ import { readFileSync as readFileSync3 } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 // package.json
-var version = "0.9.4";
+var version = "0.9.5";
 
 // src/lib/guard.ts
 import { join as join6 } from "node:path";
@@ -142,7 +142,7 @@ function invalidate(w, op, stage, reason2, evidence) {
   delete w.execution;
   w.checks = {};
   w.artifacts = w.artifacts.slice(0, stage - 1);
-  if (stage === 2) w.policy.designMode = "required";
+  if (stage === 2 || w.designReview) w.policy.designMode = "required";
   record(w, op, "invalidate", stage === 1 ? "exploring" : "draft", reason2, evidence);
   if (revokedDecisionId) w.log.at(-1).revokedDecisionId = revokedDecisionId;
 }
@@ -167,62 +167,121 @@ var pendingDir = ".flow-neo/runtime/session-stops";
 function sessionEntries(cwd) {
   return names(cwd, pendingDir).filter((f) => f.endsWith(".json")).flatMap((file) => {
     const raw = read(cwd, pendingDir + "/" + file);
-    if (!raw) return [];
+    if (raw === void 0) return [];
+    requireFlow(raw, "INVALID_STATE \u4F1A\u8BDD\u505C\u5199");
     const e = JSON.parse(raw);
     requireFlow(
-      e.project === projectId(cwd) && /^[0-9a-f]{64}$/.test(e.ref) && file === e.ref + ".json" && /^[0-9a-f]{64}$/.test(e.session) && (e.targetDigest === void 0 || /^[0-9a-f]{64}$/.test(e.targetDigest)) && (e.level === void 0 || ["development", "design", "all-files"].includes(e.level)) && Array.isArray(e.candidates) && Array.isArray(e.invalid),
+      e.project === projectId(cwd) && /^[0-9a-f]{64}$/.test(e.ref) && file === e.ref + ".json" && /^[0-9a-f]{64}$/.test(e.session) && (e.targetDigest === void 0 || /^[0-9a-f]{64}$/.test(e.targetDigest)) && validStop(e) && Array.isArray(e.candidates) && e.candidates.every(
+        (c) => typeof c?.taskId === "string" && typeof c.slug === "string" && Number.isSafeInteger(c.epoch)
+      ) && Array.isArray(e.invalid) && e.invalid.every((s) => typeof s === "string"),
       "INVALID_STATE \u4F1A\u8BDD\u505C\u5199"
     );
     return [e];
   });
 }
+function sessionStopIndex(cwd) {
+  const index2 = /* @__PURE__ */ new Map();
+  for (const event of sessionEntries(cwd)) {
+    const keys = [
+      "sid:" + event.session,
+      ...event.candidates.map((c) => "task:" + c.taskId),
+      ...event.invalid.map((s) => "invalid:" + s)
+    ];
+    if (!event.targetDigest) keys.push("owner:" + event.session);
+    for (const k of keys) {
+      const items = index2.get(k) ?? [];
+      items.push(event);
+      index2.set(k, items);
+    }
+  }
+  return index2;
+}
+function relevant(index2, sid, w) {
+  if (!w) return sid ? index2.get("sid:" + hash(sid)) ?? [] : [];
+  return [
+    ...sid ? index2.get("owner:" + hash(sid)) ?? [] : [],
+    ...index2.get("task:" + w.taskId) ?? [],
+    ...index2.get("invalid:" + w.slug) ?? []
+  ];
+}
 function sessionPending(cwd, sid, w) {
-  return sessionEntries(cwd).some(
-    (e) => sid && e.session === hash(sid) && (!w || !e.targetDigest) || w && (e.candidates.some((c) => c.taskId === w.taskId) || e.invalid.includes(w.slug))
-  );
+  return relevant(sessionStopIndex(cwd), sid, w).length > 0;
 }
 function stops(cwd, w) {
   return names(cwd, stopDir(w)).filter((f) => f.endsWith(".json"));
 }
-function stopping(cwd, w) {
-  return stops(cwd, w).length > 0 || sessionPending(cwd, w.ownerSession, w);
+function stopping(cwd, w, index2) {
+  return stops(cwd, w).length > 0 || relevant(index2 ?? sessionStopIndex(cwd), w.ownerSession, w).length > 0;
 }
-function drainStops(cwd, w) {
-  const paths = [];
-  for (const file of stops(cwd, w)) {
+function taskStops(cwd, w, files2 = stops(cwd, w)) {
+  return files2.map((file) => {
     const path = stopDir(w) + "/" + file;
     const raw = read(cwd, path);
     if (!raw) throw Error("INVALID_STATE \u505C\u5199\u8BB0\u5F55");
     const item2 = JSON.parse(raw);
     requireFlow(
-      item2.taskId === w.taskId && item2.projectId === w.projectId && item2.epoch <= w.bindingEpoch && typeof item2.ref === "string" && file === hash(item2.ref) + ".json",
+      item2.taskId === w.taskId && item2.projectId === w.projectId && item2.epoch <= w.bindingEpoch && typeof item2.ref === "string" && file === hash(item2.ref) + ".json" && validStop(item2),
       "INVALID_STATE \u505C\u5199\u8BB0\u5F55"
     );
-    if (!done(w) && !w.log.some((e) => e.actionId === item2.ref)) {
-      if (!w.holds.includes("paused")) w.holds.push("paused");
-      requireFlow(
-        item2.level === void 0 || ["all-files", "development", "design"].includes(item2.level),
-        "INVALID_STATE \u505C\u5199\u5C42\u7EA7"
-      );
-      if (item2.level && (item2.level === "all-files" || w.stopLevel !== "all-files" && w.stopLevel !== "design"))
-        w.stopLevel = item2.level;
-      record(w, { actionId: item2.ref, fingerprint: "stop" }, "pause", w.state, "\u7528\u6237\u8BF7\u6C42\u505C\u5199", {
-        source: w.context === "simulation" ? "simulation" : "host_input",
-        ref: item2.ref
-      });
-    }
-    paths.push(path);
+    return { path, item: item2 };
+  });
+}
+function validStop(e) {
+  return (e.level === void 0 || ["all-files", "development", "design"].includes(e.level)) && (e.requireDesign === void 0 || typeof e.requireDesign === "boolean");
+}
+function stronger(a, b) {
+  const levels = ["development", "design", "all-files"];
+  return levels.indexOf(b ?? "") > levels.indexOf(a ?? "") ? b : a;
+}
+function stopStatus(cwd, w) {
+  const events = [
+    ...taskStops(cwd, w).map((x) => x.item),
+    ...new Set(relevant(sessionStopIndex(cwd), w.ownerSession, w))
+  ];
+  let level = w.stopLevel;
+  for (const e of events) level = stronger(level, e.level);
+  return {
+    pending: events.length > 0,
+    level,
+    requireDesign: events.some((e) => e.requireDesign || e.level === "design"),
+    digest: events.length ? hash(events) : void 0
+  };
+}
+function drainStops(cwd, w, apply) {
+  const entries = taskStops(cwd, w).sort(
+    (a, b) => Number(b.item.level === "all-files") - Number(a.item.level === "all-files")
+  );
+  for (const { item: item2 } of entries) {
+    if (done(w) || w.log.some((e) => e.actionId === item2.ref)) continue;
+    apply(item2);
   }
   return () => {
-    for (const path of paths) rmSync2(join2(cwd, path), { force: true });
+    for (const { path } of entries) rmSync2(join2(cwd, path), { force: true });
   };
+}
+function mergeStop(w, item2) {
+  if (!w.holds.includes("paused")) w.holds.push("paused");
+  w.stopLevel = stronger(w.stopLevel, item2.level);
+  record(w, { actionId: item2.ref, fingerprint: "stop" }, "pause", w.state, "\u7528\u6237\u8BF7\u6C42\u505C\u5199", {
+    source: w.context === "simulation" ? "simulation" : "host_input",
+    ref: item2.ref
+  });
 }
 var protectedStage = (w) => ["implementing", "reviewing", "delivering"].includes(w.state);
 function claims(cwd, w) {
   const pending = pendingEvidence(cwd, w);
   const paths = pending.flatMap((p) => p.paths);
   let unknown = false;
-  const released = w.stopLevel !== "all-files" && w.holds.length === 1 && w.holds[0] === "paused" && !pending.length;
+  let released = false;
+  if (protectedStage(w) && w.holds.length === 1 && w.holds[0] === "paused" && !pending.length) {
+    try {
+      if (stopStatus(cwd, w).level !== "all-files") {
+        const latest = load(cwd, w.slug);
+        released = latest.taskId === w.taskId && latest.seq === w.seq;
+      }
+    } catch {
+    }
+  }
   if (protectedStage(w) && !released) {
     try {
       requireFlow(w.design?.scope?.length, "INVALID_STATE \u7F3A\u5C11\u5360\u7528\u8303\u56F4");
@@ -232,6 +291,8 @@ function claims(cwd, w) {
       unknown = true;
     }
   }
+  if (!done(w) && !w.design && w.prior && w.log.some((e) => e.revision === w.prior.revision && !!e.runId) && stopStatus(cwd, w).level === "all-files")
+    paths.push(...w.prior.scope);
   if (pending.some((p) => !p.paths.length)) {
     const scope = (w.design ?? w.prior)?.scope;
     if (scope?.length) paths.push(...scope);
@@ -457,7 +518,7 @@ function load(cwd, slug, root = taskRoot(slug)) {
   requireFlow(
     w?.schemaVersion === 1 && w.slug === slug && Object.hasOwn(stages, w.state) && w.projectId === projectId(cwd) && typeof w.task === "string" && w.task.trim() && typeof w.taskId === "string" && /^[a-f0-9-]{36}$/.test(w.taskId) && Number.isInteger(w.bindingEpoch) && w.bindingEpoch > 0 && Number.isInteger(w.revision) && w.revision >= 0 && (!w.execution || /^[a-f0-9-]{36}$/.test(w.execution.runId)) && (w.batches === void 0 || Array.isArray(w.batches) && w.batches.every((b) => /^[a-f0-9-]{36}$/.test(b?.runId) && /^[a-f0-9]{64}$/.test(b.digest))) && (!w.pause || w.holds?.includes(w.pause.reason) && /^[A-F0-9]{10}$/.test(w.pause.id) && typeof w.pause.signature === "string") && (!w.design || Array.isArray(w.design.scope) && Array.isArray(w.design.tasks) && Array.isArray(w.design.questions) && w.design.answers && typeof w.design.answers === "object") && (!["pending", "approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(
       w.state
-    ) || w.design) && (!["approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.decision) && (!["implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.execution) && /^[A-F0-9]{10}$/.test(w.requestId) && w.seq > 0 && w.seq === w.log?.length && Array.isArray(w.log) && w.checks && typeof w.checks === "object" && !Array.isArray(w.checks) && w.log.every((e, i) => e?.seq === i + 1 && e.from === (i ? w.log[i - 1].to : "exploring")) && w.log.at(-1)?.to === w.state && Array.isArray(w.holds) && (w.stopLevel === void 0 || ["all-files", "development", "design"].includes(w.stopLevel) && w.holds.includes("paused")) && w.holds.every((h) => typeof h === "string" && h.length > 0) && Array.isArray(w.artifacts) && ["required", "waiver"].includes(w.policy?.designMode) && ["required", "waiver"].includes(w.policy.reviewMode) && ["prompt", "auto", "manual"].includes(w.policy.archiveStrategy) && ["auto", "required"].includes(w.policy.guard) && ["ordinary", "simulation"].includes(w.context) && w.context === "simulation" === isSimulation(cwd),
+    ) || w.design) && (!["approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.decision) && (!["implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.execution) && /^[A-F0-9]{10}$/.test(w.requestId) && w.seq > 0 && w.seq === w.log?.length && Array.isArray(w.log) && w.checks && typeof w.checks === "object" && !Array.isArray(w.checks) && w.log.every((e, i) => e?.seq === i + 1 && e.from === (i ? w.log[i - 1].to : "exploring")) && w.log.at(-1)?.to === w.state && Array.isArray(w.holds) && (w.designReview === void 0 || typeof w.designReview?.ref === "string" && w.designReview.ref.length > 0 && Number.isSafeInteger(w.designReview.revision) && w.designReview.revision >= 0 && w.designReview.revision <= w.revision && Number.isSafeInteger(w.designReview.minimumRevision) && w.designReview.minimumRevision >= 1 && w.designReview.minimumRevision <= w.revision + 1 && w.designReview.minimumRevision >= w.designReview.revision) && (w.stopLevel === void 0 || ["all-files", "development", "design"].includes(w.stopLevel) && w.holds.includes("paused")) && w.holds.every((h) => typeof h === "string" && h.length > 0) && Array.isArray(w.artifacts) && ["required", "waiver"].includes(w.policy?.designMode) && ["required", "waiver"].includes(w.policy.reviewMode) && ["prompt", "auto", "manual"].includes(w.policy.archiveStrategy) && ["auto", "required"].includes(w.policy.guard) && ["ordinary", "simulation"].includes(w.context) && w.context === "simulation" === isSimulation(cwd),
     "INVALID_STATE " + slug
   );
   if (w.ownerSession !== null) assertSessionId(w.ownerSession);
@@ -879,7 +940,7 @@ function refreshRejected(cwd, w) {
 function validDecision(w) {
   const d = w.design;
   const a = w.decision;
-  if (!d || !a || a.requestId !== d.requestId || a.approvedDigest !== approvalHash(d) || openQuestions(d).length)
+  if (w.designReview || !d || !a || a.requestId !== d.requestId || a.approvedDigest !== approvalHash(d) || openQuestions(d).length)
     return false;
   const e = w.log[a.seq - 1];
   if (e?.decision?.decisionId !== a.decisionId || e.revision !== d.revision || e.requestId !== d.requestId) return false;
@@ -943,12 +1004,7 @@ function stopContext(cwd, w, pendingPaths = []) {
     return { treeDigest: void 0, unavailable: "WORKTREE_UNAVAILABLE \u8BF7\u6838\u5BF9\u8303\u56F4\u3001\u6587\u4EF6\u7C7B\u578B\u6216\u5386\u53F2\u4F9D\u636E" };
   }
 }
-function updatePause(cwd, w, external = false) {
-  if (!w.holds.includes("paused")) delete w.stopLevel;
-  if (!w.holds.length || done(w)) {
-    delete w.pause;
-    return;
-  }
+function pauseObservation(cwd, w) {
   let context;
   let events;
   try {
@@ -970,6 +1026,15 @@ function updatePause(cwd, w, external = false) {
     context,
     events
   ]);
+  return { context, signature };
+}
+function updatePause(cwd, w, external = false) {
+  if (!w.holds.includes("paused")) delete w.stopLevel;
+  if (!w.holds.length || done(w)) {
+    delete w.pause;
+    return;
+  }
+  const { context, signature } = pauseObservation(cwd, w);
   if (w.pause?.signature === signature()) return;
   if (external)
     record(w, { actionId: randomUUID6(), fingerprint: signature() }, "checkpoint", w.state, "\u73B0\u573A\u6216\u6838\u5BF9\u5BF9\u8C61\u5DF2\u53D8\u5316");
@@ -992,7 +1057,27 @@ function refresh(cwd, w) {
   refreshRejected(cwd, w);
   if (done(w)) return;
   const seq = w.seq;
-  const clear = drainStops(cwd, w);
+  if (w.stopLevel === "design" && !w.designReview) {
+    const ref = randomUUID6();
+    requestReview(cwd, w, ref);
+    record(w, { actionId: ref, fingerprint: "require-design" }, "require-design", w.state, "\u4FDD\u7559\u65E7\u7248\u91CD\u5BA1\u8981\u6C42");
+  }
+  const clear = drainStops(cwd, w, (item2) => {
+    if (item2.requireDesign || item2.level === "design") {
+      if (requestReview(cwd, w, item2.ref, item2.level === "design")) return;
+      if (item2.level === "design" && !w.decision) {
+        record(
+          w,
+          { actionId: item2.ref, fingerprint: "require-design" },
+          "require-design",
+          w.state,
+          "\u7528\u6237\u8981\u6C42\u5148\u5BA1\u9605\u65B9\u6848"
+        );
+        return;
+      }
+    }
+    mergeStop(w, item2);
+  });
   if (w.seq !== seq) {
     updatePause(cwd, w);
     save(cwd, w);
@@ -1028,6 +1113,21 @@ function refresh(cwd, w) {
   }
   updatePause(cwd, w, seq === w.seq);
   if (w.seq !== seq) save(cwd, w);
+}
+function requestReview(cwd, w, ref, allowReturn = true) {
+  const floor = w.state === "pending" ? w.revision : w.revision + 1;
+  w.designReview = { ref, revision: w.revision, minimumRevision: Math.max(w.designReview?.minimumRevision ?? 0, floor) };
+  if (!w.design) {
+    w.policy.designMode = "required";
+    w.policy.policySource = "explicit";
+  } else if (allowReturn && w.policy.designMode === "waiver" && !w.holds.length && !pendingEvidence(cwd, w).length && !resultHolds(cwd, w.design.scope).length) {
+    legacyGap(w);
+    rememberRun(cwd, w);
+    invalidate(w, { actionId: ref, fingerprint: "require-design" }, 2, "\u7528\u6237\u8981\u6C42\u5148\u5BA1\u9605\u65B9\u6848");
+    w.policy.policySource = "explicit";
+    return true;
+  }
+  return false;
 }
 
 // src/lib/guard.ts
@@ -1212,6 +1312,7 @@ function preTool(cwd, sid, input, entry = "library") {
         let reason2;
         try {
           check(cwd, w, sid, op, input.tool_name ?? "");
+          if (w.state === "implementing") requireFree(cwd, w, false);
           requireFlow(!stopping(cwd, w), "PAUSED \u5F85\u5904\u7406\u505C\u6B62\u8BF7\u6C42");
           if (w.policy.guard === "required" && op.kind === "write" && !input.tool_use_id && !op.paths.every((p) => p.startsWith(taskRoot(slug) + "/")))
             throw Error("GUARD_UNAVAILABLE \u7F3A\u5C11\u8C03\u7528\u7F16\u53F7");

@@ -240,25 +240,51 @@ var pendingDir = ".flow-neo/runtime/session-stops";
 function sessionEntries(cwd2) {
   return names(cwd2, pendingDir).filter((f) => f.endsWith(".json")).flatMap((file) => {
     const raw = read(cwd2, pendingDir + "/" + file);
-    if (!raw) return [];
+    if (raw === void 0) return [];
+    requireFlow(raw, "INVALID_STATE \u4F1A\u8BDD\u505C\u5199");
     const e = JSON.parse(raw);
     requireFlow(
-      e.project === projectId(cwd2) && /^[0-9a-f]{64}$/.test(e.ref) && file === e.ref + ".json" && /^[0-9a-f]{64}$/.test(e.session) && (e.targetDigest === void 0 || /^[0-9a-f]{64}$/.test(e.targetDigest)) && (e.level === void 0 || ["development", "design", "all-files"].includes(e.level)) && Array.isArray(e.candidates) && Array.isArray(e.invalid),
+      e.project === projectId(cwd2) && /^[0-9a-f]{64}$/.test(e.ref) && file === e.ref + ".json" && /^[0-9a-f]{64}$/.test(e.session) && (e.targetDigest === void 0 || /^[0-9a-f]{64}$/.test(e.targetDigest)) && validStop(e) && Array.isArray(e.candidates) && e.candidates.every(
+        (c) => typeof c?.taskId === "string" && typeof c.slug === "string" && Number.isSafeInteger(c.epoch)
+      ) && Array.isArray(e.invalid) && e.invalid.every((s) => typeof s === "string"),
       "INVALID_STATE \u4F1A\u8BDD\u505C\u5199"
     );
     return [e];
   });
 }
-function sessionPending(cwd2, sid, w) {
-  return sessionEntries(cwd2).some(
-    (e) => sid && e.session === hash(sid) && (!w || !e.targetDigest) || w && (e.candidates.some((c) => c.taskId === w.taskId) || e.invalid.includes(w.slug))
-  );
+function sessionStopIndex(cwd2) {
+  const index = /* @__PURE__ */ new Map();
+  for (const event of sessionEntries(cwd2)) {
+    const keys = [
+      "sid:" + event.session,
+      ...event.candidates.map((c) => "task:" + c.taskId),
+      ...event.invalid.map((s) => "invalid:" + s)
+    ];
+    if (!event.targetDigest) keys.push("owner:" + event.session);
+    for (const k of keys) {
+      const items = index.get(k) ?? [];
+      items.push(event);
+      index.set(k, items);
+    }
+  }
+  return index;
+}
+function relevant(index, sid, w) {
+  if (!w) return sid ? index.get("sid:" + hash(sid)) ?? [] : [];
+  return [
+    ...sid ? index.get("owner:" + hash(sid)) ?? [] : [],
+    ...index.get("task:" + w.taskId) ?? [],
+    ...index.get("invalid:" + w.slug) ?? []
+  ];
 }
 function stops(cwd2, w) {
   return names(cwd2, stopDir(w)).filter((f) => f.endsWith(".json"));
 }
-function stopping(cwd2, w) {
-  return stops(cwd2, w).length > 0 || sessionPending(cwd2, w.ownerSession, w);
+function stopping(cwd2, w, index) {
+  return stops(cwd2, w).length > 0 || relevant(index ?? sessionStopIndex(cwd2), w.ownerSession, w).length > 0;
+}
+function validStop(e) {
+  return (e.level === void 0 || ["all-files", "development", "design"].includes(e.level)) && (e.requireDesign === void 0 || typeof e.requireDesign === "boolean");
 }
 
 // src/lib/tasks.ts
@@ -286,6 +312,7 @@ function listTasks(cwd2) {
   const dir = join2(cwd2, ".flow-neo/tasks");
   if (!existsSync(dir)) return [];
   const out = [];
+  let stops2;
   let results;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
@@ -294,7 +321,7 @@ function listTasks(cwd2) {
       const current = readProjectFile(cwd2, root + "workflow.json");
       if (current) {
         const w = load(cwd2, entry.name);
-        const paused = !!w.holds.length || stopping(cwd2, w);
+        const paused = !!w.holds.length || stopping(cwd2, w, stops2 ??= sessionStopIndex(cwd2));
         const group = ["retained", "cancelled", "archived"].includes(w.state) ? "closed" : paused ? "paused" : ["pending", "approved", "archive_pending", "archiving"].includes(w.state) ? "awaiting" : "active";
         const needsAttention = paused || group === "awaiting" || !!pendingEvidence(cwd2, w).length || (results ??= resultHolds(cwd2)).some((r) => overlaps((w.design ?? w.prior)?.scope ?? [], r.paths));
         out.push({
@@ -492,7 +519,7 @@ function load(cwd2, slug, root = taskRoot(slug)) {
   requireFlow(
     w?.schemaVersion === 1 && w.slug === slug && Object.hasOwn(stages, w.state) && w.projectId === projectId(cwd2) && typeof w.task === "string" && w.task.trim() && typeof w.taskId === "string" && /^[a-f0-9-]{36}$/.test(w.taskId) && Number.isInteger(w.bindingEpoch) && w.bindingEpoch > 0 && Number.isInteger(w.revision) && w.revision >= 0 && (!w.execution || /^[a-f0-9-]{36}$/.test(w.execution.runId)) && (w.batches === void 0 || Array.isArray(w.batches) && w.batches.every((b) => /^[a-f0-9-]{36}$/.test(b?.runId) && /^[a-f0-9]{64}$/.test(b.digest))) && (!w.pause || w.holds?.includes(w.pause.reason) && /^[A-F0-9]{10}$/.test(w.pause.id) && typeof w.pause.signature === "string") && (!w.design || Array.isArray(w.design.scope) && Array.isArray(w.design.tasks) && Array.isArray(w.design.questions) && w.design.answers && typeof w.design.answers === "object") && (!["pending", "approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(
       w.state
-    ) || w.design) && (!["approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.decision) && (!["implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.execution) && /^[A-F0-9]{10}$/.test(w.requestId) && w.seq > 0 && w.seq === w.log?.length && Array.isArray(w.log) && w.checks && typeof w.checks === "object" && !Array.isArray(w.checks) && w.log.every((e, i) => e?.seq === i + 1 && e.from === (i ? w.log[i - 1].to : "exploring")) && w.log.at(-1)?.to === w.state && Array.isArray(w.holds) && (w.stopLevel === void 0 || ["all-files", "development", "design"].includes(w.stopLevel) && w.holds.includes("paused")) && w.holds.every((h) => typeof h === "string" && h.length > 0) && Array.isArray(w.artifacts) && ["required", "waiver"].includes(w.policy?.designMode) && ["required", "waiver"].includes(w.policy.reviewMode) && ["prompt", "auto", "manual"].includes(w.policy.archiveStrategy) && ["auto", "required"].includes(w.policy.guard) && ["ordinary", "simulation"].includes(w.context) && w.context === "simulation" === isSimulation(cwd2),
+    ) || w.design) && (!["approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.decision) && (!["implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.execution) && /^[A-F0-9]{10}$/.test(w.requestId) && w.seq > 0 && w.seq === w.log?.length && Array.isArray(w.log) && w.checks && typeof w.checks === "object" && !Array.isArray(w.checks) && w.log.every((e, i) => e?.seq === i + 1 && e.from === (i ? w.log[i - 1].to : "exploring")) && w.log.at(-1)?.to === w.state && Array.isArray(w.holds) && (w.designReview === void 0 || typeof w.designReview?.ref === "string" && w.designReview.ref.length > 0 && Number.isSafeInteger(w.designReview.revision) && w.designReview.revision >= 0 && w.designReview.revision <= w.revision && Number.isSafeInteger(w.designReview.minimumRevision) && w.designReview.minimumRevision >= 1 && w.designReview.minimumRevision <= w.revision + 1 && w.designReview.minimumRevision >= w.designReview.revision) && (w.stopLevel === void 0 || ["all-files", "development", "design"].includes(w.stopLevel) && w.holds.includes("paused")) && w.holds.every((h) => typeof h === "string" && h.length > 0) && Array.isArray(w.artifacts) && ["required", "waiver"].includes(w.policy?.designMode) && ["required", "waiver"].includes(w.policy.reviewMode) && ["prompt", "auto", "manual"].includes(w.policy.archiveStrategy) && ["auto", "required"].includes(w.policy.guard) && ["ordinary", "simulation"].includes(w.context) && w.context === "simulation" === isSimulation(cwd2),
     "INVALID_STATE " + slug
   );
   if (w.ownerSession !== null) assertSessionId(w.ownerSession);

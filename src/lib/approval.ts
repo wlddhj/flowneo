@@ -21,6 +21,7 @@ export interface Intent {
   reason?: string
   reviewDigest?: string
   designOnly?: boolean
+  allFiles?: boolean
 }
 export const code = operationCode
 export function currentRequest(w: Workflow, input: Intent & { actionId?: string }) {
@@ -39,30 +40,32 @@ function instructions(text: string) {
     .map((x) => x.trim())
     .filter((x) => !/^(?:如果|假如|假设|要是|示例|例如|比如|>|#)/u.test(x))
 }
-export function designRequested(text: string) {
-  return instructions(text).some(
+function designRequested(parts: string[]) {
+  return parts.some(
     (part) =>
       !/[?？]$/.test(part) &&
-      /(?:^|[，,])\s*(?:请|现在|还是)?(?:先.{0,16}(?:设计|方案)|(?:等我)?确认后|批准后|暂不(?:编码|开发)|只(?:做|看)方案)/u.test(
+      /(?:^|[，,])\s*(?:请你|请|现在|还是)?(?:先(?!(?:别|不|勿|禁止|暂不|停止|暂停))[^，,?？]{0,16}(?:设计|方案)|(?:等我)?(?:确认|批准)后再(?:开发|实施|开工|写|改|继续|编码)|暂不(?:编码|开发)|只(?:做|看)方案|重新(?:审阅|确认|查看|看|审查)(?:完整)?(?:设计|方案))/u.test(
         part,
       ),
   )
 }
-export function allFilesStop(text: string) {
-  return instructions(text).some((part) =>
+function allFilesStop(parts: string[]) {
+  return parts.some((part) =>
     part.split(/[，,]/u).some((clause) => {
       const s = clause.trim()
-      if (!stopRequested(s)) return false
+      if (/[?？]$|(?:后|时|会)(?:如何|怎么|什么|有何|有什么)/u.test(s)) return false
       return (
-        /^(?:请你|请|麻烦你?|现在|先|暂时|立即|立刻|马上|务必)*(?:(?:别|不要|不许|勿|禁止|暂不|不用|不)(?:再|继续|进行)?(?:修改|改动|更改|改|动|写入?|编辑)(?:任何|所有|全部|一切)?的?文件|(?:暂停|停止)(?:所有|一切|全部|任何)(?:文件)?(?:写入|改动|修改|编辑))/.test(
+        /^(?:请你|请|麻烦你?|现在|先|暂时|立即|立刻|马上|务必)*(?:(?:别|不要|不许|勿|禁止|暂不|不用|不)(?:再|继续|进行)?(?:修改|改动|更改|改|动|写入?|编辑)(?:项目中|项目内)?的?(?:任何|所有|全部|一切)?的?文件|(?:别|不要|禁止|不许)对(?:任何|所有|全部)文件(?:做|进行)?(?:修改|改动|编辑|写入)|(?:暂停|停止)(?:所有|一切|全部|任何)(?:文件)?(?:写入|改动|修改|编辑))/.test(
           s,
-        ) || /^(?:please\s+)?(?:do not|don't)\s+(?:modify|change|edit|write)\s+(?:(?:any|all)\s+)?files?[. ]*$/i.test(s)
+        ) ||
+        /^(?:please\s+)?(?:(?:do not|don't)\s+(?:modify|change|edit|write)|(?:stop|pause)\s+(?:editing|writing))\s+(?:(?:any|all)\s+)?files?[. ]*$/i.test(
+          s,
+        )
       )
     }),
   )
 }
-export function stopRequested(text: string) {
-  const parts = instructions(text)
+function ordinaryStop(parts: string[], text: string) {
   if (
     parts.some(
       (p) =>
@@ -106,6 +109,29 @@ export function stopRequested(text: string) {
   })
 }
 
+// 同一份去除引文的文本分别产生冻结等级和设计要求，不能让较弱的判断过滤掉强停写。
+export function restrictions(text: string) {
+  const parts = instructions(text)
+    .map((part) => part.replace(/(?:^|[，,])[^，,]*[?？]$/u, ''))
+    .filter(Boolean)
+  const design = designRequested(parts)
+  // “先不要修改方案，先给我看方案”仍须冻结文稿，不能按只要求查看来处理。
+  const pauseDraft = parts.some((part) =>
+    /(?:^|[，,])\s*(?:请你|请|麻烦你?|现在|先|暂时|立即|立刻|马上|务必)*(?:别|不要|不许|勿|禁止|暂不|不用|不|停止|暂停)(?:再|继续|进行)?(?:修改|改动|更改|改|动|写入?|编辑)[^，,?？]{0,12}(?:方案|设计|文稿)/u.test(
+      part,
+    ),
+  )
+  const level: NonNullable<Workflow['stopLevel']> = allFilesStop(parts)
+    ? 'all-files'
+    : design && !pauseDraft
+      ? 'design'
+      : 'development'
+  return { design, level, stop: level !== 'development' || pauseDraft || ordinaryStop(parts, text) }
+}
+export function stopRequested(text: string) {
+  return restrictions(text).stop
+}
+
 // 整条用户指令匹配。拒绝代码块、引文、条件句和模糊肯定。
 export function parseIntent(prompt: string): Intent | undefined {
   const text = prompt.trim()
@@ -116,13 +142,20 @@ export function parseIntent(prompt: string): Intent | undefined {
     撤回: 'revoke',
     退回: 'revise',
     暂停: 'pause',
+    全部停写: 'pause',
     恢复: 'resume',
     取消: 'cancel',
     归档: 'move',
     保留: 'keep',
   }
-  const m = text.match(/^(按推荐)?(批准并开工|批准|开工|撤回|退回|暂停|恢复|取消|归档|保留) +([A-F0-9]{10})$/u)
-  if (m && (!m[1] || m[2].startsWith('批准'))) return { action: simple[m[2]], recommend: !!m[1], request: m[3] }
+  const m = text.match(/^(按推荐)?(批准并开工|批准|开工|撤回|退回|暂停|全部停写|恢复|取消|归档|保留) +([A-F0-9]{10})$/u)
+  if (m && (!m[1] || m[2].startsWith('批准')))
+    return {
+      action: simple[m[2]],
+      recommend: !!m[1],
+      request: m[3],
+      ...(m[2] === '全部停写' ? { allFiles: true } : {}),
+    }
   const a = text.match(/^(Q\d+) +选 *([A-Z][A-Z0-9_-]*) +([A-F0-9]{10})$/)
   if (a) return { action: 'answer', request: a[3], answers: { [a[1]]: a[2] } }
 }
@@ -184,6 +217,13 @@ export function decide(w: Workflow, op: Operation, input: Intent, evidence: Evid
 }
 export function authorize(w: Workflow, op: Operation, evidence: Evidence, waiver: boolean) {
   const d = w.design!
+  if (w.designReview) {
+    requireFlow(
+      !waiver && d.designDigest && d.revision >= w.designReview.minimumRevision,
+      'APPROVAL_REQUIRED 请重新提交设计',
+    )
+    delete w.designReview
+  }
   w.decision = {
     decisionId: randomUUID(),
     kind: waiver ? 'policy_waiver' : 'approval',
@@ -200,7 +240,14 @@ export function authorize(w: Workflow, op: Operation, evidence: Evidence, waiver
 export function validDecision(w: Workflow) {
   const d = w.design
   const a = w.decision
-  if (!d || !a || a.requestId !== d.requestId || a.approvedDigest !== approvalHash(d) || openQuestions(d).length)
+  if (
+    w.designReview ||
+    !d ||
+    !a ||
+    a.requestId !== d.requestId ||
+    a.approvedDigest !== approvalHash(d) ||
+    openQuestions(d).length
+  )
     return false
   const e = w.log[a.seq - 1]
   if (e?.decision?.decisionId !== a.decisionId || e.revision !== d.revision || e.requestId !== d.requestId) return false

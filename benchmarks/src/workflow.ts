@@ -17,7 +17,7 @@ export function simulationPrompt(cwd: string, sid: string | null, run: string) {
   const current = tasks(cwd, 'tasks').filter((t) => t.w.ownerSession === sid && t.w.context === 'simulation')
   if (current.length !== 1) return
   const { w } = current[0]
-  if (w.holds.length) return
+  if (w.holds.length || (w.designReview && w.revision<w.designReview.minimumRevision)) return
   if (w.state === 'archive_pending') return '归档 ' + code(w)
   if (w.state === 'approved') return '开工 ' + code(w)
   if (w.state === 'pending' && w.design) {

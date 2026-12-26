@@ -27,23 +27,22 @@ export function queueStop(
   sid: string,
   ref: string,
   level: Workflow['stopLevel'] = 'development',
+  requireDesign = level === 'design',
 ) {
   requireFlow(matches(cwd, w, sid), 'BINDING_CONFLICT')
   if (done(w) || w.log.some((e) => e.actionId === ref)) return false
-  saveStop(cwd, w, ref, level)
+  saveStop(cwd, w, ref, level, requireDesign)
   return true
 }
-function saveStop(cwd: string, w: Workflow, ref: string, level?: Workflow['stopLevel']) {
-  const event = { taskId: w.taskId, projectId: w.projectId, epoch: w.bindingEpoch, ref, level }
+function saveStop(cwd: string, w: Workflow, ref: string, level?: Workflow['stopLevel'], requireDesign?: boolean) {
+  const event = { taskId: w.taskId, projectId: w.projectId, epoch: w.bindingEpoch, ref, level, requireDesign }
   put(cwd, stopDir(w) + '/' + hash(ref) + '.json', json(event))
 }
 
 const pendingDir = '.flow-neo/runtime/session-stops'
-interface StopEntry {
+interface StopEntry extends StopEvent {
   project: string
   session: string
-  ref: string
-  level?: Workflow['stopLevel']
   targetDigest?: string
   candidates: { slug: string; taskId: string; epoch: number }[]
   invalid: string[]
@@ -68,12 +67,21 @@ export function queueSessionStop(
   ref: string,
   level: Workflow['stopLevel'] = 'development',
   request?: string,
+  requireDesign = level === 'design',
 ) {
   const targetDigest = request && hash(request)
   const found = candidates(cwd, sid, targetDigest)
   if (request && !found.candidates.length && !found.invalid.length) return false
   if (!found.candidates.length && !found.invalid.length && !read(cwd, bindingFile(sid))) return false
-  const event: StopEntry = { project: projectId(cwd), session: hash(sid), ref, level, targetDigest, ...found }
+  const event: StopEntry = {
+    project: projectId(cwd),
+    session: hash(sid),
+    ref,
+    level,
+    requireDesign,
+    targetDigest,
+    ...found,
+  }
   put(cwd, pendingDir + '/' + ref + '.json', json(event))
   return true
 }
@@ -82,7 +90,8 @@ function sessionEntries(cwd: string) {
     .filter((f) => f.endsWith('.json'))
     .flatMap((file) => {
       const raw = read(cwd, pendingDir + '/' + file)
-      if (!raw) return []
+      if (raw === undefined) return []
+      requireFlow(raw, 'INVALID_STATE 会话停写')
       const e: StopEntry = JSON.parse(raw)
       requireFlow(
         e.project === projectId(cwd) &&
@@ -90,20 +99,46 @@ function sessionEntries(cwd: string) {
           file === e.ref + '.json' &&
           /^[0-9a-f]{64}$/.test(e.session) &&
           (e.targetDigest === undefined || /^[0-9a-f]{64}$/.test(e.targetDigest)) &&
-          (e.level === undefined || ['development', 'design', 'all-files'].includes(e.level)) &&
+          validStop(e) &&
           Array.isArray(e.candidates) &&
-          Array.isArray(e.invalid),
+          e.candidates.every(
+            (c) => typeof c?.taskId === 'string' && typeof c.slug === 'string' && Number.isSafeInteger(c.epoch),
+          ) &&
+          Array.isArray(e.invalid) &&
+          e.invalid.every((s) => typeof s === 'string'),
         'INVALID_STATE 会话停写',
       )
       return [e]
     })
 }
+// 仅在一次只读查询内复用，不能把索引跨请求用作写入许可。
+export function sessionStopIndex(cwd: string) {
+  const index = new Map<string, StopEntry[]>()
+  for (const event of sessionEntries(cwd)) {
+    const keys = [
+      'sid:' + event.session,
+      ...event.candidates.map((c) => 'task:' + c.taskId),
+      ...event.invalid.map((s) => 'invalid:' + s),
+    ]
+    if (!event.targetDigest) keys.push('owner:' + event.session)
+    for (const k of keys) {
+      const items = index.get(k) ?? []
+      items.push(event)
+      index.set(k, items)
+    }
+  }
+  return index
+}
+function relevant(index: ReturnType<typeof sessionStopIndex>, sid: string | null, w?: Workflow) {
+  if (!w) return sid ? (index.get('sid:' + hash(sid)) ?? []) : []
+  return [
+    ...(sid ? (index.get('owner:' + hash(sid)) ?? []) : []),
+    ...(index.get('task:' + w.taskId) ?? []),
+    ...(index.get('invalid:' + w.slug) ?? []),
+  ]
+}
 export function sessionPending(cwd: string, sid: string | null, w?: Workflow) {
-  return sessionEntries(cwd).some(
-    (e) =>
-      (sid && e.session === hash(sid) && (!w || !e.targetDigest)) ||
-      (w && (e.candidates.some((c) => c.taskId === w.taskId) || e.invalid.includes(w.slug))),
-  )
+  return relevant(sessionStopIndex(cwd), sid, w).length > 0
 }
 export function stopPreview(cwd: string, sid: string) {
   const pending = sessionEntries(cwd).filter((e) => e.session === hash(sid))
@@ -180,7 +215,8 @@ export function reconcileStop(cwd: string, sid: string, digest: string, target: 
       taskLock(cwd, t.slug, () => {
         const w = load(cwd, t.slug)
         requireFlow(w.ownerSession === sid && w.taskId === t.taskId && w.seq === t.seq, 'STALE_REQUEST')
-        for (const event of view.pending) if (t.refs.includes(event.ref)) saveStop(cwd, w, event.ref, event.level)
+        for (const event of view.pending)
+          if (t.refs.includes(event.ref)) saveStop(cwd, w, event.ref, event.level, event.requireDesign)
       })
     requireFlow(stopPreview(cwd, sid)?.digest === digest, 'STALE_REQUEST 请重新核对')
     for (const event of view.pending) {
@@ -197,12 +233,16 @@ export function reconcileStop(cwd: string, sid: string, digest: string, target: 
 function stops(cwd: string, w: Workflow) {
   return names(cwd, stopDir(w)).filter((f) => f.endsWith('.json'))
 }
-export function stopping(cwd: string, w: Workflow) {
-  return stops(cwd, w).length > 0 || sessionPending(cwd, w.ownerSession, w)
+export function stopping(cwd: string, w: Workflow, index?: ReturnType<typeof sessionStopIndex>) {
+  return stops(cwd, w).length > 0 || relevant(index ?? sessionStopIndex(cwd), w.ownerSession, w).length > 0
 }
-export function drainStops(cwd: string, w: Workflow) {
-  const paths: string[] = []
-  for (const file of stops(cwd, w)) {
+interface StopEvent {
+  ref: string
+  level?: Workflow['stopLevel']
+  requireDesign?: boolean
+}
+function taskStops(cwd: string, w: Workflow, files = stops(cwd, w)) {
+  return files.map((file) => {
     const path = stopDir(w) + '/' + file
     const raw = read(cwd, path)
     if (!raw) throw Error('INVALID_STATE 停写记录')
@@ -212,27 +252,57 @@ export function drainStops(cwd: string, w: Workflow) {
         item.projectId === w.projectId &&
         item.epoch <= w.bindingEpoch &&
         typeof item.ref === 'string' &&
-        file === hash(item.ref) + '.json',
+        file === hash(item.ref) + '.json' &&
+        validStop(item),
       'INVALID_STATE 停写记录',
     )
-    if (!done(w) && !w.log.some((e) => e.actionId === item.ref)) {
-      if (!w.holds.includes('paused')) w.holds.push('paused')
-      requireFlow(
-        item.level === undefined || ['all-files', 'development', 'design'].includes(item.level),
-        'INVALID_STATE 停写层级',
-      )
-      if (item.level && (item.level === 'all-files' || (w.stopLevel !== 'all-files' && w.stopLevel !== 'design')))
-        w.stopLevel = item.level
-      record(w, { actionId: item.ref, fingerprint: 'stop' }, 'pause', w.state, '用户请求停写', {
-        source: w.context === 'simulation' ? 'simulation' : 'host_input',
-        ref: item.ref,
-      })
-    }
-    paths.push(path)
+    return { path, item: item as StopEvent }
+  })
+}
+function validStop(e: StopEvent) {
+  return (
+    (e.level === undefined || ['all-files', 'development', 'design'].includes(e.level)) &&
+    (e.requireDesign === undefined || typeof e.requireDesign === 'boolean')
+  )
+}
+function stronger(a: Workflow['stopLevel'], b: Workflow['stopLevel']) {
+  const levels = ['development', 'design', 'all-files']
+  return levels.indexOf(b ?? '') > levels.indexOf(a ?? '') ? b : a
+}
+export function stopStatus(cwd: string, w: Workflow) {
+  const events = [
+    ...taskStops(cwd, w).map((x) => x.item),
+    ...new Set(relevant(sessionStopIndex(cwd), w.ownerSession, w)),
+  ]
+  let level = w.stopLevel
+  for (const e of events) level = stronger(level, e.level)
+  return {
+    pending: events.length > 0,
+    level,
+    requireDesign: events.some((e) => e.requireDesign || e.level === 'design'),
+    digest: events.length ? hash(events) : undefined,
+  }
+}
+export function drainStops(cwd: string, w: Workflow, apply: (event: StopEvent) => void) {
+  // 同批次先合并全文件停写，以免免设计任务先退回而提前让出执行范围。
+  const entries = taskStops(cwd, w).sort(
+    (a, b) => Number(b.item.level === 'all-files') - Number(a.item.level === 'all-files'),
+  )
+  for (const { item } of entries) {
+    if (done(w) || w.log.some((e) => e.actionId === item.ref)) continue
+    apply(item)
   }
   return () => {
-    for (const path of paths) rmSync(join(cwd, path), { force: true })
+    for (const { path } of entries) rmSync(join(cwd, path), { force: true })
   }
+}
+export function mergeStop(w: Workflow, item: StopEvent) {
+  if (!w.holds.includes('paused')) w.holds.push('paused')
+  w.stopLevel = stronger(w.stopLevel, item.level)
+  record(w, { actionId: item.ref, fingerprint: 'stop' }, 'pause', w.state, '用户请求停写', {
+    source: w.context === 'simulation' ? 'simulation' : 'host_input',
+    ref: item.ref,
+  })
 }
 
 export const protectedStage = (w: Workflow) => ['implementing', 'reviewing', 'delivering'].includes(w.state)
@@ -241,7 +311,18 @@ export function claims(cwd: string, w: Workflow) {
   const paths = pending.flatMap((p) => p.paths)
   let unknown = false
   // 已主动暂停且证据结清才能让出。异常冻结以及交接不等于主动让出。
-  const released = w.stopLevel !== 'all-files' && w.holds.length === 1 && w.holds[0] === 'paused' && !pending.length
+  let released = false
+  if (protectedStage(w) && w.holds.length === 1 && w.holds[0] === 'paused' && !pending.length) {
+    try {
+      // refresh 可独立消费队列。若两次读取之间已保存新状态，本次不得按旧暂停让出。
+      if (stopStatus(cwd, w).level !== 'all-files') {
+        const latest = load(cwd, w.slug)
+        released = latest.taskId === w.taskId && latest.seq === w.seq
+      }
+    } catch {
+      // 事件不可核验时保留范围。
+    }
+  }
   if (protectedStage(w) && !released) {
     // 设计无法验证时，未结调用中已经确认的路径仍须独立保护。
     try {
@@ -252,6 +333,15 @@ export function claims(cwd: string, w: Workflow) {
       unknown = true
     }
   }
+  // 已实施任务在冻结中发生撤回或文稿漂移时，原执行范围继续受保护。
+  if (
+    !done(w) &&
+    !w.design &&
+    w.prior &&
+    w.log.some((e) => e.revision === w.prior!.revision && !!e.runId) &&
+    stopStatus(cwd, w).level === 'all-files'
+  )
+    paths.push(...w.prior.scope)
   if (pending.some((p) => !p.paths.length)) {
     const scope = (w.design ?? w.prior)?.scope
     if (scope?.length) paths.push(...scope)

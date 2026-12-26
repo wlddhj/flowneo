@@ -291,7 +291,9 @@ it('独立用户核对拒绝非交互管道，纯查询参数不得用于写操�
     ['reconcile-result', '--record', id],
   ])
     await expect(runWorkflow(f.cwd, 'task', args)).rejects.toThrow('INTERACTIVE_REQUIRED')
-  await expect(runWorkflow(f.cwd, 'task', ['status', 'demo', '--read-only'])).rejects.toThrow('INVALID_ARGUMENT')
+  await expect(runWorkflow(f.cwd, 'task', ['status', 'demo', '--read-only'])).resolves.toMatchObject({readOnly:true})
+  for(const action of ['finish','pause','bind','cancel'])
+    await expect(runWorkflow(f.cwd,'task',[action,'demo','--read-only'])).rejects.toThrow('INVALID_ARGUMENT')
 })
 it('设计差异查询不刷新状态，错误旧编号不消耗当前编号', async () => {
   const f = fixture()

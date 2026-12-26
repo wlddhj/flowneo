@@ -79,7 +79,10 @@ function taskDetails(cwd: string, slug: string, session: string | null, repair: 
     if (current.pendingEvidence.length)
       issues.push('RECONCILE_REQUIRED ' + current.pendingEvidence.length + ' 项待核对，请执行 task reconcile ' + slug)
     for (const b of current.blockers)
-      if (/WORKTREE_UNAVAILABLE|STALE_REQUEST|INVALID_STATE|REJECTED_REQUEST/.test(b)) issues.push(b)
+      if (
+        /WORKTREE_UNAVAILABLE|STALE_REQUEST|INVALID_STATE|REJECTED_REQUEST|STOP_PENDING|DESIGN_REVIEW_REQUIRED/.test(b)
+      )
+        issues.push(b)
     if (read(cwd, '.flow-neo/runtime/archive-' + slug + '.json') !== undefined)
       issues.push('RECOVERY_REQUIRED 归档事务尚未完成')
     return {

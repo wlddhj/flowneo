@@ -13,7 +13,7 @@ import {
 } from './observations.ts'
 export type { Observation } from './observations.ts'
 import { contains, files, overlaps, projectPath } from './design.ts'
-import { claims, stopping, sessionPending } from './claims.ts'
+import { claims, stopping, sessionPending, requireFree } from './claims.ts'
 import { refresh, writable } from './engine.ts'
 import { readBinding, touchBinding } from './tasks.ts'
 import { done, requireFlow, stageOf, type Workflow } from './workflow.ts'
@@ -338,6 +338,7 @@ export function preTool(cwd: string, sid: string | null, input: ToolInput, entry
         let reason: string | undefined
         try {
           check(cwd, w, sid, op, input.tool_name ?? '')
+          if (w.state === 'implementing') requireFree(cwd, w, false)
           requireFlow(!stopping(cwd, w), 'PAUSED 待处理停止请求')
           if (
             w.policy.guard === 'required' &&

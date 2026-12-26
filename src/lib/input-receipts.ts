@@ -36,6 +36,23 @@ export function rejectRequest(cwd: string, sid: string, request: string, ref: st
 export function rejected(cwd: string, w: Workflow, request?: string) {
   return !!(request && w.ownerSession && read(cwd, deniedPath(w.projectId, w.ownerSession, request)) !== undefined)
 }
+// 投递锁释放后再裁决。与 reserve 使用同一把短锁，不能否决另一投递已取得的预留。
+export function rejectUnreserved(cwd: string, w: Workflow, sid: string, request: string, ref: string) {
+  if (operationCode(w) !== request) return false
+  return inputLock(cwd, w.taskId, () => {
+    const latest = load(cwd, w.slug)
+    if (
+      latest.taskId !== w.taskId ||
+      latest.seq !== w.seq ||
+      latest.bindingEpoch !== w.bindingEpoch ||
+      latest.ownerSession !== sid ||
+      operationCode(latest) !== request
+    )
+      return false
+    rejectRequest(cwd, sid, request, ref)
+    return true
+  })
+}
 // 只读查询不换号。第一次显式刷新在原有登记锁内重新核对，再使旧号失效。
 export function refreshRejected(cwd: string, w: Workflow) {
   const request = operationCode(w)

@@ -47,11 +47,13 @@ function oldWorkflows(dir, old, version) {
       assert.equal(read(file(base + state.legacy.backup + '/03-task-record.md')), 'legacy')
     }
   }
-  if (!['0.9.0', '0.9.1', '0.9.2', '0.9.3'].includes(version)) return () => {}
+  if (!['0.9.0', '0.9.1', '0.9.2', '0.9.3', '0.9.4'].includes(version)) return () => {}
   const sections = (titles) => titles.map((s) => '## ' + s + '\nA1 文件变更检查\n').join('\n')
   const data = (value) => '\n~~~flowneo\n' + JSON.stringify(value) + '\n~~~\n'
   const samples = []
-  for (const name of ['running', 'sealed', 'paused', 'approved', 'retained']) {
+  const tasks = ['running', 'sealed', 'paused', 'approved', 'retained']
+  if (version === '0.9.4') tasks.push('queued', 'review-again')
+  for (const name of tasks) {
     const base = '.flow-neo/tasks/' + name + '/'
     const call = (group, action) =>
       JSON.parse(run(dir, join(old, 'node_modules/.bin/flowneo'), [group, action, name, '--session', name]))
@@ -111,6 +113,21 @@ function oldWorkflows(dir, old, version) {
           input: JSON.stringify({ session_id: name, turn_id: 'keep', prompt: '保留 ' + delivered.requestId }),
         })
     }
+    if (name === 'queued' || name === 'review-again') {
+      const lock = file('.flow-neo/runtime/task-' + name + '.lock')
+      if (name === 'queued') put(lock, JSON.stringify({ pid: process.pid }))
+      try {
+        const result = run(dir, process.execPath, [file('.claude/flowneo/hooks/user-prompt-submit.js')], {
+          input: JSON.stringify({
+            session_id: name, turn_id: 'before-upgrade',
+            prompt: name === 'queued' ? '请先不要修改任何文件' : '先给我看完整方案，确认后再开发',
+          }),
+        })
+        assert.match(result, name === 'queued' ? /已登记停写/ : /已停写/)
+      } finally {
+        if (name === 'queued') rmSync(lock)
+      }
+    }
     samples.push({
       name,
       base,
@@ -120,6 +137,12 @@ function oldWorkflows(dir, old, version) {
   }
   return () => {
     for (const { name, base, raw, plan } of samples) {
+      if (name === 'queued' || name === 'review-again') {
+        const before = cli('task', 'status', name, '--session', name, '--read-only')
+        assert.equal(before.refreshRequired, true)
+        assert.equal(before.effectiveStopLevel, name === 'queued' ? 'all-files' : 'design')
+        assert.equal(read(file(base + 'workflow.json')), raw)
+      }
       const state = cli('task', 'status', name, '--session', name)
       const after = read(file(base + 'workflow.json'))
       const previousState = JSON.parse(raw)
@@ -127,6 +150,22 @@ function oldWorkflows(dir, old, version) {
       assert.equal(state.verificationScope, 'content-only')
       assert.equal(state.runId, previousState.execution?.runId)
       assert.deepEqual(state.decision, previousState.decision)
+      if (name === 'queued' || name === 'review-again') {
+        assert.equal(state.canImplement, false)
+        assert.equal(state.seq, previousState.seq + 1)
+        assert.equal(read(file(base + 'revisions/R1/manifest.json')), plan)
+        assert.equal(state.stopLevel, name === 'queued' ? 'all-files' : 'design')
+        if (name === 'review-again') assert.equal(state.designReview.minimumRevision, 2)
+        run(dir, process.execPath, [file('.claude/flowneo/hooks/user-prompt-submit.js')], {
+          input: JSON.stringify({
+            session_id: name, turn_id: 'before-upgrade',
+            prompt: name === 'queued' ? '请先不要修改任何文件' : '先给我看完整方案，确认后再开发',
+          }),
+        })
+        assert.equal(cli('task', 'status', name, '--session', name).seq, state.seq)
+        assert.equal(read(file(base + 'workflow.json')), after)
+        continue
+      }
       if (version === '0.9.0' && name === 'paused') {
         // 0.9.0 尚无暂停编号。首次查询补发编号，原有事件和实施依据必须保留。
         const previous = JSON.parse(raw)

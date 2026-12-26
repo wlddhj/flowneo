@@ -14,7 +14,7 @@ import { revision } from '../lib/design.ts'
 import { reconcileStop, stopPreview } from '../lib/claims.ts'
 import { reserve } from '../lib/input-receipts.ts'
 import { receiptDir, reconcileResult, resultPreview } from '../lib/observations.ts'
-import { create, hash, json, load, matches, pastTasks, read, taskLock } from '../lib/workflow-store.ts'
+import { bindingFile, create, hash, json, load, matches, pastTasks, read, taskLock } from '../lib/workflow-store.ts'
 import { actions, requireFlow, type Action, type Workflow } from '../lib/workflow.ts'
 
 const commands: Record<string, Action> = {
@@ -173,8 +173,9 @@ export async function runWorkflow(cwd: string, group: string, args: string[]) {
   const pure = flags.has('--read-only')
   if (pure)
     requireFlow(
-      (key === 'design show' || key === 'design diff') &&
-        [...flags.keys()].every((f) => ['--session', '--revision', '--read-only'].includes(f)),
+      (key === 'task status' && [...flags.keys()].every((f) => ['--session', '--read-only'].includes(f))) ||
+        ((key === 'design show' || key === 'design diff') &&
+          [...flags.keys()].every((f) => ['--session', '--revision', '--read-only'].includes(f))),
       'INVALID_ARGUMENT --read-only',
     )
   if (key === 'review inspect') {
@@ -278,7 +279,19 @@ export async function runWorkflow(cwd: string, group: string, args: string[]) {
         if (!['task pause', 'task cancel', 'design revoke'].includes(key)) refresh(cwd, current)
         return current
       })
-  if (key === 'task status') return inspect(cwd, w, session)
+  if (key === 'task status') {
+    const binding = () => (session ? read(cwd, bindingFile(session)) : undefined)
+    const original = pure ? binding() : undefined
+    const state = inspect(cwd, w, session)
+    if (pure) {
+      const after = load(cwd, slug)
+      requireFlow(
+        hash(w) === hash(after) && hash(state) === hash(inspect(cwd, after, session)) && original === binding(),
+        'STALE_REQUEST 读取期间任务或证据变化',
+      )
+    }
+    return { ...state, readOnly: pure, observedAt: new Date().toISOString() }
+  }
   const n = Number(flags.get('--revision') ?? w.revision)
   if (key === 'design show' || key === 'design diff') {
     const first = key === 'design show' ? n : Number(flags.get('--revision') ?? w.revision - 1)

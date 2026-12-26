@@ -75,7 +75,7 @@ codex plugin marketplace upgrade flowneo-marketplace
 codex plugin list --marketplace flowneo-marketplace
 ```
 
-在 `flowneo@flowneo-marketplace` 这一行确认状态为 `installed, enabled`，版本号与目标版本一致。比如升级到 v0.9.4 后，`VERSION` 应显示 `0.9.4`。更新命令跟随市场配置的 Git 分支或标签，未固定版本时会获取最新提交。
+在 `flowneo@flowneo-marketplace` 这一行确认状态为 `installed, enabled`，版本号与目标版本一致。比如升级到 v0.9.5 后，`VERSION` 应显示 `0.9.5`。更新命令跟随市场配置的 Git 分支或标签，未固定版本时会获取最新提交。
 
 更新后新建 Codex 会话。若桌面客户端仍显示旧版，请完全退出后重新打开。在 `/hooks` 中核对 FlowNeo 的 Hook 定义，确认来源和命令后再信任。
 
@@ -136,6 +136,7 @@ $flowneo-multi-agent-discussion 管理员切换租户后，登录续期应该保
 | `按推荐批准并开工 8F02B331AC` | 仅补齐允许采用推荐值的未答项，批准并检查开工条件 |
 | `开工 031DFB2658` | 针对已批准的方案或符合条件的免设计任务开工 |
 | `暂停 AA4D0D1723` | 保存断点并发出独立核对编号，也可直接说“先别改代码” |
+| `全部停写 AA4D0D1723` | 用当前号冻结业务写入和 01 至 05 文稿，仍保留必要管理记录 |
 | `恢复 21F4EDD9BA` | 仅解除这个编号对应的暂停原因，保留原阶段与其他限制 |
 | `撤回 AA4D0D1723` | 停止后续受控写入，保留现场 |
 | `归档 406812FE32` 或 `保留 406812FE32` | 仅在交付完成后处理归档选择 |
@@ -143,6 +144,8 @@ $flowneo-multi-agent-discussion 管理员切换租户后，登录续期应该保
 **绑定异常后请先核对任务。** 在已初始化的项目内，输入 Hook 拿到可信会话但找不到有效绑定时，会登记被拒绝的带号决定。恢复原索引后，旧号即使换一个投递编号重送也不会执行。只读查询显示 `REJECTED_REQUEST` 时，先核对 `doctor --session SID`，再运行 `task status SLUG --session SID` 取新号。用户重新决定后才能执行。过期号不消耗当前号。
 
 **分步操作要重新取号。** 例如，批准后查看 `task status SLUG --session SID`，用返回的 `requestId` 单独开工。答题、批准、换绑、暂停、恢复、重新送审及归档决定都会换号。组合操作只完成批准时，等待阻塞解除，再使用当前号开工。已登记的有效号即使执行失败也会失效。单纯查询、过期回复不会消耗新号。
+
+投递锁超时、同编号异文或回执损坏时，系统会为仍有效且未获预留的肯定操作号登记拒绝。已经预留的首次请求保留处理权。不要重送原指令。先核对实际阶段和回执，再刷新取号。如果提示“登记结果未能确认”，立即停手并检查管理目录和锁状态，不能假定已换号或已停写。
 
 输入 Hook 收到可靠事件编号时，重复投递仅展示原回执和当前提示。首次结果为 `pending` 时先核实现场，程序不会后台补办。没有可靠事件编号时，操作号仍可防止重复授权，跨任务重复停写可能需要人工核对。回执只存摘要、目标和结果，暂不自动删除。
 
@@ -159,6 +162,17 @@ $flowneo-multi-agent-discussion 管理员切换租户后，登录续期应该保
 1. 运行 `flowneo task status SLUG --session SID`。`pause.id` 是本次恢复编号，`approvalRequestId` 是设计请求编号。核对 `pause.changes` 的新增、修改、删除及 `pendingEvidence`。现场、批次、绑定或待处理项改变后，原恢复编号失效。
 2. 文件工具缺少结果或返回空值时，同批次可以继续。送审、返工、交接、切换或交付前，由用户在独立终端执行 `flowneo task reconcile SLUG`，根据提示核对文件与证据。发生归属冲突时，受影响的任务立即停写。核对会保留原始未知项，不能代替批准、恢复或归档。
 3. 只在核对后回复“恢复 核对编号”。恢复到 `pending` 仍须批准，恢复到 `approved` 仍须开工。需要改方案时可直接退回设计。`allowedActions` 列出阶段规则，`executableActions` 根据当前阻塞筛选，`nextAction` 指出优先处理项。
+
+### 全文件停写与重审
+
+“暂停全部文件写入”“先不要对任何文件做修改”和 “Please stop editing files.” 会请求全文件停写。也可单独发送 `全部停写 编号`，过期号不改投其他任务。确认回复和实际状态后再行动。停写登记后即保护原实施范围，其他会话在后续受控检查中不得取得重叠范围，独立范围仍可继续。已发出的操作需人工核对。
+
+“只看方案”或“先给我看完整方案，确认后再开发”会保留先审要求。即使遇到锁竞争、切换绑定或后续恢复，免设计策略也不能替代本次审阅。
+
+- 01、02 阶段可准备文稿。待批未修改的设计可重新展示并用新号批准。
+- 已批准的任务先核对未结调用，再退回 02，达到 `designReview.minimumRevision` 指定的最低修订，重新批准后才能开工。
+- 同时要求全文件停写和先审方案时，两项限制分别生效。先核对现场，用户可在独立终端使用 `flowneo task resume SLUG` 选择“仅改方案 编号”。原批次和旧批准不能复用。
+- 升级前停写，备份任务、运行目录、会话和历史。升级后核对唯一入口，旧版明确的 design 暂停保留重审要求。旧版未保存的意图无法还原。降级前先在副本验证旧入口能否识别新限制。
 
 ### 修订与交付
 
@@ -191,7 +205,7 @@ flowneo design diff order-export --revision 1
 - `task list` 查看任务。没有会话 ID 时可显式选中任务查看或准备草稿，匿名工具不继承执行权。需要自动执行前用 `task bind SLUG --session SID` 明确绑定。交接需要用户确认。
 - `task pause SLUG --session SID` 暂停并保留断点。用户可用 `恢复 编号` 或交互终端的 `task resume SLUG` 恢复。
 - `doctor --task SLUG` 核对主状态、绑定、快照和生成摘要。先查看预览，确认后加 `--repair-summary` 备份旧摘要并重建。主状态损坏时保留现场，从可信副本比对，禁止从摘要推断批准。
-- 从 v0.9.0 至 v0.9.3 升级时统一项目与插件入口，先核对 `doctor --session SID` 和任务状态。可验证的旧批准继续有效，缺失的跨轮依据须按提示核对。已交付的旧 05 沿用原规则，旧任务被重复回调卡住时先核对交付证据，再单独归档。
+- 从 v0.9.0 至 v0.9.4 升级时统一项目与插件入口，先核对 `doctor --session SID` 和任务状态。可验证的旧批准继续有效，缺失的跨轮依据须按提示核对。已交付的旧 05 沿用原规则，旧任务被重复回调卡住时先核对交付证据，再单独归档。
 - `task migrate SLUG` 只预览旧任务，核对后追加 `--apply TOKEN` 备份并迁移。已有 03 记录会保留，后续工作需重新授权。历史目录保持只读。
 - `archive move SLUG` 可稍后迁移已保留的任务。迁移中断用 `archive recover SLUG`。源和目标有冲突时保留两处，待人工核对。
 
@@ -216,6 +230,10 @@ flowneo design diff order-export --revision 1
 - 确认原操作已停止后，由用户在独立终端运行 `flowneo task reconcile-result --record ID`。核对当前文件和影响范围。结果来源保持未知，新证据会再次触发保护。
 
 ### 只读审查与版本核对
+
+使用 `flowneo task status SLUG --session SID --read-only` 排查当前状态。省略会话时按未绑定观察者展示。该命令不创建锁、不消费停写事件、不刷新操作号。读取期间现场改变时请重新查询。
+
+`readOnly` 表示只读查询，`observedAt` 记录观察时点。`stopLevel` 是已保存的停写层级，`effectiveStopLevel` 还包含待合并的停写。`requireDesign` 指本轮新增的先审要求。`refreshRequired` 为真时，先检查阻塞原因，必要时执行不带 `--read-only` 的默认查询。默认查询可能因外部变化增加暂停、更新序号和换号。只读结果不能替代操作前的再次核验。
 
 ```sh
 flowneo review inspect SLUG --session SID --run-id RUN_ID --limit 100

@@ -195,7 +195,7 @@ function invalidate(w, op, stage, reason, evidence) {
   delete w.execution;
   w.checks = {};
   w.artifacts = w.artifacts.slice(0, stage - 1);
-  if (stage === 2) w.policy.designMode = "required";
+  if (stage === 2 || w.designReview) w.policy.designMode = "required";
   record(w, op, "invalidate", stage === 1 ? "exploring" : "draft", reason, evidence);
   if (revokedDecisionId) w.log.at(-1).revokedDecisionId = revokedDecisionId;
 }
@@ -219,35 +219,45 @@ var stopDir = (w) => ".flow-neo/runtime/stops/" + w.taskId;
 function stops(cwd, w) {
   return names(cwd, stopDir(w)).filter((f) => f.endsWith(".json"));
 }
-function drainStops(cwd, w) {
-  const paths = [];
-  for (const file of stops(cwd, w)) {
+function taskStops(cwd, w, files2 = stops(cwd, w)) {
+  return files2.map((file) => {
     const path = stopDir(w) + "/" + file;
     const raw = read(cwd, path);
     if (!raw) throw Error("INVALID_STATE \u505C\u5199\u8BB0\u5F55");
     const item2 = JSON.parse(raw);
     requireFlow(
-      item2.taskId === w.taskId && item2.projectId === w.projectId && item2.epoch <= w.bindingEpoch && typeof item2.ref === "string" && file === hash(item2.ref) + ".json",
+      item2.taskId === w.taskId && item2.projectId === w.projectId && item2.epoch <= w.bindingEpoch && typeof item2.ref === "string" && file === hash(item2.ref) + ".json" && validStop(item2),
       "INVALID_STATE \u505C\u5199\u8BB0\u5F55"
     );
-    if (!done(w) && !w.log.some((e) => e.actionId === item2.ref)) {
-      if (!w.holds.includes("paused")) w.holds.push("paused");
-      requireFlow(
-        item2.level === void 0 || ["all-files", "development", "design"].includes(item2.level),
-        "INVALID_STATE \u505C\u5199\u5C42\u7EA7"
-      );
-      if (item2.level && (item2.level === "all-files" || w.stopLevel !== "all-files" && w.stopLevel !== "design"))
-        w.stopLevel = item2.level;
-      record(w, { actionId: item2.ref, fingerprint: "stop" }, "pause", w.state, "\u7528\u6237\u8BF7\u6C42\u505C\u5199", {
-        source: w.context === "simulation" ? "simulation" : "host_input",
-        ref: item2.ref
-      });
-    }
-    paths.push(path);
+    return { path, item: item2 };
+  });
+}
+function validStop(e) {
+  return (e.level === void 0 || ["all-files", "development", "design"].includes(e.level)) && (e.requireDesign === void 0 || typeof e.requireDesign === "boolean");
+}
+function stronger(a, b) {
+  const levels = ["development", "design", "all-files"];
+  return levels.indexOf(b ?? "") > levels.indexOf(a ?? "") ? b : a;
+}
+function drainStops(cwd, w, apply) {
+  const entries = taskStops(cwd, w).sort(
+    (a, b) => Number(b.item.level === "all-files") - Number(a.item.level === "all-files")
+  );
+  for (const { item: item2 } of entries) {
+    if (done(w) || w.log.some((e) => e.actionId === item2.ref)) continue;
+    apply(item2);
   }
   return () => {
-    for (const path of paths) rmSync2(join2(cwd, path), { force: true });
+    for (const { path } of entries) rmSync2(join2(cwd, path), { force: true });
   };
+}
+function mergeStop(w, item2) {
+  if (!w.holds.includes("paused")) w.holds.push("paused");
+  w.stopLevel = stronger(w.stopLevel, item2.level);
+  record(w, { actionId: item2.ref, fingerprint: "stop" }, "pause", w.state, "\u7528\u6237\u8BF7\u6C42\u505C\u5199", {
+    source: w.context === "simulation" ? "simulation" : "host_input",
+    ref: item2.ref
+  });
 }
 
 // src/lib/tasks.ts
@@ -433,7 +443,7 @@ function load(cwd, slug, root = taskRoot(slug)) {
   requireFlow(
     w?.schemaVersion === 1 && w.slug === slug && Object.hasOwn(stages, w.state) && w.projectId === projectId(cwd) && typeof w.task === "string" && w.task.trim() && typeof w.taskId === "string" && /^[a-f0-9-]{36}$/.test(w.taskId) && Number.isInteger(w.bindingEpoch) && w.bindingEpoch > 0 && Number.isInteger(w.revision) && w.revision >= 0 && (!w.execution || /^[a-f0-9-]{36}$/.test(w.execution.runId)) && (w.batches === void 0 || Array.isArray(w.batches) && w.batches.every((b) => /^[a-f0-9-]{36}$/.test(b?.runId) && /^[a-f0-9]{64}$/.test(b.digest))) && (!w.pause || w.holds?.includes(w.pause.reason) && /^[A-F0-9]{10}$/.test(w.pause.id) && typeof w.pause.signature === "string") && (!w.design || Array.isArray(w.design.scope) && Array.isArray(w.design.tasks) && Array.isArray(w.design.questions) && w.design.answers && typeof w.design.answers === "object") && (!["pending", "approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(
       w.state
-    ) || w.design) && (!["approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.decision) && (!["implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.execution) && /^[A-F0-9]{10}$/.test(w.requestId) && w.seq > 0 && w.seq === w.log?.length && Array.isArray(w.log) && w.checks && typeof w.checks === "object" && !Array.isArray(w.checks) && w.log.every((e, i) => e?.seq === i + 1 && e.from === (i ? w.log[i - 1].to : "exploring")) && w.log.at(-1)?.to === w.state && Array.isArray(w.holds) && (w.stopLevel === void 0 || ["all-files", "development", "design"].includes(w.stopLevel) && w.holds.includes("paused")) && w.holds.every((h) => typeof h === "string" && h.length > 0) && Array.isArray(w.artifacts) && ["required", "waiver"].includes(w.policy?.designMode) && ["required", "waiver"].includes(w.policy.reviewMode) && ["prompt", "auto", "manual"].includes(w.policy.archiveStrategy) && ["auto", "required"].includes(w.policy.guard) && ["ordinary", "simulation"].includes(w.context) && w.context === "simulation" === isSimulation(cwd),
+    ) || w.design) && (!["approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.decision) && (!["implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.execution) && /^[A-F0-9]{10}$/.test(w.requestId) && w.seq > 0 && w.seq === w.log?.length && Array.isArray(w.log) && w.checks && typeof w.checks === "object" && !Array.isArray(w.checks) && w.log.every((e, i) => e?.seq === i + 1 && e.from === (i ? w.log[i - 1].to : "exploring")) && w.log.at(-1)?.to === w.state && Array.isArray(w.holds) && (w.designReview === void 0 || typeof w.designReview?.ref === "string" && w.designReview.ref.length > 0 && Number.isSafeInteger(w.designReview.revision) && w.designReview.revision >= 0 && w.designReview.revision <= w.revision && Number.isSafeInteger(w.designReview.minimumRevision) && w.designReview.minimumRevision >= 1 && w.designReview.minimumRevision <= w.revision + 1 && w.designReview.minimumRevision >= w.designReview.revision) && (w.stopLevel === void 0 || ["all-files", "development", "design"].includes(w.stopLevel) && w.holds.includes("paused")) && w.holds.every((h) => typeof h === "string" && h.length > 0) && Array.isArray(w.artifacts) && ["required", "waiver"].includes(w.policy?.designMode) && ["required", "waiver"].includes(w.policy.reviewMode) && ["prompt", "auto", "manual"].includes(w.policy.archiveStrategy) && ["auto", "required"].includes(w.policy.guard) && ["ordinary", "simulation"].includes(w.context) && w.context === "simulation" === isSimulation(cwd),
     "INVALID_STATE " + slug
   );
   if (w.ownerSession !== null) assertSessionId(w.ownerSession);
@@ -512,6 +522,11 @@ function projectPath(cwd, raw, allowTask = false) {
   }
   return rel;
 }
+var contains = (scope, path) => scope.some((s) => s.endsWith("/") ? path.startsWith(s) : path === s);
+var overlaps = (a, b) => {
+  const fold = (s) => s.normalize().toLowerCase();
+  return a.some((x) => b.some((y) => contains([fold(x)], fold(y)) || contains([fold(y)], fold(x))));
+};
 function validateScope(cwd, s) {
   requireFlow(
     typeof s === "string" && !isAbsolute(s) && s.replace(/\/$/, "") === projectPath(cwd, s),
@@ -898,6 +913,45 @@ function pendingEvidence(cwd, w) {
   return list;
 }
 var unknownDir = ".flow-neo/runtime/unassigned";
+var reviewDir = ".flow-neo/runtime/result-receipts";
+function unknownRecord(cwd, id) {
+  requireFlow(/^[a-f0-9]{64}$/.test(id), "INVALID_ARGUMENT --record");
+  const raw = read(cwd, unknownDir + "/" + id + ".json");
+  if (raw === void 0) return;
+  const row = JSON.parse(raw);
+  const reports = [row, ...Object.values(row.conflicts ?? {})];
+  requireFlow(
+    typeof row.id === "string" && reports.every(
+      (r) => Array.isArray(r.paths) && r.paths.every((p) => typeof p === "string") && typeof r.result === "string"
+    ),
+    "INVALID_STATE \u672A\u5F52\u5C5E\u56DE\u8C03"
+  );
+  const fingerprint = hash(row);
+  const receipt = read(cwd, reviewDir + "/" + id + "/" + fingerprint + ".json");
+  if (receipt !== void 0) {
+    const saved = JSON.parse(receipt);
+    requireFlow(
+      saved.record === id && saved.fingerprint === fingerprint && saved.source === "local_interactive",
+      "INVALID_STATE \u56DE\u8C03\u6838\u5BF9\u8BB0\u5F55"
+    );
+    return;
+  }
+  return {
+    record: id,
+    origin: row.origin,
+    fingerprint,
+    paths: [...new Set(reports.flatMap((r) => r.paths))],
+    evidenceCount: reports.length,
+    tool: row.tool,
+    at: row.at
+  };
+}
+function resultHolds(cwd, ranges) {
+  return names(cwd, unknownDir).filter((f) => f.endsWith(".json")).flatMap((f) => {
+    const item2 = unknownRecord(cwd, f.slice(0, -5));
+    return item2 && (!ranges || overlaps(ranges, item2.paths)) ? [item2] : [];
+  });
+}
 
 // src/lib/engine.ts
 import { randomUUID as randomUUID6 } from "node:crypto";
@@ -945,12 +999,7 @@ function stopContext(cwd, w, pendingPaths = []) {
     return { treeDigest: void 0, unavailable: "WORKTREE_UNAVAILABLE \u8BF7\u6838\u5BF9\u8303\u56F4\u3001\u6587\u4EF6\u7C7B\u578B\u6216\u5386\u53F2\u4F9D\u636E" };
   }
 }
-function updatePause(cwd, w, external = false) {
-  if (!w.holds.includes("paused")) delete w.stopLevel;
-  if (!w.holds.length || done(w)) {
-    delete w.pause;
-    return;
-  }
+function pauseObservation(cwd, w) {
   let context;
   let events;
   try {
@@ -972,6 +1021,15 @@ function updatePause(cwd, w, external = false) {
     context,
     events
   ]);
+  return { context, signature };
+}
+function updatePause(cwd, w, external = false) {
+  if (!w.holds.includes("paused")) delete w.stopLevel;
+  if (!w.holds.length || done(w)) {
+    delete w.pause;
+    return;
+  }
+  const { context, signature } = pauseObservation(cwd, w);
   if (w.pause?.signature === signature()) return;
   if (external)
     record(w, { actionId: randomUUID6(), fingerprint: signature() }, "checkpoint", w.state, "\u73B0\u573A\u6216\u6838\u5BF9\u5BF9\u8C61\u5DF2\u53D8\u5316");
@@ -994,7 +1052,27 @@ function refresh(cwd, w) {
   refreshRejected(cwd, w);
   if (done(w)) return;
   const seq = w.seq;
-  const clear = drainStops(cwd, w);
+  if (w.stopLevel === "design" && !w.designReview) {
+    const ref = randomUUID6();
+    requestReview(cwd, w, ref);
+    record(w, { actionId: ref, fingerprint: "require-design" }, "require-design", w.state, "\u4FDD\u7559\u65E7\u7248\u91CD\u5BA1\u8981\u6C42");
+  }
+  const clear = drainStops(cwd, w, (item2) => {
+    if (item2.requireDesign || item2.level === "design") {
+      if (requestReview(cwd, w, item2.ref, item2.level === "design")) return;
+      if (item2.level === "design" && !w.decision) {
+        record(
+          w,
+          { actionId: item2.ref, fingerprint: "require-design" },
+          "require-design",
+          w.state,
+          "\u7528\u6237\u8981\u6C42\u5148\u5BA1\u9605\u65B9\u6848"
+        );
+        return;
+      }
+    }
+    mergeStop(w, item2);
+  });
   if (w.seq !== seq) {
     updatePause(cwd, w);
     save(cwd, w);
@@ -1030,6 +1108,21 @@ function refresh(cwd, w) {
   }
   updatePause(cwd, w, seq === w.seq);
   if (w.seq !== seq) save(cwd, w);
+}
+function requestReview(cwd, w, ref, allowReturn = true) {
+  const floor = w.state === "pending" ? w.revision : w.revision + 1;
+  w.designReview = { ref, revision: w.revision, minimumRevision: Math.max(w.designReview?.minimumRevision ?? 0, floor) };
+  if (!w.design) {
+    w.policy.designMode = "required";
+    w.policy.policySource = "explicit";
+  } else if (allowReturn && w.policy.designMode === "waiver" && !w.holds.length && !pendingEvidence(cwd, w).length && !resultHolds(cwd, w.design.scope).length) {
+    legacyGap(w);
+    rememberRun(cwd, w);
+    invalidate(w, { actionId: ref, fingerprint: "require-design" }, 2, "\u7528\u6237\u8981\u6C42\u5148\u5BA1\u9605\u65B9\u6848");
+    w.policy.policySource = "explicit";
+    return true;
+  }
+  return false;
 }
 
 // src/lib/guard.ts

@@ -5,9 +5,16 @@ import { parseSessionId, readBinding } from '../lib/tasks.ts'
 import { hash, json, load, put, read, taskRoot, taskLock, matches } from '../lib/workflow-store.ts'
 import { pendingEvidence } from '../lib/observations.ts'
 import { queueSessionStop, queueStop } from '../lib/claims.ts'
-import { command, execute, inspect, refresh, requireDesign } from '../lib/engine.ts'
-import { code, parseIntent, stopRequested, designRequested, allFilesStop } from '../lib/approval.ts'
-import { observeInput, receiveInput, reliableId, rejectRequest, reserve } from '../lib/input-receipts.ts'
+import { command, execute, inspect, refresh } from '../lib/engine.ts'
+import { code, parseIntent, stopRequested, restrictions } from '../lib/approval.ts'
+import {
+  observeInput,
+  receiveInput,
+  reliableId,
+  rejectRequest,
+  rejectUnreserved,
+  reserve,
+} from '../lib/input-receipts.ts'
 import { done, type Workflow } from '../lib/workflow.ts'
 
 const cwd = process.cwd()
@@ -17,8 +24,9 @@ let queued = false
 let stopping = false
 function processInput(sid: string, prompt: string, delivery: unknown) {
   const intent = parseIntent(prompt)
-  const design = designRequested(prompt)
-  stopping = !intent && stopRequested(prompt)
+  const restriction = restrictions(prompt)
+  const design = !intent && restriction.design
+  stopping = !intent && restriction.stop
   let w: Workflow | undefined
   try {
     const slug = readBinding(cwd, sid)
@@ -34,40 +42,56 @@ function processInput(sid: string, prompt: string, delivery: unknown) {
     stopping = false
     return ''
   }
-  const level = allFilesStop(prompt) ? 'all-files' : design ? 'design' : 'development'
-  const force = level !== 'all-files' && design && w?.policy.designMode === 'waiver' && !intent
-  stopping = stopping || force || (intent?.action === 'pause' && (!w || code(w) === intent.request))
+  const level = intent?.allFiles ? 'all-files' : restriction.level
+  stopping = stopping || (intent?.action === 'pause' && (!w || code(w) === intent.request))
   if (!intent && !stopping) {
     if (!w && design) rememberDesign()
     if (w && !done(w) && /(?:批准|确认|开工|归档).*[0-9A-F]{10}/u.test(prompt))
       return '本次输入未匹配完整命令，没有生效。请核对当前任务和编号，单独回复操作，或在独立终端确认。'
     return ''
   }
-  const entry = receiveInput(
-    cwd,
-    sid,
-    delivery,
-    prompt,
-    force ? 'require-design' : (intent?.action ?? 'pause'),
-    w,
-    stopping
-      ? (ref) => {
-          if (!w) queued = queueSessionStop(cwd, sid, ref, level, intent?.request)
-          else if (!done(w)) {
-            try {
-              queued = queueStop(cwd, w, sid, ref, level)
-            } catch {
-              queued = queueSessionStop(cwd, sid, ref, level, intent?.request)
-              w = undefined
+  function failRegistration(error: unknown): never {
+    if (w && intent?.request && !['pause', 'cancel', 'revoke', 'revise'].includes(intent.action)) {
+      let refused
+      try {
+        refused = rejectUnreserved(cwd, w, sid, intent.request, hash([sid, delivery, intent.request]))
+      } catch (reason) {
+        throw Error('登记结果未能确认，请立即停手并核对原操作。' + String(reason))
+      }
+      if (refused) throw Error('旧号已拒绝，请先核对任务状态并重新取号。' + String(error))
+    }
+    throw error
+  }
+  let entry: ReturnType<typeof receiveInput>
+  try {
+    entry = receiveInput(
+      cwd,
+      sid,
+      delivery,
+      prompt,
+      design ? 'require-design' : (intent?.action ?? 'pause'),
+      w,
+      stopping
+        ? (ref) => {
+            if (!w) queued = queueSessionStop(cwd, sid, ref, level, intent?.request, design)
+            else if (!done(w)) {
+              try {
+                queued = queueStop(cwd, w, sid, ref, level, design)
+              } catch {
+                queued = queueSessionStop(cwd, sid, ref, level, intent?.request, design)
+                w = undefined
+              }
             }
+            return queued
           }
-          return queued
-        }
-      : undefined,
-    // 已预留但尚未发布的号也会与当前号不同。已绑定请求交由预留机制判定，
-    // 否则并发重投会把首次合法操作当成“绑定异常”撤销。
-    !w && intent?.action !== 'pause' ? intent?.request : undefined,
-  )
+        : undefined,
+      // 已预留但尚未发布的号也会与当前号不同。已绑定请求交由预留机制判定，
+      // 否则并发重投会把首次合法操作当成“绑定异常”撤销。
+      !w && intent?.action !== 'pause' ? intent?.request : undefined,
+    )
+  } catch (error) {
+    return failRegistration(error)
+  }
   if (entry.replay) {
     stopping = false
     return (
@@ -94,7 +118,6 @@ function processInput(sid: string, prompt: string, delivery: unknown) {
         stopping = false
         return ''
       }
-      if (force) requireDesign(cwd, slug, sid, ref)
       const current = taskLock(cwd, slug, () => {
         const current = load(cwd, slug)
         if (current.taskId !== w!.taskId || !matches(cwd, current, sid)) throw Error('BINDING_CONFLICT')
@@ -104,9 +127,11 @@ function processInput(sid: string, prompt: string, delivery: unknown) {
       finish(current)
       const changes = current.pause?.changes
       stopping = false
-      if (force) return '本任务必须先展示方案，使用 task status 核对当前阶段。'
+      if (design && !current.holds.length) return '本任务必须先展示方案，使用 task status 核对当前阶段。'
       return (
         '已停写，请核对 ' +
+        (current.stopLevel ?? 'unknown') +
+        ' ' +
         code(current) +
         '，原因 ' +
         current.holds.join('、') +
@@ -124,7 +149,13 @@ function processInput(sid: string, prompt: string, delivery: unknown) {
     c.session = sid
     c.actionId = ref
     c.implicitSeq = true
-    if (!w.log.some((e) => e.actionId === ref)) c.reservation = reserve(cwd, w, intent, ref)
+    if (!w.log.some((e) => e.actionId === ref)) {
+      try {
+        c.reservation = reserve(cwd, w, intent, ref)
+      } catch (error) {
+        failRegistration(error)
+      }
+    }
     const result = execute(cwd, slug, c)
     const receipt = finish(result)
     return 'FlowNeo 用户操作结果 ' + json({ ...inspect(cwd, result), outcome: receipt.outcome, replayed: false })
@@ -155,7 +186,7 @@ try {
       try {
         observeInput(cwd, sessionId)
       } catch (e) {
-        if (!stopRequested(prompt)) {
+        if (!stopRequested(prompt) && parseIntent(prompt)?.action !== 'pause') {
           // 观测标记与拒绝凭证独立。标记损坏时仍要阻止同一操作号日后生效。
           const intent = parseIntent(prompt)
           if (intent?.request)

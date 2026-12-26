@@ -1,5 +1,6 @@
 import * as projectFiles from '../src/lib/install-files.ts'
-import { create } from '../src/lib/workflow-store.ts'
+import { queueSessionStop } from '../src/lib/claims.ts'
+import { create, hash } from '../src/lib/workflow-store.ts'
 import { postTool } from '../src/lib/guard.ts'
 import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, utimesSync } from 'node:fs'
@@ -96,6 +97,23 @@ it('单次任务列表只遍历一次待归属记录，下次查询仍看到新�
       expect(listTasks(dir)).toHaveLength(10)
       expect(reads.mock.calls.filter(([, file]) => file.includes('/runtime/unassigned/') && file.endsWith('.json'))).toHaveLength(count)
       report(count)
+    }
+  } finally {
+    reads.mockRestore()
+  }
+})
+
+it('列表只读一次会话停写集合，新查询可见新增事件且不会误伤其他会话', () => {
+  for (let i = 0; i < 10; i++) create(dir, 'task' + i, 's' + i)
+  for (let i = 0; i < 40; i++) queueSessionStop(dir, 's0', hash(i), 'all-files')
+  const reads = vi.spyOn(projectFiles, 'readProjectFile')
+  try {
+    for (const count of [40, 41]) {
+      reads.mockClear()
+      const paused = listTasks(dir).filter((t) => t.paused).map((t) => t.slug)
+      expect(paused).toEqual(count === 40 ? ['task0'] : ['task0', 'task1'])
+      expect(reads.mock.calls.filter(([, file]) => file.includes('/session-stops/') && file.endsWith('.json'))).toHaveLength(count)
+      queueSessionStop(dir, 's1', hash(count), 'all-files')
     }
   } finally {
     reads.mockRestore()

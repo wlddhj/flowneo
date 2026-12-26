@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { readProjectFile } from './install-files.ts'
 import { load, matches, projectLock, read, bindingFile } from './workflow-store.ts'
 import { overlaps } from './design.ts'
-import { stopping } from './claims.ts'
+import { stopping, sessionStopIndex } from './claims.ts'
 import { pendingEvidence, resultHolds } from './observations.ts'
 import { stageOf, type Workflow } from './workflow.ts'
 
@@ -82,6 +82,7 @@ export function listTasks(cwd: string): TaskSummary[] {
   if (!existsSync(dir)) return []
   const out: TaskSummary[] = []
   // 只在一次列表查询中复用。执行及写前检查仍从磁盘加载最新证据。
+  let stops: ReturnType<typeof sessionStopIndex> | undefined
   let results: ReturnType<typeof resultHolds> | undefined
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue
@@ -90,7 +91,7 @@ export function listTasks(cwd: string): TaskSummary[] {
       const current = readProjectFile(cwd, root + 'workflow.json')
       if (current) {
         const w = load(cwd, entry.name)
-        const paused = !!w.holds.length || stopping(cwd, w)
+        const paused = !!w.holds.length || stopping(cwd, w, (stops ??= sessionStopIndex(cwd)))
         const group = ['retained', 'cancelled', 'archived'].includes(w.state)
           ? 'closed'
           : paused

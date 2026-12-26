@@ -6,7 +6,7 @@ import { homedir, tmpdir as tmpdir2 } from "node:os";
 import { join as join8 } from "node:path";
 
 // package.json
-var version = "0.9.4";
+var version = "0.9.5";
 
 // benchmarks/src/arms.ts
 import { fileURLToPath } from "node:url";
@@ -1534,7 +1534,7 @@ function simulationPrompt(cwd, sid, run) {
   const current = tasks(cwd, "tasks").filter((t) => t.w.ownerSession === sid && t.w.context === "simulation");
   if (current.length !== 1) return;
   const { w } = current[0];
-  if (w.holds.length) return;
+  if (w.holds.length || w.designReview && w.revision < w.designReview.minimumRevision) return;
   if (w.state === "archive_pending") return "\u5F52\u6863 " + code(w);
   if (w.state === "approved") return "\u5F00\u5DE5 " + code(w);
   if (w.state === "pending" && w.design) {

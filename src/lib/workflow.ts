@@ -127,6 +127,7 @@ export interface Workflow {
   seq: number
   updated: string
   holds: string[]
+  designReview?: { ref: string; revision: number; minimumRevision: number }
   stopLevel?: 'all-files' | 'development' | 'design'
   pause?: Pause
   batches?: RunReference[]
@@ -182,7 +183,9 @@ export function actions(w: Workflow): Action[] {
       ...(w.design && w.stopLevel !== 'all-files' ? ['revise' as const, 'rescope' as const] : []),
     ]
   const allowed: Action[] = [...transitions[w.state], 'pause', 'cancel', 'bind']
-  return allowed.filter((a) => !(a === 'start' && w.state === 'exploring' && w.policy.designMode !== 'waiver'))
+  return allowed.filter(
+    (a) => !(a === 'start' && w.state === 'exploring' && (w.policy.designMode !== 'waiver' || !!w.designReview)),
+  )
 }
 export function initial(
   task: string,
@@ -259,7 +262,7 @@ export function invalidate(w: Workflow, op: Operation, stage: 1 | 2, reason: str
   delete w.execution
   w.checks = {}
   w.artifacts = w.artifacts.slice(0, stage - 1)
-  if (stage === 2) w.policy.designMode = 'required'
+  if (stage === 2 || w.designReview) w.policy.designMode = 'required'
   record(w, op, 'invalidate', stage === 1 ? 'exploring' : 'draft', reason, evidence)
   if (revokedDecisionId) w.log.at(-1)!.revokedDecisionId = revokedDecisionId
 }

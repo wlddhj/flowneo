@@ -87,6 +87,10 @@ export function reviewView(cwd: string, slug: string, session: string | null, fl
     verificationScope: state.verificationScope,
     modeChecked: state.modeChecked,
     blockers: state.blockers,
+    effectiveStopLevel: state.effectiveStopLevel,
+    designReview: state.designReview,
+    requireDesign: state.requireDesign,
+    refreshRequired: state.refreshRequired,
     occupation: state.occupation && {
       ...state.occupation,
       paths: state.occupation.paths.slice(0, limit),
