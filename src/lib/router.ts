@@ -110,7 +110,7 @@ export function buildTurnReminder(cwd: string, sessionId: string | null): string
       refresh(cwd, w)
       if (!matches(cwd, w, sessionId)) return 'FlowNeo 绑定失效。请重新交接。'
       touchBinding(cwd, w, sessionId)
-      const view = inspect(cwd, w)
+      const view = inspect(cwd, w, sessionId)
       if (
         !config.reminders.perTurn &&
         !view.blockers.length &&
@@ -137,7 +137,8 @@ export function buildTurnReminder(cwd: string, sessionId: string | null): string
         ' · 写前覆盖 ' +
         view.guardCoverage +
         ' · 输入 ' +
-        view.inputCoverage +
+        view.inputEvidence.status +
+        (view.effectiveDraftFrozen ? ' · 文稿冻结' : '') +
         (w.state === 'exploring' && config.stages.multiAgentDiscussion
           ? ' · 调用一次 flowneo-multi-agent-discussion'
           : '')

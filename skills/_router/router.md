@@ -33,6 +33,7 @@
 - 全部停写 编号 命中时 effectiveStopLevel=all-files，含队列中的限制，连文稿也停写。用户可在独立终端 task resume SLUG 选择仅改方案。REJECTED_REQUEST 先核对绑定再查 task status 取号。
 - 每个阶段只用最新 requestId。批准、恢复、交付或有效操作失败后重新取号。重投只展示回执，组合指令部分成功时不得补开工。inputCoverage 与 guardCoverage 分开核对。
 - 会话停写待定时请用户在独立终端 task reconcile-stop --session ID。无归属结果用 task reconcile-result --record ID，保护受影响路径，禁止交接与交付，核对不代替恢复。
+- viewer 与 bindingStatus 分开核对，旁观不交接。effectiveDraftFrozen 时禁止退回解冻。依 resumeOptions 逐项确认，先核对证据与外部变化。输入记录查 inputEvidence。
 - 排查用 task status SLUG --session ID --read-only。refreshRequired 时核实后用默认状态查询刷新。designReview 未满足时旧批准不能开工，按最低修订重新提交并批准。
 - 查询 task status SLUG --session ID 和 design show SLUG --session ID --read-only。任何拒绝均停下并说明原因。不得调用用户确认入口代答，不用模拟、代理、模板或口头转述代替用户。
 - 仅执行当前版本及已选选项。需求变化退回 01，方案变化退回 02。待答、撤回、暂停、失效时不改业务文件。通过 Hook 直接处理用户明确回复，未生效时请用户在独立终端操作。

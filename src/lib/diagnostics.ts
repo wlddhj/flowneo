@@ -1,6 +1,6 @@
 import { stopPreview } from './claims.ts'
 import { resultHolds } from './observations.ts'
-import { inputCoverage } from './input-receipts.ts'
+import { inputCoverage, inputEvidence } from './input-receipts.ts'
 import { validDecision } from './approval.ts'
 import { drift, revision } from './design.ts'
 import { randomUUID } from 'node:crypto'
@@ -12,7 +12,19 @@ import { coverage, inspect } from './engine.ts'
 import { guardPath } from './guard.ts'
 import { listTasks, readBinding } from './tasks.ts'
 import { done, requireFlow } from './workflow.ts'
-import { hash, load, matches, names, pastTasks, put, read, summary, taskLock, taskRoot } from './workflow-store.ts'
+import {
+  bindingFile,
+  hash,
+  load,
+  matches,
+  names,
+  pastTasks,
+  put,
+  read,
+  summary,
+  taskLock,
+  taskRoot,
+} from './workflow-store.ts'
 
 function installation(cwd: string, target: 'claude' | 'codex', issues: string[]) {
   const receiptPath = '.flow-neo/install/' + target + '.json'
@@ -75,7 +87,7 @@ function taskDetails(cwd: string, slug: string, session: string | null, repair: 
     }
     if (!done(w) && w.ownerSession && !matches(cwd, w, w.ownerSession))
       issues.push('BINDING_CONFLICT 请核对绑定并显式交接')
-    const current = inspect(cwd, w, session ?? w.ownerSession)
+    const current = inspect(cwd, w, session)
     if (current.pendingEvidence.length)
       issues.push('RECONCILE_REQUIRED ' + current.pendingEvidence.length + ' 项待核对，请执行 task reconcile ' + slug)
     for (const b of current.blockers)
@@ -171,6 +183,7 @@ export function diagnose(cwd: string, session: string | null, slug?: string, rep
     let indexed: string | null = null
     try {
       indexed = readBinding(cwd, session)
+      if (!indexed && read(cwd, bindingFile(session)) !== undefined) bindingStatus = 'invalid'
     } catch {
       bindingStatus = 'invalid'
     }
@@ -189,7 +202,8 @@ export function diagnose(cwd: string, session: string | null, slug?: string, rep
       const group = tasks.find((t) => t.slug === indexed)?.group
       bindingStatus = group === 'legacy' || group === 'invalid' ? group : 'switched'
     }
-    if (!indexed && candidates.length) bindingStatus = candidates.length > 1 ? 'ambiguous' : 'missing'
+    if (!indexed && bindingStatus !== 'invalid' && candidates.length)
+      bindingStatus = candidates.length > 1 ? 'ambiguous' : 'missing'
     if (!['unbound', 'matched'].includes(bindingStatus))
       issues.push('BINDING_CONFLICT ' + bindingStatus + ' 请按任务核对并在独立终端确认交接')
   }
@@ -211,7 +225,9 @@ export function diagnose(cwd: string, session: string | null, slug?: string, rep
         ' 个回调目标待核对，请执行 task reconcile-result --record ' +
         unresolved[0].record,
     )
-  const input = inputCoverage(cwd, session)
+  const evidence = inputEvidence(cwd, session)
+  const input = inputCoverage(evidence)
+  if (evidence.status === 'invalid') issues.push('INPUT_INVALID 输入观测记录损坏，请核对入口')
   return {
     protocol: 1,
     version,
@@ -224,7 +240,9 @@ export function diagnose(cwd: string, session: string | null, slug?: string, rep
     sessionStop,
     unassigned: unresolved,
     inputCoverage: input,
-    inputGuidance: input === 'unobserved' ? '尚未观测到本会话的输入，核对绑定后请用户在独立终端确认。' : undefined,
+    inputEvidence: evidence,
+    inputGuidance:
+      evidence.status !== 'observed' ? '输入观测 ' + evidence.status + '，核对绑定后请用户在独立终端确认。' : undefined,
     history,
     bindingStatus,
     candidates,

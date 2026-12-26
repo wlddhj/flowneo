@@ -9,6 +9,8 @@ description: FlowNeo 阶段四代码审查。只读核验已完成的变更和�
 
 先确认 task status SLUG --session ID 处于 reviewing，读取 design show SLUG --session ID --read-only、选择表和 03 记录。比对当前 runId、任务全集、累计净变化与本轮差异。核对未知记录、移出范围遗留和核对事件，不把文件差异归因给未确认的调用。存在 pendingEvidence 时先请用户在独立终端核对。审查阶段只允许直接编辑 04-code-review.md。复测需要写入时使用隔离副本或退回 03。
 
+送审前检查 effectiveDraftFrozen 和待核对证据。用户明确禁止修改文稿时只读检查，不通过退回来解冻。
+
 ## 审查清单（逐项执行）
 
 1. 设计一致性：实现与 本任务 02-design-plan.md 逐条比对，偏差按下方规则退回处理

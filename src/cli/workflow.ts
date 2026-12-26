@@ -51,7 +51,8 @@ async function ask(cwd: string, w: Workflow, action: Action): Promise<Intent> {
     const id = code(w)
     if (w.holds.includes('unverified-write'))
       process.stderr.write('请先核对已有差异。恢复即接受当前基线，不追认原有写入。\n')
-    process.stderr.write(json({ cwd, ...inspect(cwd, w), digest: w.design?.digest, scope: w.design?.scope }))
+    const view = inspect(cwd, w)
+    process.stderr.write(json({ cwd, ...view, digest: w.design?.digest, scope: w.design?.scope }))
     if (action === 'reconcile') {
       const preview = reconciliation(cwd, w)
       process.stderr.write('请先确认原操作已经停止，不会再次写入。若无法确认，请退出并保留路径保护。\n')
@@ -78,8 +79,11 @@ async function ask(cwd: string, w: Workflow, action: Action): Promise<Intent> {
       cancel: '取消',
       resume: '恢复',
     }
-    const designOnly = action === 'resume' && w.stopLevel === 'all-files'
-    if (designOnly) label.resume = '恢复 / 仅改方案'
+    const designOnly = action === 'resume' && view.resumeOptions.some((o) => o.action === 'design-only')
+    if (action === 'resume') {
+      requireFlow(view.resumeOptions.length, 'RECONCILE_REQUIRED ' + view.nextAction)
+      label.resume = view.resumeOptions.map((o) => (o.action === 'resume' ? '恢复' : '仅改方案')).join(' / ')
+    }
     if (action === 'approve' && !w.ownerSession) label.approve = '批准 / 按推荐批准'
     const reply = await rl.question('输入动作（' + label[action] + '）和空格及编号 ' + id + '\n')
     if (designOnly && reply === '仅改方案 ' + id) return { action, request: id, designOnly: true }
@@ -87,6 +91,7 @@ async function ask(cwd: string, w: Workflow, action: Action): Promise<Intent> {
     requireFlow(
       choice &&
         choice.request === id &&
+        (action !== 'resume' || view.resumeOptions.some((o) => o.action === 'resume')) &&
         (choice.action === action || (action === 'approve' && w.ownerSession && choice.action === 'approve-start')),
       'CANCELLED',
     )

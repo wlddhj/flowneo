@@ -522,7 +522,7 @@ it('无效绑定不允许自动接管，核实用户后实施任务保持暂停'
   expect(() => execute(f.cwd, 'demo', command(w, { action: 'bind' }))).toThrow('APPROVAL_REQUIRED')
   expect(execute(f.cwd, 'demo', command(w, { action: 'bind' }, local)).holds).toContain('handoff')
 })
-it('出现两个暂停原因时分开核对，不提前接受未审阅的基线', () => {
+it('出现两个暂停原因时先确认外部变化，保留用户暂停直到再次恢复', () => {
   const f = fixture()
   const w = f.pending()
   f.step('pause')
@@ -531,8 +531,11 @@ it('出现两个暂停原因时分开核对，不提前接受未审阅的基线'
   refresh(f.cwd, now)
   expect(now.holds).toHaveLength(2)
   const first = f.step('resume')
-  expect(first.holds).toEqual(['unverified-write'])
-  expect(first.checks.pending).toEqual(w.checks.pending)
+  expect(now.pause?.reason).toBe('unverified-write')
+  expect(first.holds).toEqual(['paused'])
+  expect(first.checks.pending).not.toEqual(w.checks.pending)
+  expect(first.pause?.reason).toBe('paused')
+  expect(first.pause?.id).not.toBe(now.pause?.id)
   const second = f.step('resume')
   expect(second.holds).toEqual([])
   expect(second.state).toBe('pending')
@@ -605,7 +608,8 @@ it('复审：创建回执按请求者当前绑定判断可写性', () => {
   const old = run(f.cwd, ['task', 'new', 'demo', '--session', 's1', '--action-id', first.log[0].actionId])
   expect(old.replay.firstSeq).toBe(1)
   expect(old.canImplement).toBe(false)
-  expect(old.blockers).toContain('BINDING_CONFLICT')
+  expect(old.blockers).toContain('OTHER_SESSION')
+  expect(old.bindingStatus).toBe('matched')
 })
 it('复审：无版本的旧探测不能让新版严格任务开工', () => {
   const f = fixture({ config: { workflow: { guard: 'required' } } })

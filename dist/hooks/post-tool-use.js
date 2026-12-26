@@ -233,16 +233,15 @@ function taskStops(cwd, w, files2 = stops(cwd, w)) {
   });
 }
 function validStop(e) {
-  return (e.level === void 0 || ["all-files", "development", "design"].includes(e.level)) && (e.requireDesign === void 0 || typeof e.requireDesign === "boolean");
+  return (e.level === void 0 || ["all-files", "development", "design"].includes(e.level)) && (e.draftFrozen === void 0 || e.draftFrozen === true) && (e.requireDesign === void 0 || typeof e.requireDesign === "boolean");
 }
 function stronger(a, b) {
   const levels = ["development", "design", "all-files"];
   return levels.indexOf(b ?? "") > levels.indexOf(a ?? "") ? b : a;
 }
 function drainStops(cwd, w, apply) {
-  const entries = taskStops(cwd, w).sort(
-    (a, b) => Number(b.item.level === "all-files") - Number(a.item.level === "all-files")
-  );
+  const priority = (e) => e.level === "all-files" ? 2 : e.draftFrozen ? 1 : 0;
+  const entries = taskStops(cwd, w).sort((a, b) => priority(b.item) - priority(a.item));
   for (const { item: item2 } of entries) {
     if (done(w) || w.log.some((e) => e.actionId === item2.ref)) continue;
     apply(item2);
@@ -253,6 +252,7 @@ function drainStops(cwd, w, apply) {
 }
 function mergeStop(w, item2) {
   if (!w.holds.includes("paused")) w.holds.push("paused");
+  if (item2.draftFrozen) w.draftFrozen = true;
   w.stopLevel = stronger(w.stopLevel, item2.level);
   record(w, { actionId: item2.ref, fingerprint: "stop" }, "pause", w.state, "\u7528\u6237\u8BF7\u6C42\u505C\u5199", {
     source: w.context === "simulation" ? "simulation" : "host_input",
@@ -443,7 +443,7 @@ function load(cwd, slug, root = taskRoot(slug)) {
   requireFlow(
     w?.schemaVersion === 1 && w.slug === slug && Object.hasOwn(stages, w.state) && w.projectId === projectId(cwd) && typeof w.task === "string" && w.task.trim() && typeof w.taskId === "string" && /^[a-f0-9-]{36}$/.test(w.taskId) && Number.isInteger(w.bindingEpoch) && w.bindingEpoch > 0 && Number.isInteger(w.revision) && w.revision >= 0 && (!w.execution || /^[a-f0-9-]{36}$/.test(w.execution.runId)) && (w.batches === void 0 || Array.isArray(w.batches) && w.batches.every((b) => /^[a-f0-9-]{36}$/.test(b?.runId) && /^[a-f0-9]{64}$/.test(b.digest))) && (!w.pause || w.holds?.includes(w.pause.reason) && /^[A-F0-9]{10}$/.test(w.pause.id) && typeof w.pause.signature === "string") && (!w.design || Array.isArray(w.design.scope) && Array.isArray(w.design.tasks) && Array.isArray(w.design.questions) && w.design.answers && typeof w.design.answers === "object") && (!["pending", "approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(
       w.state
-    ) || w.design) && (!["approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.decision) && (!["implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.execution) && /^[A-F0-9]{10}$/.test(w.requestId) && w.seq > 0 && w.seq === w.log?.length && Array.isArray(w.log) && w.checks && typeof w.checks === "object" && !Array.isArray(w.checks) && w.log.every((e, i) => e?.seq === i + 1 && e.from === (i ? w.log[i - 1].to : "exploring")) && w.log.at(-1)?.to === w.state && Array.isArray(w.holds) && (w.designReview === void 0 || typeof w.designReview?.ref === "string" && w.designReview.ref.length > 0 && Number.isSafeInteger(w.designReview.revision) && w.designReview.revision >= 0 && w.designReview.revision <= w.revision && Number.isSafeInteger(w.designReview.minimumRevision) && w.designReview.minimumRevision >= 1 && w.designReview.minimumRevision <= w.revision + 1 && w.designReview.minimumRevision >= w.designReview.revision) && (w.stopLevel === void 0 || ["all-files", "development", "design"].includes(w.stopLevel) && w.holds.includes("paused")) && w.holds.every((h) => typeof h === "string" && h.length > 0) && Array.isArray(w.artifacts) && ["required", "waiver"].includes(w.policy?.designMode) && ["required", "waiver"].includes(w.policy.reviewMode) && ["prompt", "auto", "manual"].includes(w.policy.archiveStrategy) && ["auto", "required"].includes(w.policy.guard) && ["ordinary", "simulation"].includes(w.context) && w.context === "simulation" === isSimulation(cwd),
+    ) || w.design) && (!["approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.decision) && (!["implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.execution) && /^[A-F0-9]{10}$/.test(w.requestId) && w.seq > 0 && w.seq === w.log?.length && Array.isArray(w.log) && w.checks && typeof w.checks === "object" && !Array.isArray(w.checks) && w.log.every((e, i) => e?.seq === i + 1 && e.from === (i ? w.log[i - 1].to : "exploring")) && w.log.at(-1)?.to === w.state && Array.isArray(w.holds) && (w.designReview === void 0 || typeof w.designReview?.ref === "string" && w.designReview.ref.length > 0 && Number.isSafeInteger(w.designReview.revision) && w.designReview.revision >= 0 && w.designReview.revision <= w.revision && Number.isSafeInteger(w.designReview.minimumRevision) && w.designReview.minimumRevision >= 1 && w.designReview.minimumRevision <= w.revision + 1 && w.designReview.minimumRevision >= w.designReview.revision) && (w.draftFrozen === void 0 || w.draftFrozen === true && w.holds.includes("paused")) && (w.pauseNote === void 0 || typeof w.pauseNote === "string") && (w.stopLevel === void 0 || ["all-files", "development", "design"].includes(w.stopLevel) && w.holds.includes("paused")) && w.holds.every((h) => typeof h === "string" && h.length > 0) && Array.isArray(w.artifacts) && ["required", "waiver"].includes(w.policy?.designMode) && ["required", "waiver"].includes(w.policy.reviewMode) && ["prompt", "auto", "manual"].includes(w.policy.archiveStrategy) && ["auto", "required"].includes(w.policy.guard) && ["ordinary", "simulation"].includes(w.context) && w.context === "simulation" === isSimulation(cwd),
     "INVALID_STATE " + slug
   );
   if (w.ownerSession !== null) assertSessionId(w.ownerSession);
@@ -953,6 +953,11 @@ function resultHolds(cwd, ranges) {
   });
 }
 
+// src/lib/recovery-options.ts
+function nextReason(w) {
+  return w.holds.includes("unverified-write") ? "unverified-write" : w.holds.find((h) => h !== "paused" && h !== "handoff") ?? (w.holds.includes("handoff") ? "handoff" : w.holds[0]);
+}
+
 // src/lib/engine.ts
 import { randomUUID as randomUUID6 } from "node:crypto";
 
@@ -984,10 +989,10 @@ function legacyGap(w) {
   w.legacyGap = legacyIssue(w);
   w.batches = [];
 }
-function stopContext(cwd, w, pendingPaths = []) {
+function stopContext(cwd, w, pendingPaths = [], live) {
   try {
     const scope = w.design?.scope ?? w.prior?.scope ?? [];
-    const current = tree(cwd, [.../* @__PURE__ */ new Set([...scope, ...pendingPaths])]);
+    const current = live ?? tree(cwd, [.../* @__PURE__ */ new Set([...scope, ...pendingPaths])]);
     const before = pendingTree(cwd, w) ?? (w.checks.baseline ? JSON.parse(w.checks.baseline) : void 0);
     return {
       treeDigest: hash(current),
@@ -999,11 +1004,11 @@ function stopContext(cwd, w, pendingPaths = []) {
     return { treeDigest: void 0, unavailable: "WORKTREE_UNAVAILABLE \u8BF7\u6838\u5BF9\u8303\u56F4\u3001\u6587\u4EF6\u7C7B\u578B\u6216\u5386\u53F2\u4F9D\u636E" };
   }
 }
-function pauseObservation(cwd, w) {
+function pauseObservation(cwd, w, live) {
   let context;
   let events;
   try {
-    context = stopContext(cwd, w);
+    context = stopContext(cwd, w, [], live);
     events = hash(pendingEvidence(cwd, w));
   } catch {
     context = { treeDigest: void 0, unavailable: "EVIDENCE_UNAVAILABLE" };
@@ -1018,13 +1023,18 @@ function pauseObservation(cwd, w) {
     w.revision,
     w.execution?.runId,
     w.holds,
+    ...w.draftFrozen || w.holds.length > 1 ? [w.draftFrozen, w.stopLevel, nextReason(w), w.designReview] : [],
     context,
     events
   ]);
   return { context, signature };
 }
 function updatePause(cwd, w, external = false) {
-  if (!w.holds.includes("paused")) delete w.stopLevel;
+  if (!w.holds.includes("paused")) {
+    delete w.stopLevel;
+    delete w.draftFrozen;
+    delete w.pauseNote;
+  }
   if (!w.holds.length || done(w)) {
     delete w.pause;
     return;
@@ -1036,7 +1046,7 @@ function updatePause(cwd, w, external = false) {
   w.pause = {
     id: requestCode(),
     at: (/* @__PURE__ */ new Date()).toISOString(),
-    reason: w.holds[0],
+    reason: nextReason(w),
     signature: signature(),
     ...context
   };
@@ -1059,8 +1069,8 @@ function refresh(cwd, w) {
   }
   const clear = drainStops(cwd, w, (item2) => {
     if (item2.requireDesign || item2.level === "design") {
-      if (requestReview(cwd, w, item2.ref, item2.level === "design")) return;
-      if (item2.level === "design" && !w.decision) {
+      if (requestReview(cwd, w, item2.ref, item2.level === "design" && !item2.draftFrozen)) return;
+      if (item2.level === "design" && !item2.draftFrozen && !w.decision) {
         record(
           w,
           { actionId: item2.ref, fingerprint: "require-design" },

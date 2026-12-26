@@ -75,7 +75,7 @@ codex plugin marketplace upgrade flowneo-marketplace
 codex plugin list --marketplace flowneo-marketplace
 ```
 
-在 `flowneo@flowneo-marketplace` 这一行确认状态为 `installed, enabled`，版本号与目标版本一致。比如升级到 v0.9.5 后，`VERSION` 应显示 `0.9.5`。更新命令跟随市场配置的 Git 分支或标签，未固定版本时会获取最新提交。
+在 `flowneo@flowneo-marketplace` 这一行确认状态为 `installed, enabled`，版本号与目标版本一致。比如升级到 v0.9.6 后，`VERSION` 应显示 `0.9.6`。更新命令跟随市场配置的 Git 分支或标签，未固定版本时会获取最新提交。
 
 更新后新建 Codex 会话。若桌面客户端仍显示旧版，请完全退出后重新打开。在 `/hooks` 中核对 FlowNeo 的 Hook 定义，确认来源和命令后再信任。
 
@@ -151,9 +151,16 @@ $flowneo-multi-agent-discussion 管理员切换租户后，登录续期应该保
 
 `allowedActions` 仅描述阶段规则。`executableActions` 结合现场、证据和绑定筛选，执行时会再次检查。`channels.hostInput` 表示绑定会话有输入观测记录，不能证明下一次输入一定送达。`terminalAction` 给出独立终端建议。未绑定文稿可在独立终端单独批准，开工前须明确绑定并重新取号。
 
-`inputCoverage` 表示当前会话是否曾观察到输入 Hook，`guardCoverage` 描述写前检查。两者不能相互替代。若回复后任务没有变化，先查看 `doctor --session SID`，由用户在独立终端按提示使用 `flowneo design approve SLUG`、`flowneo task start SLUG` 等命令。发布成功也不会自动补签任务。
+`inputCoverage` 表示当前会话是否曾有可信的输入记录，`guardCoverage` 描述写前检查。两者不能相互替代。若回复后任务没有变化，先查看 `doctor --session SID`，由用户在独立终端按提示使用 `flowneo design approve SLUG`、`flowneo task start SLUG` 等命令。发布成功也不会自动补签任务。
 
 未答、含糊回复和工具失败都会保留断点。01 或 02 除换行以外的变更会使旧批准失效。发现提前写入时先核对文件差异，确认保留现场后再恢复。已发出的外部操作可能仍在运行。
+
+### 会话、输入和操作建议
+
+- `viewer` 展示查询身份。`owner` 为任务登记的会话，`observer` 表示没有提供会话，`other-session` 表示来自其他会话，`unbound` 表示任务尚未绑定。旁观者不能继承实施权限。
+- `bindingStatus` 单独表示任务所有者索引。健康绑定显示 `matched`。省略会话时出现 `OBSERVER` 或其他会话出现 `OTHER_SESSION` 时，可带原会话 ID 重新查询。出现 `missing`、`ambiguous`、`stale`、`invalid` 或 `switched` 时，用 `doctor --session SID --task SLUG` 核实候选和实际归属。
+- `inputEvidence.status` 区分同版观测 `observed`、历史记录 `historical`、未观测 `unobserved` 和损坏 `invalid`。`channels.hostInput` 只在当前所有者绑定匹配且有同版观测时为真。记录仅说明曾收到输入，无法保证下一次投递。首次创建项目之前的输入可能没有观测记录。
+- 长句中包含确认编号不会自动授权。核对目标任务和最新编号后，单独发送精确命令。未观察到同版入口时请在独立终端操作。只有 `state=implementing`、`runId` 存在且 `canImplement=true` 才能继续实施。
 
 ### 暂停、核对和重新开工
 
@@ -162,6 +169,16 @@ $flowneo-multi-agent-discussion 管理员切换租户后，登录续期应该保
 1. 运行 `flowneo task status SLUG --session SID`。`pause.id` 是本次恢复编号，`approvalRequestId` 是设计请求编号。核对 `pause.changes` 的新增、修改、删除及 `pendingEvidence`。现场、批次、绑定或待处理项改变后，原恢复编号失效。
 2. 文件工具缺少结果或返回空值时，同批次可以继续。送审、返工、交接、切换或交付前，由用户在独立终端执行 `flowneo task reconcile SLUG`，根据提示核对文件与证据。发生归属冲突时，受影响的任务立即停写。核对会保留原始未知项，不能代替批准、恢复或归档。
 3. 只在核对后回复“恢复 核对编号”。恢复到 `pending` 仍须批准，恢复到 `approved` 仍须开工。需要改方案时可直接退回设计。`allowedActions` 列出阶段规则，`executableActions` 根据当前阻塞筛选，`nextAction` 指出优先处理项。
+
+### 停写登记和恢复顺序
+
+投递锁超时或回执损坏时，系统尝试独立登记停写。撤回或取消失败时只临时停写，原操作不会自动补执行。显示“已登记停写”后，先查询状态，遇到归属待核实时请用户执行 `flowneo task reconcile-stop --session SID`。若登记未确认，请立即停止后续操作并核对在途调用和管理目录。不要删除回执和停写记录。
+
+“先不要修改方案”会保留文稿冻结，仍可展示已有文稿。`draftFrozen` 表示已保存的改稿限制，`effectiveDraftFrozen` 还考虑尚未合并的冻结和全文件停写。退回、换绑或撤回决定都不会自动解冻。“先不要改动方案，先给我看方案”还保留设计重审要求。自定义暂停备注 `--reason` 只用于展示，系统原因仍为 `paused`。
+
+1. 先核对归属、待合并限制和未结写入。归属不明的结果、缺失回调、外部文件变化分别按提示处理。
+2. `resumeOptions` 逐项给出动作、当前原因、剩余原因、是否退回文稿及是否可能恢复产品写入。外部变化与停写同时存在时，先核对差异。此次“恢复 编号”仅接受当前现场，其他暂停保持。重新取号后再处理交接或用户暂停。
+3. 仅在列出 `design-only` 时可在独立终端选择“仅改方案 编号”。旧执行和批准失效，产品写入保持关闭。普通恢复不能替代设计重审。
 
 ### 全文件停写与重审
 
@@ -172,7 +189,7 @@ $flowneo-multi-agent-discussion 管理员切换租户后，登录续期应该保
 - 01、02 阶段可准备文稿。待批未修改的设计可重新展示并用新号批准。
 - 已批准的任务先核对未结调用，再退回 02，达到 `designReview.minimumRevision` 指定的最低修订，重新批准后才能开工。
 - 同时要求全文件停写和先审方案时，两项限制分别生效。先核对现场，用户可在独立终端使用 `flowneo task resume SLUG` 选择“仅改方案 编号”。原批次和旧批准不能复用。
-- 升级前停写，备份任务、运行目录、会话和历史。升级后核对唯一入口，旧版明确的 design 暂停保留重审要求。旧版未保存的意图无法还原。降级前先在副本验证旧入口能否识别新限制。
+- 升级前停写，备份任务、运行目录、会话和历史。升级后核对唯一入口，旧版明确的 design 暂停保留重审要求。旧版未保存的意图无法还原。旧版缺少独立文稿冻结记录，需要时请重新明确停写。降级前先在副本验证旧入口能否识别新限制。
 
 ### 修订与交付
 
@@ -205,7 +222,7 @@ flowneo design diff order-export --revision 1
 - `task list` 查看任务。没有会话 ID 时可显式选中任务查看或准备草稿，匿名工具不继承执行权。需要自动执行前用 `task bind SLUG --session SID` 明确绑定。交接需要用户确认。
 - `task pause SLUG --session SID` 暂停并保留断点。用户可用 `恢复 编号` 或交互终端的 `task resume SLUG` 恢复。
 - `doctor --task SLUG` 核对主状态、绑定、快照和生成摘要。先查看预览，确认后加 `--repair-summary` 备份旧摘要并重建。主状态损坏时保留现场，从可信副本比对，禁止从摘要推断批准。
-- 从 v0.9.0 至 v0.9.4 升级时统一项目与插件入口，先核对 `doctor --session SID` 和任务状态。可验证的旧批准继续有效，缺失的跨轮依据须按提示核对。已交付的旧 05 沿用原规则，旧任务被重复回调卡住时先核对交付证据，再单独归档。
+- 从 v0.9.0 至 v0.9.5 升级时统一项目与插件入口，先核对 `doctor --session SID` 和任务状态。可验证的旧批准继续有效，缺失的跨轮依据须按提示核对。已交付的旧 05 沿用原规则，旧任务被重复回调卡住时先核对交付证据，再单独归档。
 - `task migrate SLUG` 只预览旧任务，核对后追加 `--apply TOKEN` 备份并迁移。已有 03 记录会保留，后续工作需重新授权。历史目录保持只读。
 - `archive move SLUG` 可稍后迁移已保留的任务。迁移中断用 `archive recover SLUG`。源和目标有冲突时保留两处，待人工核对。
 

@@ -7,6 +7,8 @@ description: FlowNeo 阶段三开发执行。按已批准快照或合法配置�
 
 排查时使用 task status SLUG --session ID --read-only。refreshRequired 时核对并刷新后再判断，全部停写 编号 命中后按 effectiveStopLevel 停止修改。重审未完成时禁止沿用旧批准。
 
+停写登记异常时立即停手，核对实际限制。根据 resumeOptions 一次处理一个原因，恢复后重查 runId 和 canImplement。撤回或取消登记失败只临时停写。
+
 ## 开工检查
 
 1. 按 Router 运行 task status SLUG --session ID。必须为 implementing 且 canImplement=true，核对 taskId、session、runId、scope、answers、policy。禁止代用户开工。

@@ -1,3 +1,4 @@
+import { version } from '../../package.json'
 import { randomUUID } from 'node:crypto'
 import {
   attemptFile,
@@ -17,11 +18,33 @@ import type { Intent } from './approval.ts'
 
 const root = '.flow-neo/runtime/inputs/'
 const observed = (sid: string) => root + hash(sid) + '/observed.json'
-export function inputCoverage(cwd: string, sid: string | null) {
-  return sid && read(cwd, observed(sid)) ? 'observed' : 'unobserved'
+export function inputEvidence(cwd: string, sid: string | null) {
+  if (!sid) return { status: 'unobserved' } as const
+  try {
+    const raw = read(cwd, observed(sid))
+    if (raw === undefined) return { status: 'unobserved' } as const
+    const marker = JSON.parse(raw)
+    if (
+      typeof marker?.at !== 'string' ||
+      new Date(marker.at).toISOString() !== marker.at ||
+      (marker.session !== undefined && marker.session !== hash(sid)) ||
+      (marker.version !== undefined && typeof marker.version !== 'string')
+    )
+      return { status: 'invalid' } as const
+    return {
+      status: marker.version === version && marker.session === hash(sid) ? 'observed' : 'historical',
+      at: marker.at,
+      version: marker.version,
+    } as const
+  } catch {
+    return { status: 'invalid' } as const
+  }
+}
+export function inputCoverage(evidence: ReturnType<typeof inputEvidence>) {
+  return evidence.status === 'historical' || evidence.status === 'observed' ? 'observed' : 'unobserved'
 }
 export function observeInput(cwd: string, sid: string) {
-  if (!read(cwd, observed(sid))) put(cwd, observed(sid), json({ at: new Date().toISOString() }))
+  put(cwd, observed(sid), json({ at: new Date().toISOString(), version, session: hash(sid) }))
 }
 
 // 即使绑定索引不可读也能独立登记。只比较原项目、会话和操作号，不猜测任务。
@@ -95,6 +118,7 @@ interface Receipt {
   slug?: string
   epoch?: number
   action: string
+  stopRef?: string
   outcome: 'pending' | 'rejected' | 'applied' | 'partial' | 'queued'
   reason?: string
   firstSeq?: number
@@ -112,7 +136,7 @@ function recover(cwd: string, r: Receipt, result?: Workflow) {
     if (w?.taskId !== r.taskId) w = [...pastTasks(cwd, r.slug)].find((x) => x.taskId === r.taskId)
   }
   if (!w || w.taskId !== r.taskId) return r
-  const found = w.log.filter((e) => e.actionId === r.ref)
+  const found = w.log.filter((e) => e.actionId === (r.stopRef ?? r.ref))
   if (found.length) {
     r.firstSeq = found[0].seq
     r.lastSeq = found.at(-1)!.seq
@@ -142,6 +166,83 @@ export function reliableId(delivery: unknown) {
   )
 }
 
+// 故障登记与主投递回执分离。可靠投递使用相同的摘要关联重试，不覆盖损坏的原件。
+function recoveryPath(id: string, fingerprint: string) {
+  return '.flow-neo/runtime/stop-recovery/' + hash([id, fingerprint]) + '.json'
+}
+function recovered(cwd: string, id: string, fingerprint: string) {
+  const text = read(cwd, recoveryPath(id, fingerprint))
+  if (text === undefined) return
+  const r: Receipt = JSON.parse(text)
+  requireFlow(
+    r?.fingerprint === fingerprint &&
+      (r.ref === id || r.ref === hash([id, 'stop', fingerprint])) &&
+      ['queued', 'rejected', 'applied'].includes(r.outcome),
+    'INVALID_STATE 停写登记',
+  )
+  return recover(cwd, r)
+}
+export function recoverStop(
+  cwd: string,
+  sid: string,
+  delivery: unknown,
+  prompt: string,
+  w: Workflow | undefined,
+  register: (ref: string) => boolean,
+) {
+  const id = hash([sid, reliableId(delivery) ? delivery : randomUUID()])
+  const fingerprint = hash(prompt)
+  const alternate = hash([id, 'stop', fingerprint])
+  // 主投递锁已释放。异常通路不获取任务锁，也不执行原用户命令。
+  return inputLock(cwd, alternate, () => {
+    let damaged = false
+    try {
+      const existing = recovered(cwd, id, fingerprint)
+      if (existing) return { ...existing, replayed: true }
+    } catch {
+      // 备用回执也可能损坏。保留原件，继续从普通回执和任务日志核对。
+      damaged = true
+    }
+    const ref = alternate
+    let different = false
+    for (const key of [id, alternate]) {
+      let prior: Receipt | undefined
+      try {
+        const raw = read(cwd, root + hash(sid) + '/' + key + '.json')
+        if (raw) prior = JSON.parse(raw)
+      } catch {
+        /* 不能依赖已损坏的回执，继续核对任务日志 */
+      }
+      if (
+        prior?.ref === key &&
+        prior.fingerprint === fingerprint &&
+        ['queued', 'applied', 'partial', 'rejected'].includes(prior.outcome)
+      )
+        return { ...recover(cwd, prior), replayed: true }
+      if (key === id && prior?.fingerprint && prior.fingerprint !== fingerprint) different = true
+    }
+    for (const task of legacyTasks(cwd)) {
+      const event = task.log.find(
+        (e) =>
+          e.actionId === ref || (!different && e.actionId === id && ['stop', 'require-design'].includes(e.fingerprint)),
+      )
+      if (event) return { ref: event.actionId, outcome: 'applied', replayed: true } as const
+    }
+    const queued = register(ref)
+    const receipt: Receipt = {
+      ref,
+      fingerprint,
+      taskId: w?.taskId,
+      slug: w?.slug,
+      epoch: w?.bindingEpoch,
+      action: 'pause',
+      outcome: queued ? 'queued' : 'rejected',
+    }
+    if (!damaged) put(cwd, recoveryPath(id, fingerprint), json(receipt))
+    return { ...receipt, replayed: false }
+  })
+}
+
 // 只保存命令摘要、首次处理结果和日志位置，重复投递绝不调用 execute。
 export function receiveInput(
   cwd: string,
@@ -160,14 +261,21 @@ export function receiveInput(
   // 仅在无法解析绑定时传入 deniedRequest。回执本身可能不可读，不能作为登记前提。
   if (deniedRequest) rejectRequest(cwd, sid, deniedRequest, id)
   return inputLock(cwd, id, () => {
+    if (reliable && (stop || action === 'cancel' || action === 'revoke')) {
+      const saved = recovered(cwd, id, fingerprint)
+      if (saved) return { ref: saved.ref, replay: { ...saved, replayed: true } }
+    }
+    // 投递编号定位主回执，停写事件另含正文摘要。故障和正常通路共用同一事件号，
+    // 同号的更强限制不能被此前的普通暂停吞掉，也不能覆盖尚未合并的事件。
+    const stopRef = hash([id, 'stop', fingerprint])
     let ref = id
     const file = () => root + hash(sid) + '/' + ref + '.json'
     let raw = read(cwd, file())
     if (!raw && reliable && stop) {
       for (const prior of legacyTasks(cwd)) {
-        const event = prior.log.find((e) => e.actionId === id)
+        const event = prior.log.find((e) => e.actionId === stopRef) ?? prior.log.find((e) => e.actionId === id)
         if (!event) continue
-        if (['stop', 'require-design'].includes(event.fingerprint)) {
+        if (event.actionId === stopRef || ['stop', 'require-design'].includes(event.fingerprint)) {
           const receipt: Receipt = {
             ref,
             fingerprint,
@@ -182,19 +290,24 @@ export function receiveInput(
           return { replay: { ...receipt, replayed: true }, ref }
         }
         // 曾用于肯定操作的编号仍允许收紧权限。
-        ref = hash([id, 'stop', fingerprint])
+        ref = stopRef
         raw = read(cwd, file())
         break
       }
     }
     if (raw && JSON.parse(raw).fingerprint !== fingerprint) {
       requireFlow(stop, 'ACTION_CONFLICT 同一投递编号有不同内容，请核对后重新输入')
-      ref = hash([id, 'stop', fingerprint])
+      ref = stopRef
       raw = read(cwd, file())
     }
     if (raw) {
       const receipt: Receipt = JSON.parse(raw)
-      requireFlow(receipt.ref === ref && receipt.fingerprint === fingerprint, 'ACTION_CONFLICT')
+      requireFlow(
+        receipt.ref === ref &&
+          receipt.fingerprint === fingerprint &&
+          ['pending', 'queued', 'applied', 'partial', 'rejected'].includes(receipt.outcome),
+        'ACTION_CONFLICT',
+      )
       if (receipt.outcome === 'pending' || receipt.outcome === 'queued') recover(cwd, receipt)
       return { replay: { ...receipt, replayed: true }, ref }
     }
@@ -207,7 +320,10 @@ export function receiveInput(
       epoch: w?.bindingEpoch,
       outcome: 'pending',
     }
-    if (stop) receipt.outcome = stop(ref) ? 'queued' : 'rejected'
+    if (stop) {
+      receipt.stopRef = stopRef
+      receipt.outcome = stop(stopRef) ? 'queued' : 'rejected'
+    }
     put(cwd, file(), json(receipt))
     return {
       ref,

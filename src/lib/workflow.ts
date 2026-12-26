@@ -127,6 +127,8 @@ export interface Workflow {
   seq: number
   updated: string
   holds: string[]
+  draftFrozen?: boolean
+  pauseNote?: string
   designReview?: { ref: string; revision: number; minimumRevision: number }
   stopLevel?: 'all-files' | 'development' | 'design'
   pause?: Pause
@@ -180,7 +182,7 @@ export function actions(w: Workflow): Action[] {
       'bind',
       'reconcile',
       ...(w.decision ? ['revoke' as const] : []),
-      ...(w.design && w.stopLevel !== 'all-files' ? ['revise' as const, 'rescope' as const] : []),
+      ...(w.design && !w.draftFrozen && w.stopLevel !== 'all-files' ? ['revise' as const, 'rescope' as const] : []),
     ]
   const allowed: Action[] = [...transitions[w.state], 'pause', 'cancel', 'bind']
   return allowed.filter(

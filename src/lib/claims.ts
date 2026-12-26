@@ -28,14 +28,30 @@ export function queueStop(
   ref: string,
   level: Workflow['stopLevel'] = 'development',
   requireDesign = level === 'design',
+  draftFrozen = false,
 ) {
   requireFlow(matches(cwd, w, sid), 'BINDING_CONFLICT')
   if (done(w) || w.log.some((e) => e.actionId === ref)) return false
-  saveStop(cwd, w, ref, level, requireDesign)
+  saveStop(cwd, w, ref, level, requireDesign, draftFrozen)
   return true
 }
-function saveStop(cwd: string, w: Workflow, ref: string, level?: Workflow['stopLevel'], requireDesign?: boolean) {
-  const event = { taskId: w.taskId, projectId: w.projectId, epoch: w.bindingEpoch, ref, level, requireDesign }
+function saveStop(
+  cwd: string,
+  w: Workflow,
+  ref: string,
+  level?: Workflow['stopLevel'],
+  requireDesign?: boolean,
+  draftFrozen = false,
+) {
+  const event = {
+    taskId: w.taskId,
+    projectId: w.projectId,
+    epoch: w.bindingEpoch,
+    ref,
+    level,
+    requireDesign,
+    ...(draftFrozen ? { draftFrozen } : {}),
+  }
   put(cwd, stopDir(w) + '/' + hash(ref) + '.json', json(event))
 }
 
@@ -68,6 +84,7 @@ export function queueSessionStop(
   level: Workflow['stopLevel'] = 'development',
   request?: string,
   requireDesign = level === 'design',
+  draftFrozen = false,
 ) {
   const targetDigest = request && hash(request)
   const found = candidates(cwd, sid, targetDigest)
@@ -80,6 +97,7 @@ export function queueSessionStop(
     level,
     requireDesign,
     targetDigest,
+    ...(draftFrozen ? { draftFrozen } : {}),
     ...found,
   }
   put(cwd, pendingDir + '/' + ref + '.json', json(event))
@@ -216,7 +234,8 @@ export function reconcileStop(cwd: string, sid: string, digest: string, target: 
         const w = load(cwd, t.slug)
         requireFlow(w.ownerSession === sid && w.taskId === t.taskId && w.seq === t.seq, 'STALE_REQUEST')
         for (const event of view.pending)
-          if (t.refs.includes(event.ref)) saveStop(cwd, w, event.ref, event.level, event.requireDesign)
+          if (t.refs.includes(event.ref))
+            saveStop(cwd, w, event.ref, event.level, event.requireDesign, event.draftFrozen)
       })
     requireFlow(stopPreview(cwd, sid)?.digest === digest, 'STALE_REQUEST 请重新核对')
     for (const event of view.pending) {
@@ -240,6 +259,7 @@ interface StopEvent {
   ref: string
   level?: Workflow['stopLevel']
   requireDesign?: boolean
+  draftFrozen?: boolean
 }
 function taskStops(cwd: string, w: Workflow, files = stops(cwd, w)) {
   return files.map((file) => {
@@ -262,6 +282,7 @@ function taskStops(cwd: string, w: Workflow, files = stops(cwd, w)) {
 function validStop(e: StopEvent) {
   return (
     (e.level === undefined || ['all-files', 'development', 'design'].includes(e.level)) &&
+    (e.draftFrozen === undefined || e.draftFrozen === true) &&
     (e.requireDesign === undefined || typeof e.requireDesign === 'boolean')
   )
 }
@@ -279,15 +300,15 @@ export function stopStatus(cwd: string, w: Workflow) {
   return {
     pending: events.length > 0,
     level,
+    draftFrozen: !!w.draftFrozen || events.some((e) => e.draftFrozen),
     requireDesign: events.some((e) => e.requireDesign || e.level === 'design'),
     digest: events.length ? hash(events) : undefined,
   }
 }
 export function drainStops(cwd: string, w: Workflow, apply: (event: StopEvent) => void) {
   // 同批次先合并全文件停写，以免免设计任务先退回而提前让出执行范围。
-  const entries = taskStops(cwd, w).sort(
-    (a, b) => Number(b.item.level === 'all-files') - Number(a.item.level === 'all-files'),
-  )
+  const priority = (e: StopEvent) => (e.level === 'all-files' ? 2 : e.draftFrozen ? 1 : 0)
+  const entries = taskStops(cwd, w).sort((a, b) => priority(b.item) - priority(a.item))
   for (const { item } of entries) {
     if (done(w) || w.log.some((e) => e.actionId === item.ref)) continue
     apply(item)
@@ -298,6 +319,7 @@ export function drainStops(cwd: string, w: Workflow, apply: (event: StopEvent) =
 }
 export function mergeStop(w: Workflow, item: StopEvent) {
   if (!w.holds.includes('paused')) w.holds.push('paused')
+  if (item.draftFrozen) w.draftFrozen = true
   w.stopLevel = stronger(w.stopLevel, item.level)
   record(w, { actionId: item.ref, fingerprint: 'stop' }, 'pause', w.state, '用户请求停写', {
     source: w.context === 'simulation' ? 'simulation' : 'host_input',

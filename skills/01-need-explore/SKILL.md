@@ -13,6 +13,8 @@ description: FlowNeo 需求探索与任务创建。识别重任务、记录边�
 NO REQUIREMENT LEFT AMBIGUOUS — CLARIFY OR MARK ASSUMPTION BEFORE PROCEEDING
 ```
 
+创建前分别检查 viewer、bindingStatus 和 inputEvidence。旁观或其他会话不表示索引损坏，未观测同版输入时提示独立终端操作。
+
 ## 执行步骤
 
 1. 按 Router 选择固定 CLI 入口。已有绑定先 task status SLUG --session ID。新建执行 task new NAME --session ID --action-id 唯一值，重试沿用原参数。切换前核对原任务的 pendingEvidence 和暂停原因，核对 inputCoverage 和 guardCoverage。会话停写待定时由用户独立终端 task reconcile-stop --session ID。未核实项交用户处理。用户要求先看设计时追加 --design。记录返回的 slug、taskId、seq，后续修改带对应参数。禁止手工创建绑定或状态文件。

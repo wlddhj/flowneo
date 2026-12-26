@@ -10,8 +10,10 @@ import { code, parseIntent, stopRequested, restrictions } from '../lib/approval.
 import {
   observeInput,
   receiveInput,
+  recoverStop,
   reliableId,
   rejectRequest,
+  rejected,
   rejectUnreserved,
   reserve,
 } from '../lib/input-receipts.ts'
@@ -47,10 +49,54 @@ function processInput(sid: string, prompt: string, delivery: unknown) {
   if (!intent && !stopping) {
     if (!w && design) rememberDesign()
     if (w && !done(w) && /(?:批准|确认|开工|归档).*[0-9A-F]{10}/u.test(prompt))
-      return '本次输入未匹配完整命令，没有生效。请核对当前任务和编号，单独回复操作，或在独立终端确认。'
+      return '本次输入未匹配完整命令，没有生效。请核对当前任务和最新编号，单独回复“批准 编号”或“开工 编号”，或在独立终端确认。'
     return ''
   }
-  function failRegistration(error: unknown): never {
+  const terminating = intent?.action === 'cancel' || intent?.action === 'revoke'
+  function registerStop(ref: string) {
+    if (w) {
+      try {
+        const latest = load(cwd, w.slug)
+        if (latest.taskId !== w.taskId || latest.bindingEpoch !== w.bindingEpoch || !matches(cwd, latest, sid)) {
+          // 精确命令不改投。可验证的原任务仍在本会话时，仅核对该候选。
+          if (intent?.request && latest.taskId !== w.taskId) return false
+        } else {
+          if (
+            done(latest) ||
+            (intent?.request && (code(latest) !== intent.request || rejected(cwd, latest, intent.request)))
+          )
+            return false
+          return (queued = queueStop(cwd, latest, sid, ref, level, design, restriction.draftFrozen))
+        }
+      } catch {
+        /* 任务目录或绑定暂不可读，转为会话核对 */
+      }
+      w = undefined
+    }
+    return (queued = queueSessionStop(cwd, sid, ref, level, intent?.request, design, restriction.draftFrozen))
+  }
+  function failRegistration(error: unknown): string {
+    if (stopping || (terminating && (!w || intent.request === code(w)))) {
+      stopping = true
+      if (!queued) {
+        const fallback = recoverStop(cwd, sid, delivery, prompt, w, registerStop)
+        if (fallback.replayed) {
+          stopping = false
+          return 'FlowNeo 首次处理结果 ' + json(fallback)
+        }
+      }
+      if (!queued) throw error
+      // 入队与合并之间也不能让同一取消/撤回号换投递重试。
+      if (terminating && w && intent.request)
+        rejectUnreserved(cwd, w, sid, intent.request, hash([sid, delivery, intent.request]))
+      return (
+        '已登记停写。' +
+        (terminating ? '终止操作未完成，请核对最新编号后重试。' : '') +
+        (w ? '请查询任务状态 ' + w.slug : '归属待核实，请在独立终端执行 flowneo task reconcile-stop --session ' + sid) +
+        ' ' +
+        String(error)
+      )
+    }
     if (w && intent?.request && !['pause', 'cancel', 'revoke', 'revise'].includes(intent.action)) {
       let refused
       try {
@@ -71,20 +117,7 @@ function processInput(sid: string, prompt: string, delivery: unknown) {
       prompt,
       design ? 'require-design' : (intent?.action ?? 'pause'),
       w,
-      stopping
-        ? (ref) => {
-            if (!w) queued = queueSessionStop(cwd, sid, ref, level, intent?.request, design)
-            else if (!done(w)) {
-              try {
-                queued = queueStop(cwd, w, sid, ref, level, design)
-              } catch {
-                queued = queueSessionStop(cwd, sid, ref, level, intent?.request, design)
-                w = undefined
-              }
-            }
-            return queued
-          }
-        : undefined,
+      stopping ? registerStop : undefined,
       // 已预留但尚未发布的号也会与当前号不同。已绑定请求交由预留机制判定，
       // 否则并发重投会把首次合法操作当成“绑定异常”撤销。
       !w && intent?.action !== 'pause' ? intent?.request : undefined,
@@ -131,6 +164,7 @@ function processInput(sid: string, prompt: string, delivery: unknown) {
       return (
         '已停写，请核对 ' +
         (current.stopLevel ?? 'unknown') +
+        (current.draftFrozen ? ' 文稿冻结' : '') +
         ' ' +
         code(current) +
         '，原因 ' +
@@ -153,7 +187,7 @@ function processInput(sid: string, prompt: string, delivery: unknown) {
       try {
         c.reservation = reserve(cwd, w, intent, ref)
       } catch (error) {
-        failRegistration(error)
+        return failRegistration(error)
       }
     }
     const result = execute(cwd, slug, c)
@@ -186,7 +220,7 @@ try {
       try {
         observeInput(cwd, sessionId)
       } catch (e) {
-        if (!stopRequested(prompt) && parseIntent(prompt)?.action !== 'pause') {
+        if (!stopRequested(prompt) && !['pause', 'cancel', 'revoke'].includes(parseIntent(prompt)?.action ?? '')) {
           // 观测标记与拒绝凭证独立。标记损坏时仍要阻止同一操作号日后生效。
           const intent = parseIntent(prompt)
           if (intent?.request)

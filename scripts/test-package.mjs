@@ -47,12 +47,12 @@ function oldWorkflows(dir, old, version) {
       assert.equal(read(file(base + state.legacy.backup + '/03-task-record.md')), 'legacy')
     }
   }
-  if (!['0.9.0', '0.9.1', '0.9.2', '0.9.3', '0.9.4'].includes(version)) return () => {}
+  if (!['0.9.0', '0.9.1', '0.9.2', '0.9.3', '0.9.4', '0.9.5'].includes(version)) return () => {}
   const sections = (titles) => titles.map((s) => '## ' + s + '\nA1 文件变更检查\n').join('\n')
   const data = (value) => '\n~~~flowneo\n' + JSON.stringify(value) + '\n~~~\n'
   const samples = []
   const tasks = ['running', 'sealed', 'paused', 'approved', 'retained']
-  if (version === '0.9.4') tasks.push('queued', 'review-again')
+  if (version === '0.9.4' || version === '0.9.5') tasks.push('queued', 'review-again')
   for (const name of tasks) {
     const base = '.flow-neo/tasks/' + name + '/'
     const call = (group, action) =>
@@ -139,7 +139,12 @@ function oldWorkflows(dir, old, version) {
     for (const { name, base, raw, plan } of samples) {
       if (name === 'queued' || name === 'review-again') {
         const before = cli('task', 'status', name, '--session', name, '--read-only')
-        assert.equal(before.refreshRequired, true)
+        assert.equal(before.refreshRequired, name === 'queued' || version === '0.9.4')
+        if (version === '0.9.5') {
+          assert.equal(before.inputEvidence.status, 'historical')
+          assert.equal(before.channels.hostInput, false)
+          assert.equal(before.bindingStatus, 'matched')
+        }
         assert.equal(before.effectiveStopLevel, name === 'queued' ? 'all-files' : 'design')
         assert.equal(read(file(base + 'workflow.json')), raw)
       }
@@ -152,7 +157,7 @@ function oldWorkflows(dir, old, version) {
       assert.deepEqual(state.decision, previousState.decision)
       if (name === 'queued' || name === 'review-again') {
         assert.equal(state.canImplement, false)
-        assert.equal(state.seq, previousState.seq + 1)
+        assert.equal(state.seq, previousState.seq + (version === '0.9.5' && name === 'review-again' ? 0 : 1))
         assert.equal(read(file(base + 'revisions/R1/manifest.json')), plan)
         assert.equal(state.stopLevel, name === 'queued' ? 'all-files' : 'design')
         if (name === 'review-again') assert.equal(state.designReview.minimumRevision, 2)

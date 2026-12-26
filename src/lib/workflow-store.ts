@@ -173,6 +173,8 @@ export function load(cwd: string, slug: string, root = taskRoot(slug)): Workflow
           w.designReview.minimumRevision >= 1 &&
           w.designReview.minimumRevision <= w.revision + 1 &&
           w.designReview.minimumRevision >= w.designReview.revision)) &&
+      (w.draftFrozen === undefined || (w.draftFrozen === true && w.holds.includes('paused'))) &&
+      (w.pauseNote === undefined || typeof w.pauseNote === 'string') &&
       (w.stopLevel === undefined ||
         (['all-files', 'development', 'design'].includes(w.stopLevel) && w.holds.includes('paused'))) &&
       w.holds.every((h) => typeof h === 'string' && h.length > 0) &&
@@ -250,6 +252,32 @@ export function matches(cwd: string, w: Workflow, sid: string | null) {
   if (!sid || sid !== w.ownerSession) return false
   const raw = read(cwd, bindingFile(sid))
   return raw?.split('\n').slice(0, 3).join('\n') === bindingText(w).trim()
+}
+// 任务归属取自所有者索引，不以查看者身份推断索引损坏。
+export function bindingStatus(cwd: string, w: Workflow) {
+  const sid = w.ownerSession
+  if (!sid) return 'unbound'
+  try {
+    const raw = read(cwd, bindingFile(sid))
+    if (raw === undefined) {
+      const multiple = names(cwd, '.flow-neo/tasks').some((slug) => {
+        if (slug === w.slug) return false
+        try {
+          const other = load(cwd, slug)
+          return other.ownerSession === sid && !['retained', 'cancelled', 'archived'].includes(other.state)
+        } catch {
+          return false
+        }
+      })
+      return multiple ? 'ambiguous' : 'missing'
+    }
+    if (matches(cwd, w, sid)) return 'matched'
+    const indexed = readBinding(cwd, sid)
+    if (!indexed) return 'invalid'
+    return indexed === w.slug ? 'stale' : 'switched'
+  } catch {
+    return 'invalid'
+  }
 }
 function bindingText(w: Workflow) {
   return 'task: ' + w.slug + '\ntaskId: ' + w.taskId + '\nepoch: ' + w.bindingEpoch + '\n'

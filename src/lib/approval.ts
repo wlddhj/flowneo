@@ -126,7 +126,12 @@ export function restrictions(text: string) {
     : design && !pauseDraft
       ? 'design'
       : 'development'
-  return { design, level, stop: level !== 'development' || pauseDraft || ordinaryStop(parts, text) }
+  return {
+    design,
+    level,
+    draftFrozen: pauseDraft,
+    stop: level !== 'development' || pauseDraft || ordinaryStop(parts, text),
+  }
 }
 export function stopRequested(text: string) {
   return restrictions(text).stop

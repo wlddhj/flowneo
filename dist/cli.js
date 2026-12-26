@@ -271,7 +271,7 @@ function actions(w) {
       "bind",
       "reconcile",
       ...w.decision ? ["revoke"] : [],
-      ...w.design && w.stopLevel !== "all-files" ? ["revise", "rescope"] : []
+      ...w.design && !w.draftFrozen && w.stopLevel !== "all-files" ? ["revise", "rescope"] : []
     ];
   const allowed = [...transitions[w.state], "pause", "cancel", "bind"];
   return allowed.filter(
@@ -538,8 +538,16 @@ function reconcileResult(cwd, id, digest2) {
 
 // src/lib/claims.ts
 var stopDir = (w) => ".flow-neo/runtime/stops/" + w.taskId;
-function saveStop(cwd, w, ref, level, requireDesign) {
-  const event = { taskId: w.taskId, projectId: w.projectId, epoch: w.bindingEpoch, ref, level, requireDesign };
+function saveStop(cwd, w, ref, level, requireDesign, draftFrozen = false) {
+  const event = {
+    taskId: w.taskId,
+    projectId: w.projectId,
+    epoch: w.bindingEpoch,
+    ref,
+    level,
+    requireDesign,
+    ...draftFrozen ? { draftFrozen } : {}
+  };
   put(cwd, stopDir(w) + "/" + hash(ref) + ".json", json(event));
 }
 var pendingDir = ".flow-neo/runtime/session-stops";
@@ -665,7 +673,8 @@ function reconcileStop(cwd, sid, digest2, target) {
         const w = load(cwd, t.slug);
         requireFlow(w.ownerSession === sid && w.taskId === t.taskId && w.seq === t.seq, "STALE_REQUEST");
         for (const event of view.pending)
-          if (t.refs.includes(event.ref)) saveStop(cwd, w, event.ref, event.level, event.requireDesign);
+          if (t.refs.includes(event.ref))
+            saveStop(cwd, w, event.ref, event.level, event.requireDesign, event.draftFrozen);
       });
     requireFlow(stopPreview(cwd, sid)?.digest === digest2, "STALE_REQUEST \u8BF7\u91CD\u65B0\u6838\u5BF9");
     for (const event of view.pending) {
@@ -699,7 +708,7 @@ function taskStops(cwd, w, files2 = stops(cwd, w)) {
   });
 }
 function validStop(e) {
-  return (e.level === void 0 || ["all-files", "development", "design"].includes(e.level)) && (e.requireDesign === void 0 || typeof e.requireDesign === "boolean");
+  return (e.level === void 0 || ["all-files", "development", "design"].includes(e.level)) && (e.draftFrozen === void 0 || e.draftFrozen === true) && (e.requireDesign === void 0 || typeof e.requireDesign === "boolean");
 }
 function stronger(a, b) {
   const levels = ["development", "design", "all-files"];
@@ -715,14 +724,14 @@ function stopStatus(cwd, w) {
   return {
     pending: events.length > 0,
     level,
+    draftFrozen: !!w.draftFrozen || events.some((e) => e.draftFrozen),
     requireDesign: events.some((e) => e.requireDesign || e.level === "design"),
     digest: events.length ? hash(events) : void 0
   };
 }
 function drainStops(cwd, w, apply) {
-  const entries = taskStops(cwd, w).sort(
-    (a, b) => Number(b.item.level === "all-files") - Number(a.item.level === "all-files")
-  );
+  const priority = (e) => e.level === "all-files" ? 2 : e.draftFrozen ? 1 : 0;
+  const entries = taskStops(cwd, w).sort((a, b) => priority(b.item) - priority(a.item));
   for (const { item: item2 } of entries) {
     if (done(w) || w.log.some((e) => e.actionId === item2.ref)) continue;
     apply(item2);
@@ -733,6 +742,7 @@ function drainStops(cwd, w, apply) {
 }
 function mergeStop(w, item2) {
   if (!w.holds.includes("paused")) w.holds.push("paused");
+  if (item2.draftFrozen) w.draftFrozen = true;
   w.stopLevel = stronger(w.stopLevel, item2.level);
   record(w, { actionId: item2.ref, fingerprint: "stop" }, "pause", w.state, "\u7528\u6237\u8BF7\u6C42\u505C\u5199", {
     source: w.context === "simulation" ? "simulation" : "host_input",
@@ -1053,7 +1063,7 @@ function load(cwd, slug, root2 = taskRoot(slug)) {
   requireFlow(
     w?.schemaVersion === 1 && w.slug === slug && Object.hasOwn(stages, w.state) && w.projectId === projectId(cwd) && typeof w.task === "string" && w.task.trim() && typeof w.taskId === "string" && /^[a-f0-9-]{36}$/.test(w.taskId) && Number.isInteger(w.bindingEpoch) && w.bindingEpoch > 0 && Number.isInteger(w.revision) && w.revision >= 0 && (!w.execution || /^[a-f0-9-]{36}$/.test(w.execution.runId)) && (w.batches === void 0 || Array.isArray(w.batches) && w.batches.every((b) => /^[a-f0-9-]{36}$/.test(b?.runId) && /^[a-f0-9]{64}$/.test(b.digest))) && (!w.pause || w.holds?.includes(w.pause.reason) && /^[A-F0-9]{10}$/.test(w.pause.id) && typeof w.pause.signature === "string") && (!w.design || Array.isArray(w.design.scope) && Array.isArray(w.design.tasks) && Array.isArray(w.design.questions) && w.design.answers && typeof w.design.answers === "object") && (!["pending", "approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(
       w.state
-    ) || w.design) && (!["approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.decision) && (!["implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.execution) && /^[A-F0-9]{10}$/.test(w.requestId) && w.seq > 0 && w.seq === w.log?.length && Array.isArray(w.log) && w.checks && typeof w.checks === "object" && !Array.isArray(w.checks) && w.log.every((e, i) => e?.seq === i + 1 && e.from === (i ? w.log[i - 1].to : "exploring")) && w.log.at(-1)?.to === w.state && Array.isArray(w.holds) && (w.designReview === void 0 || typeof w.designReview?.ref === "string" && w.designReview.ref.length > 0 && Number.isSafeInteger(w.designReview.revision) && w.designReview.revision >= 0 && w.designReview.revision <= w.revision && Number.isSafeInteger(w.designReview.minimumRevision) && w.designReview.minimumRevision >= 1 && w.designReview.minimumRevision <= w.revision + 1 && w.designReview.minimumRevision >= w.designReview.revision) && (w.stopLevel === void 0 || ["all-files", "development", "design"].includes(w.stopLevel) && w.holds.includes("paused")) && w.holds.every((h) => typeof h === "string" && h.length > 0) && Array.isArray(w.artifacts) && ["required", "waiver"].includes(w.policy?.designMode) && ["required", "waiver"].includes(w.policy.reviewMode) && ["prompt", "auto", "manual"].includes(w.policy.archiveStrategy) && ["auto", "required"].includes(w.policy.guard) && ["ordinary", "simulation"].includes(w.context) && w.context === "simulation" === isSimulation(cwd),
+    ) || w.design) && (!["approved", "implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.decision) && (!["implementing", "reviewing", "delivering", "retained", "archive_pending"].includes(w.state) || w.execution) && /^[A-F0-9]{10}$/.test(w.requestId) && w.seq > 0 && w.seq === w.log?.length && Array.isArray(w.log) && w.checks && typeof w.checks === "object" && !Array.isArray(w.checks) && w.log.every((e, i) => e?.seq === i + 1 && e.from === (i ? w.log[i - 1].to : "exploring")) && w.log.at(-1)?.to === w.state && Array.isArray(w.holds) && (w.designReview === void 0 || typeof w.designReview?.ref === "string" && w.designReview.ref.length > 0 && Number.isSafeInteger(w.designReview.revision) && w.designReview.revision >= 0 && w.designReview.revision <= w.revision && Number.isSafeInteger(w.designReview.minimumRevision) && w.designReview.minimumRevision >= 1 && w.designReview.minimumRevision <= w.revision + 1 && w.designReview.minimumRevision >= w.designReview.revision) && (w.draftFrozen === void 0 || w.draftFrozen === true && w.holds.includes("paused")) && (w.pauseNote === void 0 || typeof w.pauseNote === "string") && (w.stopLevel === void 0 || ["all-files", "development", "design"].includes(w.stopLevel) && w.holds.includes("paused")) && w.holds.every((h) => typeof h === "string" && h.length > 0) && Array.isArray(w.artifacts) && ["required", "waiver"].includes(w.policy?.designMode) && ["required", "waiver"].includes(w.policy.reviewMode) && ["prompt", "auto", "manual"].includes(w.policy.archiveStrategy) && ["auto", "required"].includes(w.policy.guard) && ["ordinary", "simulation"].includes(w.context) && w.context === "simulation" === isSimulation(cwd),
     "INVALID_STATE " + slug
   );
   if (w.ownerSession !== null) assertSessionId(w.ownerSession);
@@ -1112,6 +1122,31 @@ function matches(cwd, w, sid) {
   if (!sid || sid !== w.ownerSession) return false;
   const raw = read(cwd, bindingFile(sid));
   return raw?.split("\n").slice(0, 3).join("\n") === bindingText(w).trim();
+}
+function bindingStatus(cwd, w) {
+  const sid = w.ownerSession;
+  if (!sid) return "unbound";
+  try {
+    const raw = read(cwd, bindingFile(sid));
+    if (raw === void 0) {
+      const multiple = names(cwd, ".flow-neo/tasks").some((slug) => {
+        if (slug === w.slug) return false;
+        try {
+          const other = load(cwd, slug);
+          return other.ownerSession === sid && !["retained", "cancelled", "archived"].includes(other.state);
+        } catch {
+          return false;
+        }
+      });
+      return multiple ? "ambiguous" : "missing";
+    }
+    if (matches(cwd, w, sid)) return "matched";
+    const indexed = readBinding(cwd, sid);
+    if (!indexed) return "invalid";
+    return indexed === w.slug ? "stale" : "switched";
+  } catch {
+    return "invalid";
+  }
 }
 function bindingText(w) {
   return "task: " + w.slug + "\ntaskId: " + w.taskId + "\nepoch: " + w.bindingEpoch + "\n";
@@ -1662,8 +1697,33 @@ function revision(cwd, w, n) {
   };
 }
 
+// src/lib/recovery-options.ts
+function nextReason(w) {
+  return w.holds.includes("unverified-write") ? "unverified-write" : w.holds.find((h) => h !== "paused" && h !== "handoff") ?? (w.holds.includes("handoff") ? "handoff" : w.holds[0]);
+}
+function recoveryOptions(w, blocked, occupied, guarded) {
+  const options = [];
+  if (blocked || done(w) || !w.pause || w.pause.unavailable || !w.ownerSession || !w.holds.length) return options;
+  const reason = nextReason(w);
+  const remaining = w.holds.filter((h) => h !== reason);
+  const reopen = remaining.length === 0;
+  const review = protectedStage(w) && (!!w.designReview || w.stopLevel === "design");
+  if (!reopen || !review && !(occupied && protectedStage(w)) && !(guarded && w.state === "implementing"))
+    options.push({
+      action: "resume",
+      reason,
+      remaining,
+      returnsToDraft: false,
+      mayWriteProduct: reopen && w.state === "implementing"
+    });
+  if (reopen && reason === "paused" && (w.stopLevel === "all-files" || w.draftFrozen)) {
+    options.push({ action: "design-only", reason, remaining, returnsToDraft: true, mayWriteProduct: false });
+  }
+  return options;
+}
+
 // package.json
-var version = "0.9.5";
+var version = "0.9.6";
 
 // src/lib/engine.ts
 import { randomUUID as randomUUID8 } from "node:crypto";
@@ -1672,8 +1732,25 @@ import { randomUUID as randomUUID8 } from "node:crypto";
 import { randomUUID as randomUUID5 } from "node:crypto";
 var root = ".flow-neo/runtime/inputs/";
 var observed = (sid) => root + hash(sid) + "/observed.json";
-function inputCoverage(cwd, sid) {
-  return sid && read(cwd, observed(sid)) ? "observed" : "unobserved";
+function inputEvidence(cwd, sid) {
+  if (!sid) return { status: "unobserved" };
+  try {
+    const raw = read(cwd, observed(sid));
+    if (raw === void 0) return { status: "unobserved" };
+    const marker = JSON.parse(raw);
+    if (typeof marker?.at !== "string" || new Date(marker.at).toISOString() !== marker.at || marker.session !== void 0 && marker.session !== hash(sid) || marker.version !== void 0 && typeof marker.version !== "string")
+      return { status: "invalid" };
+    return {
+      status: marker.version === version && marker.session === hash(sid) ? "observed" : "historical",
+      at: marker.at,
+      version: marker.version
+    };
+  } catch {
+    return { status: "invalid" };
+  }
+}
+function inputCoverage(evidence) {
+  return evidence.status === "historical" || evidence.status === "observed" ? "observed" : "unobserved";
 }
 var deniedPath = (project, sid, request) => ".flow-neo/runtime/rejected/" + hash([project, sid, request]) + ".json";
 function rejected(cwd, w, request) {
@@ -2012,10 +2089,10 @@ function legacyGap(w) {
   w.legacyGap = legacyIssue(w);
   w.batches = [];
 }
-function stopContext(cwd, w, pendingPaths = []) {
+function stopContext(cwd, w, pendingPaths = [], live) {
   try {
     const scope = w.design?.scope ?? w.prior?.scope ?? [];
-    const current = tree(cwd, [.../* @__PURE__ */ new Set([...scope, ...pendingPaths])]);
+    const current = live ?? tree(cwd, [.../* @__PURE__ */ new Set([...scope, ...pendingPaths])]);
     const before = pendingTree(cwd, w) ?? (w.checks.baseline ? JSON.parse(w.checks.baseline) : void 0);
     return {
       treeDigest: hash(current),
@@ -2047,11 +2124,11 @@ function reconciliation(cwd, w) {
   const digest2 = hash([w.taskId, w.seq, w.bindingEpoch, w.state, w.execution?.runId, w.holds, context, items]);
   return { items, pendingCalls: groupCalls(items), context, digest: digest2 };
 }
-function pauseObservation(cwd, w) {
+function pauseObservation(cwd, w, live) {
   let context;
   let events;
   try {
-    context = stopContext(cwd, w);
+    context = stopContext(cwd, w, [], live);
     events = hash(pendingEvidence(cwd, w));
   } catch {
     context = { treeDigest: void 0, unavailable: "EVIDENCE_UNAVAILABLE" };
@@ -2066,13 +2143,18 @@ function pauseObservation(cwd, w) {
     w.revision,
     w.execution?.runId,
     w.holds,
+    ...w.draftFrozen || w.holds.length > 1 ? [w.draftFrozen, w.stopLevel, nextReason(w), w.designReview] : [],
     context,
     events
   ]);
   return { context, signature };
 }
 function updatePause(cwd, w, external = false) {
-  if (!w.holds.includes("paused")) delete w.stopLevel;
+  if (!w.holds.includes("paused")) {
+    delete w.stopLevel;
+    delete w.draftFrozen;
+    delete w.pauseNote;
+  }
   if (!w.holds.length || done(w)) {
     delete w.pause;
     return;
@@ -2084,7 +2166,7 @@ function updatePause(cwd, w, external = false) {
   w.pause = {
     id: requestCode(),
     at: (/* @__PURE__ */ new Date()).toISOString(),
-    reason: w.holds[0],
+    reason: nextReason(w),
     signature: signature(),
     ...context
   };
@@ -2099,16 +2181,19 @@ function rememberRun(cwd, w) {
 function inspect(cwd, w, viewer = w.ownerSession) {
   const blockers = [...w.holds];
   const stops2 = done(w) ? void 0 : stopStatus(cwd, w);
-  if (!done(w) && w.holds.length && w.pause?.signature !== pauseObservation(cwd, w).signature())
-    blockers.push("STALE_REQUEST");
+  let liveTree;
   const reviewRequired = !!w.designReview && !!w.decision;
   if (reviewRequired) blockers.push("DESIGN_REVIEW_REQUIRED");
   const pendingRejection = rejected(cwd, w, code(w));
   if (pendingRejection) blockers.push("REJECTED_REQUEST");
   if (stops2?.pending) blockers.push("STOP_PENDING");
-  const input = inputCoverage(cwd, viewer);
-  const bound = viewer === w.ownerSession && (!viewer || matches(cwd, w, viewer));
-  if (!done(w) && !bound) blockers.push("BINDING_CONFLICT");
+  const evidence = inputEvidence(cwd, viewer);
+  const input = inputCoverage(evidence);
+  const binding = bindingStatus(cwd, w);
+  const role = !w.ownerSession ? "unbound" : !viewer ? "observer" : viewer === w.ownerSession ? "owner" : "other-session";
+  const bound = role === "unbound" || role === "owner" && binding === "matched";
+  if (!done(w) && !bound)
+    blockers.push(binding === "matched" ? role === "observer" ? "OBSERVER" : "OTHER_SESSION" : "BINDING_CONFLICT");
   let guardCoverage = "workflow-only";
   let observedTree;
   let matchesSubmission;
@@ -2121,7 +2206,7 @@ function inspect(cwd, w, viewer = w.ownerSession) {
     if (!["archived", "archiving"].includes(w.state)) pending = pendingEvidence(cwd, w);
     if (["archive_pending", "retained"].includes(w.state)) verifyProofs(cwd, w);
     if (!done(w) && w.execution && w.design && w.checks.baseline) {
-      const live = tree(cwd, w.design.scope);
+      const live = liveTree = tree(cwd, w.design.scope);
       observedTree = hash(live);
       changes = changeSet(cwd, w, live);
       if (["reviewing", "delivering"].includes(w.state)) {
@@ -2134,11 +2219,13 @@ function inspect(cwd, w, viewer = w.ownerSession) {
             blockers.push("PROOF_INVALID " + String(e));
           }
       }
-    } else if (!done(w) && w.design && w.checks.pending && (observedTree = hash(tree(cwd, w.design.scope))) !== w.checks.pending && !w.holds.includes("unverified-write"))
+    } else if (!done(w) && w.design && w.checks.pending && (observedTree = hash(liveTree = tree(cwd, w.design.scope))) !== w.checks.pending && !w.holds.includes("unverified-write"))
       blockers.push("STALE_REQUEST");
   } catch (e) {
     blockers.push("WORKTREE_UNAVAILABLE " + String(e));
   }
+  if (!done(w) && w.holds.length && w.pause?.signature !== pauseObservation(cwd, w, liveTree).signature())
+    blockers.push("STALE_REQUEST");
   if (!done(w) && guardCoverage === "conflict") blockers.push("GUARD_UNAVAILABLE conflict");
   if (!done(w) && w.policy.guard === "required" && guardCoverage !== "verified")
     blockers.push("GUARD_UNAVAILABLE " + guardCoverage);
@@ -2168,6 +2255,12 @@ function inspect(cwd, w, viewer = w.ownerSession) {
   const guarded = blockers.some((b) => /GUARD_UNAVAILABLE|INVALID_CONFIG/.test(b));
   const damaged = blockers.some((b) => b.includes("WORKTREE_UNAVAILABLE"));
   const reworkOwner = available.includes("return") && !owner ? occupation(cwd, w) : void 0;
+  const resumeOptions = recoveryOptions(
+    w,
+    !bound || needsReview || !!unresolved.length || damaged || pendingRejection || !!stops2?.pending || blockers.includes("STALE_REQUEST"),
+    !!owner,
+    guarded
+  );
   const executable = available.filter((action) => {
     if (reviewRequired && ["start", "return", "finish", "pass"].includes(action)) return false;
     if (action === "answer" && !w.design?.questions.length) return false;
@@ -2177,10 +2270,9 @@ function inspect(cwd, w, viewer = w.ownerSession) {
     if (pendingRejection && !["bind", "pause"].includes(action)) return false;
     if ((matchesSubmission === false || invalidProof || blockers.includes("STALE_REQUEST")) && ["answer", "pass", "finish", "approve", "approve-start", "start"].includes(action))
       return false;
-    if (blockers.includes("STOP_PENDING") || action === "resume" && blockers.includes("STALE_REQUEST")) return false;
-    if (action === "resume" && w.stopLevel === "all-files" && (reviewRequired || owner) && w.holds.every((h) => h === "paused" || h === "handoff") && bound && !damaged && !needsReview && !unresolved.length && !w.pause?.unavailable)
-      return true;
-    if (owner && ["approve-start", "start", "resume", "return", "pass", "finish", "bind"].includes(action)) return false;
+    if (blockers.includes("STOP_PENDING")) return false;
+    if (action === "resume") return resumeOptions.length > 0;
+    if (owner && ["approve-start", "start", "return", "pass", "finish", "bind"].includes(action)) return false;
     if ((guarded || reworkOwner) && action === "return") return false;
     if (damaged && !["pause", "cancel", "revoke", "revise", "rescope"].includes(action)) return false;
     if (!bound && !done(w) && !["bind", "reconcile", "cancel", "revoke"].includes(action)) return false;
@@ -2198,48 +2290,55 @@ function inspect(cwd, w, viewer = w.ownerSession) {
       "rescope"
     ].includes(action))
       return false;
-    if (guarded && (["start", "approve-start"].includes(action) || w.state === "implementing" && ["resume", "finish"].includes(action)))
+    if (guarded && (["start", "approve-start"].includes(action) || w.state === "implementing" && action === "finish"))
       return false;
     if (blockers.some((b) => b.includes("OUT_OF_SCOPE")) && ["start", "approve-start", "resume", "finish"].includes(action))
       return false;
     if (action === "reconcile" && !needsReview) return false;
-    if (action === "resume" && (w.pause?.unavailable || (w.stopLevel === "design" || reviewRequired) && protectedStage(w) && w.stopLevel !== "all-files"))
-      return false;
     if (action === "start" && blockers.some((b) => b !== "START_REQUIRED")) return false;
     return true;
   });
   function guidance() {
     if (blockers.includes("STOP_PENDING"))
       return sessionPending(cwd, w.ownerSession, w) ? "\u4F1A\u8BDD\u505C\u5199\u5F85\u6838\u5B9E\uFF0C\u8BF7\u8FD0\u884C doctor --session " + (w.ownerSession ?? "ID") + "\uFF0C\u5728\u72EC\u7ACB\u7EC8\u7AEF\u6267\u884C task reconcile-stop" : "\u505C\u5199\u5DF2\u767B\u8BB0\uFF0C\u8BF7\u7A0D\u540E\u67E5\u8BE2\u4EFB\u52A1\u72B6\u6001";
+    if (!done(w) && binding === "matched" && !bound)
+      return role === "observer" ? "\u5F53\u524D\u4E3A\u65C1\u89C2\u67E5\u8BE2\uFF0C\u8BF7\u5E26\u539F\u4F1A\u8BDD --session SID \u67E5\u770B\u53EF\u6267\u884C\u64CD\u4F5C\u3002" : "\u4EFB\u52A1\u5C5E\u4E8E\u5176\u4ED6\u4F1A\u8BDD\uFF0C\u8BF7\u7531\u539F\u4F1A\u8BDD\u64CD\u4F5C\u3002\u786E\u9700\u63A5\u7BA1\u65F6\u518D\u6838\u5BF9\u4EA4\u63A5\u3002";
     if (pendingRejection)
       return "\u65E7\u64CD\u4F5C\u53F7\u5DF2\u88AB\u62D2\u7EDD\uFF0C\u8BF7\u5148\u6838\u5BF9\u7ED1\u5B9A\u5E76\u6267\u884C task status " + w.slug + " \u53D6\u65B0\u53F7\uFF0C\u539F\u64CD\u4F5C\u4E0D\u4F1A\u8865\u6267\u884C";
     if (damaged || w.pause?.unavailable) return "\u73B0\u573A\u65E0\u6CD5\u6838\u9A8C\uFF0C\u8BF7\u68C0\u67E5\u76EE\u5F55\u548C\u6587\u4EF6\u7C7B\u578B\uFF0C\u8FD0\u884C doctor --task " + w.slug;
-    if (blockers.includes("STALE_REQUEST")) return "\u73B0\u573A\u5DF2\u6539\u53D8\uFF0C\u8BF7\u5148\u6267\u884C task status " + w.slug + " \u5237\u65B0\u72B6\u6001";
+    if (blockers.includes("STALE_REQUEST"))
+      return "\u73B0\u573A\u5DF2\u6539\u53D8\uFF0C\u8BF7\u5148\u6267\u884C task status " + w.slug + (viewer ? " --session SID" : "") + " \u5237\u65B0\u72B6\u6001";
     if (!w.ownerSession && !done(w))
-      return "\u5F53\u524D\u6587\u7A3F\u672A\u7ED1\u5B9A\u3002\u5148\u6838\u5BF9\u539F\u4EFB\u52A1\u4E0E\u4F1A\u8BDD\uFF0C\u4F7F\u7528 task bind " + w.slug + " --session SID \u540E\u91CD\u65B0\u53D6\u53F7\u3002";
-    if (!bound && !done(w)) return "\u7ED1\u5B9A\u5931\u6548\uFF0C\u8BF7\u8FD0\u884C doctor --task " + w.slug + " \u5E76\u6838\u5BF9\u4EA4\u63A5";
+      return "\u5F53\u524D\u6587\u7A3F\u672A\u7ED1\u5B9A\u3002" + (executable.includes("approve") ? "\u53EF\u5728\u72EC\u7ACB\u7EC8\u7AEF\u5355\u72EC\u6279\u51C6\u3002" : "") + "\u5F00\u5DE5\u524D\u8BF7\u6838\u5BF9\u5E76\u6267\u884C task bind " + w.slug + " --session SID \u540E\u91CD\u65B0\u53D6\u53F7\u3002";
+    if (!bound && !done(w)) {
+      return "\u7ED1\u5B9A\u5F02\u5E38 " + binding + "\uFF0C\u8BF7\u8FD0\u884C doctor --task " + w.slug + " \u5E76\u6838\u5BF9\u4EA4\u63A5";
+    }
     if (unresolved.length)
       return (unresolved[0].origin ? "\u5386\u53F2\u4EFB\u52A1 " + unresolved[0].origin.slug + " \u51FA\u73B0\u65B0\u8DEF\u5F84\u3002" : "\u5B58\u5728\u672A\u5F52\u5C5E\u56DE\u8C03\u3002") + "\u8BF7\u5728\u72EC\u7ACB\u7EC8\u7AEF\u6267\u884C task reconcile-result --record " + unresolved[0].record;
     if (needsReview) return "\u786E\u8BA4\u539F\u64CD\u4F5C\u5DF2\u7ECF\u505C\u6B62\u540E\uFF0C\u8BF7\u5728\u72EC\u7ACB\u7EC8\u7AEF\u6267\u884C task reconcile " + w.slug + " \u6838\u5BF9\u5DEE\u5F02";
-    if (w.stopLevel === "all-files" && reviewRequired && protectedStage(w) && w.holds.every((h) => h === "paused" || h === "handoff"))
-      return "\u5168\u90E8\u6587\u4EF6\u505C\u5199\u4E14\u9700\u8981\u91CD\u5BA1\u3002\u8BF7\u5728\u72EC\u7ACB\u7EC8\u7AEF task resume " + w.slug + " \u9009\u62E9\u4EC5\u6539\u65B9\u6848\uFF0C\u518D\u63D0\u4EA4\u65B0\u4FEE\u8BA2\u3002";
+    if (resumeOptions.length) {
+      const first = resumeOptions[0];
+      const prefix = first.reason === "unverified-write" ? "\u5148\u6838\u5BF9\u5916\u90E8\u53D8\u5316\uFF0C\u6062\u590D\u4EC5\u63A5\u53D7\u672C\u6B21\u73B0\u573A\uFF0C\u4E0D\u8FFD\u8BA4\u5199\u5165\u3002" : "\u5F53\u524D\u539F\u56E0 " + first.reason + "\u3002";
+      const remain = first.remaining.length ? "\u4ECD\u4FDD\u7559 " + first.remaining.join("\u3001") + "\u3002" : "";
+      const draft = resumeOptions.some((o) => o.action === "design-only") ? "\u53EF\u5728\u72EC\u7ACB\u7EC8\u7AEF task resume " + w.slug + " \u9009\u62E9\u4EC5\u6539\u65B9\u6848\uFF0C\u539F\u6279\u51C6\u548C\u6279\u6B21\u5931\u6548\u3002" : "";
+      const resume = first.action === "resume" ? evidence.status !== "observed" ? "\u8BF7\u5728\u72EC\u7ACB\u7EC8\u7AEF\u6838\u5BF9\u5DEE\u5F02\u5E76\u6267\u884C task resume " + w.slug : "\u8BF7\u6838\u5BF9\u6682\u505C\u539F\u56E0\u548C\u6587\u4EF6\u53D8\u5316\uFF0C\u6062\u590D " + code(w) : "";
+      return prefix + remain + draft + resume + (first.mayWriteProduct ? "\uFF0C\u6210\u529F\u540E\u6062\u590D\u4EA7\u54C1\u5199\u5165\u3002" : "");
+    }
     if (owner) return occupationReason(owner);
     if (guarded) return "\u8BF7\u5148\u8FD0\u884C doctor --session " + (w.ownerSession ?? "ID") + " \u6838\u5BF9\u5165\u53E3\u548C\u63A2\u6D4B\u7ED3\u679C";
     if ((w.stopLevel === "design" || reviewRequired) && executable.includes("revise"))
       return "\u8BF7\u5148\u9000\u56DE\u8BBE\u8BA1\uFF0C\u6267\u884C design revise " + w.slug + "\uFF0C\u5C55\u793A\u65B0\u7A3F\u5E76\u91CD\u65B0\u786E\u8BA4\u3002";
-    if (w.holds.length && executable.includes("resume"))
-      return (w.stopLevel === "all-files" ? "\u5168\u90E8\u6587\u4EF6\u505C\u5199\u3002\u53EF\u5728\u72EC\u7ACB\u7EC8\u7AEF task resume " + w.slug + " \u9009\u62E9\u4EC5\u6539\u65B9\u6848\u3002" : "") + (input === "unobserved" ? "\u8BF7\u5728\u72EC\u7ACB\u7EC8\u7AEF\u6838\u5BF9\u5DEE\u5F02\u5E76\u6267\u884C task resume " + w.slug : "\u8BF7\u6838\u5BF9\u6682\u505C\u539F\u56E0\u548C\u6587\u4EF6\u53D8\u5316\uFF0C\u6062\u590D " + code(w));
     if (invalidProof || matchesSubmission === false) {
       if (reworkOwner) return occupationReason(reworkOwner);
       return invalidProof ? "\u9001\u5BA1\u51ED\u636E\u635F\u574F\uFF0C\u8BF7\u6838\u5BF9\u540E\u9000\u56DE 03 \u91CD\u65B0\u9001\u5BA1" : "\u6210\u679C\u6539\u53D8\uFF0C\u8BF7\u9000\u56DE 03 \u91CD\u65B0\u9A8C\u8BC1";
     }
     if (blockers.some((b) => b.includes("OUT_OF_SCOPE"))) return "\u8BF7\u5148\u89E3\u51B3\u8303\u56F4\u5360\u7528\u51B2\u7A81";
-    if (input === "unobserved" && executable.includes("answer") && !executable.includes("approve"))
+    if (evidence.status !== "observed" && executable.includes("answer") && !executable.includes("approve"))
       return "\u8BF7\u7528\u6237\u5148\u5728\u72EC\u7ACB\u7EC8\u7AEF\u6267\u884C flowneo design answer " + w.slug;
-    if (input === "unobserved" && executable.includes("approve"))
-      return "\u5C55\u793A\u5B8C\u6574\u8BBE\u8BA1\u3002\u5F53\u524D\u4F1A\u8BDD\u672A\u89C2\u6D4B\u5230\u8F93\u5165\uFF0C\u8BF7\u7528\u6237\u5728\u72EC\u7ACB\u7EC8\u7AEF\u6267\u884C flowneo design approve " + w.slug;
-    if (input === "unobserved" && executable.includes("start"))
-      return "\u5F53\u524D\u4F1A\u8BDD\u672A\u89C2\u6D4B\u5230\u8F93\u5165\uFF0C\u8BF7\u7528\u6237\u5728\u72EC\u7ACB\u7EC8\u7AEF\u6267\u884C flowneo task start " + w.slug;
+    if (evidence.status !== "observed" && executable.includes("approve"))
+      return "\u5C55\u793A\u5B8C\u6574\u8BBE\u8BA1\u3002\u5F53\u524D\u4F1A\u8BDD\u7F3A\u5C11\u540C\u7248\u8F93\u5165\u89C2\u6D4B\uFF0C\u8BF7\u7528\u6237\u5728\u72EC\u7ACB\u7EC8\u7AEF\u6267\u884C flowneo design approve " + w.slug;
+    if (evidence.status !== "observed" && executable.includes("start"))
+      return "\u5F53\u524D\u4F1A\u8BDD\u7F3A\u5C11\u540C\u7248\u8F93\u5165\u89C2\u6D4B\uFF0C\u8BF7\u7528\u6237\u5728\u72EC\u7ACB\u7EC8\u7AEF\u6267\u884C flowneo task start " + w.slug;
     return nextSteps[w.state];
   }
   return {
@@ -2304,13 +2403,20 @@ function inspect(cwd, w, viewer = w.ownerSession) {
     verificationScope: "content-only",
     modeChecked: false,
     inputCoverage: input,
+    inputEvidence: evidence,
+    viewer: role,
+    bindingStatus: binding,
     refreshRequired: !!stops2?.pending || pendingRejection || blockers.includes("STALE_REQUEST") || w.stopLevel === "design" && !w.designReview,
     pendingStopDigest: stops2?.digest,
+    draftFrozen: !!w.draftFrozen,
+    effectiveDraftFrozen: !!(w.draftFrozen || stops2?.draftFrozen || stops2?.level === "all-files"),
+    pauseNote: w.pauseNote,
+    resumeOptions,
     effectiveStopLevel: stops2?.level ?? (w.holds.includes("paused") ? "unknown" : void 0),
     designReview: w.designReview,
     requireDesign: !!(w.designReview || stops2?.requireDesign || w.stopLevel === "design"),
     stopLevel: w.stopLevel ?? (w.holds.includes("paused") ? "unknown" : void 0),
-    channels: { hostInput: input === "observed" && !!viewer && bound, independentTerminal: true },
+    channels: { hostInput: evidence.status === "observed" && role === "owner" && bound, independentTerminal: true },
     terminalAction: bound && executable.includes("approve") ? "flowneo design approve " + w.slug : bound && executable.includes("answer") ? "flowneo design answer " + w.slug : bound && executable.includes("start") ? "flowneo task start " + w.slug : bound && executable.includes("resume") ? "flowneo task resume " + w.slug : void 0,
     boundaryBlockers: reasons,
     replay: w.replay
@@ -2327,8 +2433,8 @@ function refresh(cwd, w) {
   }
   const clear = drainStops(cwd, w, (item2) => {
     if (item2.requireDesign || item2.level === "design") {
-      if (requestReview(cwd, w, item2.ref, item2.level === "design")) return;
-      if (item2.level === "design" && !w.decision) {
+      if (requestReview(cwd, w, item2.ref, item2.level === "design" && !item2.draftFrozen)) return;
+      if (item2.level === "design" && !item2.draftFrozen && !w.decision) {
         record(
           w,
           { actionId: item2.ref, fingerprint: "require-design" },
@@ -2511,8 +2617,9 @@ function execute(cwd, slug, c) {
         }
         case "pause":
           requireFlow(!w.holds.length, "PAUSED");
-          w.holds.push(reason || "paused");
-          if (!reason) w.stopLevel = "development";
+          w.holds.push("paused");
+          if (reason) w.pauseNote = reason;
+          w.stopLevel = "development";
           event();
           break;
         case "reconcile": {
@@ -2545,16 +2652,20 @@ function execute(cwd, slug, c) {
           w.log.at(-1).checkpoint = preview.digest;
           break;
         }
-        case "resume":
+        case "resume": {
           user();
           requireFlow(w.pause && !w.pause.unavailable && currentRequest(w, c), "STALE_REQUEST \u8BF7\u6838\u5BF9\u6682\u505C\u7F16\u53F7");
           requireFlow(stopContext(cwd, w).treeDigest === w.pause.treeDigest, "STALE_REQUEST \u73B0\u573A\u518D\u6B21\u53D8\u5316");
+          const state = inspect(cwd, w);
+          const option = state.resumeOptions.find((o) => o.action === (c.designOnly ? "design-only" : "resume"));
+          if (!option) {
+            if (c.designOnly) throw Error("RECONCILE_REQUIRED \u8BF7\u5148\u5904\u7406\u5176\u4ED6\u6682\u505C");
+            if (state.occupation) throw Error(occupationReason(state.occupation));
+            if (state.blockers.some((b) => b.startsWith("GUARD_UNAVAILABLE"))) throw Error("GUARD_UNAVAILABLE");
+            throw Error("APPROVAL_REQUIRED \u8BF7\u5148\u9000\u56DE\u8BBE\u8BA1\u5E76\u91CD\u65B0\u786E\u8BA4");
+          }
           if (c.designOnly) {
-            requireFlow(evidence?.source === "local_interactive" && w.stopLevel === "all-files", "INTERACTIVE_REQUIRED");
-            requireFlow(
-              w.holds.every((h) => h === "paused" || h === "handoff"),
-              "RECONCILE_REQUIRED \u8BF7\u5148\u5904\u7406\u5176\u4ED6\u6682\u505C"
-            );
+            requireFlow(evidence?.source === "local_interactive", "INTERACTIVE_REQUIRED");
             rememberRun(cwd, w);
             w.holds = [];
             w.policy.designMode = "required";
@@ -2568,12 +2679,8 @@ function execute(cwd, slug, c) {
             acceptTree(cwd, w, current);
             record(w, op, "accept_baseline", w.state, "\u7528\u6237\u6838\u5BF9\u540E\u4FDD\u7559\u73B0\u573A\uFF0C\u4E0D\u8FFD\u8BA4\u6B64\u524D\u64CD\u4F5C", evidence);
           }
-          requireFlow(
-            w.stopLevel !== "design" && !w.designReview || !protectedStage(w) || w.stopLevel === "all-files" && w.holds.length > 1,
-            "APPROVAL_REQUIRED \u8BF7\u5148\u9000\u56DE\u8BBE\u8BA1\u5E76\u91CD\u65B0\u786E\u8BA4"
-          );
           const checkpoint = w.pause.signature;
-          w.holds = w.holds.filter((reason2) => reason2 !== w.pause.reason);
+          w.holds = option.remaining;
           if (w.state === "implementing" && !w.holds.length) {
             delete w.checks.guard;
             checkStart(cwd, w);
@@ -2585,6 +2692,7 @@ function execute(cwd, slug, c) {
           event();
           w.log.at(-1).checkpoint = checkpoint;
           break;
+        }
         case "cancel":
           rememberRun(cwd, w);
           user();
@@ -2598,7 +2706,9 @@ function execute(cwd, slug, c) {
         case "revoke":
           user();
           rememberRun(cwd, w);
-          w.holds = w.holds.filter((h) => h === "unverified-write" || h === "paused" && w.stopLevel === "all-files");
+          w.holds = w.holds.filter(
+            (h) => h === "unverified-write" || h === "paused" && (w.stopLevel === "all-files" || !!w.draftFrozen)
+          );
           invalidate(w, op, w.policy.designMode === "waiver" ? 1 : 2, "\u7528\u6237\u64A4\u56DE", evidence);
           break;
         case "rescope":
@@ -3207,7 +3317,7 @@ function taskDetails(cwd, slug, session, repair, issues) {
     }
     if (!done(w) && w.ownerSession && !matches(cwd, w, w.ownerSession))
       issues.push("BINDING_CONFLICT \u8BF7\u6838\u5BF9\u7ED1\u5B9A\u5E76\u663E\u5F0F\u4EA4\u63A5");
-    const current = inspect(cwd, w, session ?? w.ownerSession);
+    const current = inspect(cwd, w, session);
     if (current.pendingEvidence.length)
       issues.push("RECONCILE_REQUIRED " + current.pendingEvidence.length + " \u9879\u5F85\u6838\u5BF9\uFF0C\u8BF7\u6267\u884C task reconcile " + slug);
     for (const b of current.blockers)
@@ -3295,13 +3405,14 @@ function diagnose(cwd, session, slug, repair = false, revisionNumber) {
   const tasks = listTasks(cwd);
   for (const t of tasks) if (t.stage === "?") issues.push("INVALID_STATE " + t.slug);
   const candidates2 = [];
-  let bindingStatus = "unbound";
+  let bindingStatus2 = "unbound";
   if (session) {
     let indexed = null;
     try {
       indexed = readBinding(cwd, session);
+      if (!indexed && read(cwd, bindingFile(session)) !== void 0) bindingStatus2 = "invalid";
     } catch {
-      bindingStatus = "invalid";
+      bindingStatus2 = "invalid";
     }
     for (const item2 of tasks) {
       if (["legacy", "invalid", "closed"].includes(item2.group)) continue;
@@ -3309,18 +3420,19 @@ function diagnose(cwd, session, slug, repair = false, revisionNumber) {
         const current = load(cwd, item2.slug);
         if (current.ownerSession !== session) continue;
         candidates2.push(item2.slug);
-        if (item2.slug === indexed) bindingStatus = matches(cwd, current, session) ? "matched" : "stale";
+        if (item2.slug === indexed) bindingStatus2 = matches(cwd, current, session) ? "matched" : "stale";
       } catch {
         issues.push("INVALID_STATE " + item2.slug);
       }
     }
-    if (indexed && bindingStatus === "unbound") {
+    if (indexed && bindingStatus2 === "unbound") {
       const group = tasks.find((t) => t.slug === indexed)?.group;
-      bindingStatus = group === "legacy" || group === "invalid" ? group : "switched";
+      bindingStatus2 = group === "legacy" || group === "invalid" ? group : "switched";
     }
-    if (!indexed && candidates2.length) bindingStatus = candidates2.length > 1 ? "ambiguous" : "missing";
-    if (!["unbound", "matched"].includes(bindingStatus))
-      issues.push("BINDING_CONFLICT " + bindingStatus + " \u8BF7\u6309\u4EFB\u52A1\u6838\u5BF9\u5E76\u5728\u72EC\u7ACB\u7EC8\u7AEF\u786E\u8BA4\u4EA4\u63A5");
+    if (!indexed && bindingStatus2 !== "invalid" && candidates2.length)
+      bindingStatus2 = candidates2.length > 1 ? "ambiguous" : "missing";
+    if (!["unbound", "matched"].includes(bindingStatus2))
+      issues.push("BINDING_CONFLICT " + bindingStatus2 + " \u8BF7\u6309\u4EFB\u52A1\u6838\u5BF9\u5E76\u5728\u72EC\u7ACB\u7EC8\u7AEF\u786E\u8BA4\u4EA4\u63A5");
   }
   const historyAlerts = [];
   for (const archived of pastTasks(cwd)) {
@@ -3337,7 +3449,9 @@ function diagnose(cwd, session, slug, repair = false, revisionNumber) {
     issues.push(
       "UNASSIGNED_RESULT " + exceptions2 + " \u4E2A\u56DE\u8C03\u76EE\u6807\u5F85\u6838\u5BF9\uFF0C\u8BF7\u6267\u884C task reconcile-result --record " + unresolved[0].record
     );
-  const input = inputCoverage(cwd, session);
+  const evidence = inputEvidence(cwd, session);
+  const input = inputCoverage(evidence);
+  if (evidence.status === "invalid") issues.push("INPUT_INVALID \u8F93\u5165\u89C2\u6D4B\u8BB0\u5F55\u635F\u574F\uFF0C\u8BF7\u6838\u5BF9\u5165\u53E3");
   return {
     protocol: 1,
     version,
@@ -3350,9 +3464,10 @@ function diagnose(cwd, session, slug, repair = false, revisionNumber) {
     sessionStop,
     unassigned: unresolved,
     inputCoverage: input,
-    inputGuidance: input === "unobserved" ? "\u5C1A\u672A\u89C2\u6D4B\u5230\u672C\u4F1A\u8BDD\u7684\u8F93\u5165\uFF0C\u6838\u5BF9\u7ED1\u5B9A\u540E\u8BF7\u7528\u6237\u5728\u72EC\u7ACB\u7EC8\u7AEF\u786E\u8BA4\u3002" : void 0,
+    inputEvidence: evidence,
+    inputGuidance: evidence.status !== "observed" ? "\u8F93\u5165\u89C2\u6D4B " + evidence.status + "\uFF0C\u6838\u5BF9\u7ED1\u5B9A\u540E\u8BF7\u7528\u6237\u5728\u72EC\u7ACB\u7EC8\u7AEF\u786E\u8BA4\u3002" : void 0,
     history,
-    bindingStatus,
+    bindingStatus: bindingStatus2,
     candidates: candidates2,
     coverage: guardCoverage,
     guidance: !guard ? "\u672C\u4F1A\u8BDD\u5C1A\u672A\u89C2\u5BDF\u5230\u6709\u6548\u5199\u524D\u68C0\u67E5\uFF0C\u8BF7\u68C0\u67E5 Hook \u5165\u53E3\uFF0C\u9700\u8981\u65F6\u7531\u7528\u6237\u5728\u72EC\u7ACB\u7EC8\u7AEF\u786E\u8BA4\u3002" : void 0,
@@ -3435,7 +3550,8 @@ async function ask(cwd, w, action) {
     const id = code(w);
     if (w.holds.includes("unverified-write"))
       process.stderr.write("\u8BF7\u5148\u6838\u5BF9\u5DF2\u6709\u5DEE\u5F02\u3002\u6062\u590D\u5373\u63A5\u53D7\u5F53\u524D\u57FA\u7EBF\uFF0C\u4E0D\u8FFD\u8BA4\u539F\u6709\u5199\u5165\u3002\n");
-    process.stderr.write(json({ cwd, ...inspect(cwd, w), digest: w.design?.digest, scope: w.design?.scope }));
+    const view = inspect(cwd, w);
+    process.stderr.write(json({ cwd, ...view, digest: w.design?.digest, scope: w.design?.scope }));
     if (action === "reconcile") {
       const preview = reconciliation(cwd, w);
       process.stderr.write("\u8BF7\u5148\u786E\u8BA4\u539F\u64CD\u4F5C\u5DF2\u7ECF\u505C\u6B62\uFF0C\u4E0D\u4F1A\u518D\u6B21\u5199\u5165\u3002\u82E5\u65E0\u6CD5\u786E\u8BA4\uFF0C\u8BF7\u9000\u51FA\u5E76\u4FDD\u7559\u8DEF\u5F84\u4FDD\u62A4\u3002\n");
@@ -3461,14 +3577,17 @@ async function ask(cwd, w, action) {
       cancel: "\u53D6\u6D88",
       resume: "\u6062\u590D"
     };
-    const designOnly = action === "resume" && w.stopLevel === "all-files";
-    if (designOnly) label.resume = "\u6062\u590D / \u4EC5\u6539\u65B9\u6848";
+    const designOnly = action === "resume" && view.resumeOptions.some((o) => o.action === "design-only");
+    if (action === "resume") {
+      requireFlow(view.resumeOptions.length, "RECONCILE_REQUIRED " + view.nextAction);
+      label.resume = view.resumeOptions.map((o) => o.action === "resume" ? "\u6062\u590D" : "\u4EC5\u6539\u65B9\u6848").join(" / ");
+    }
     if (action === "approve" && !w.ownerSession) label.approve = "\u6279\u51C6 / \u6309\u63A8\u8350\u6279\u51C6";
     const reply = await rl.question("\u8F93\u5165\u52A8\u4F5C\uFF08" + label[action] + "\uFF09\u548C\u7A7A\u683C\u53CA\u7F16\u53F7 " + id + "\n");
     if (designOnly && reply === "\u4EC5\u6539\u65B9\u6848 " + id) return { action, request: id, designOnly: true };
     const choice = parseIntent(reply);
     requireFlow(
-      choice && choice.request === id && (choice.action === action || action === "approve" && w.ownerSession && choice.action === "approve-start"),
+      choice && choice.request === id && (action !== "resume" || view.resumeOptions.some((o) => o.action === "resume")) && (choice.action === action || action === "approve" && w.ownerSession && choice.action === "approve-start"),
       "CANCELLED"
     );
     return choice;
