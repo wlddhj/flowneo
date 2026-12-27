@@ -20,7 +20,9 @@ function parseOpts(): InitOpts {
 
 if (['task', 'design', 'review', 'archive', 'doctor'].includes(command)) {
   try {
-    console.log(JSON.stringify(await runWorkflow(process.cwd(), command, args), null, 2))
+    const result = await runWorkflow(process.cwd(), command, args)
+    console.log(JSON.stringify(result, null, 2))
+    if (command === 'doctor' && 'partial' in result && result.partial) process.exitCode = 1
   } catch (e) {
     console.error(JSON.stringify({ error: e instanceof Error ? e.message : String(e) }))
     process.exitCode = 1

@@ -1,4 +1,5 @@
 import { readFileSync, existsSync } from 'node:fs'
+import { awaitingCreation } from '../lib/creation-recovery.ts'
 import { constraintLock, managedProject, retainConstraint } from '../lib/session-constraints.ts'
 import { hookContext } from '../lib/inject.ts'
 import { safeTurnReminder } from '../lib/router.ts'
@@ -61,13 +62,14 @@ function processInput(sid: string, prompt: string, delivery: unknown) {
     return ''
   }
   function registerStop(ref: string) {
+    // 已交付任务仍可保留绑定。无号输入属于会话，不能丢弃或改写旧任务。
     if (w) {
       try {
         const latest = load(cwd, w.slug)
         if (latest.taskId !== w.taskId || latest.bindingEpoch !== w.bindingEpoch || !matches(cwd, latest, sid)) {
           // 精确命令不改投。可验证的原任务仍在本会话时，仅核对该候选。
           if (intent?.request && latest.taskId !== w.taskId) return false
-        } else {
+        } else if (intent || !done(latest)) {
           if (
             done(latest) ||
             (intent?.request && (code(latest) !== intent.request || rejected(cwd, latest, intent.request)))
@@ -97,11 +99,20 @@ function processInput(sid: string, prompt: string, delivery: unknown) {
       if (unassignedTermination && intent.request) rejectRequest(cwd, sid, intent.request, ref)
       return queued
     }
-    return (queued = constraintLock(
-      cwd,
-      sid,
-      () => register() || (retained = retainConstraint(cwd, sid, ref, level, design, restriction.draftFrozen)),
-    ))
+    return (queued = constraintLock(cwd, sid, () => {
+      // 等待短锁期间可能已发布新绑定。只有原终态索引仍匹配时才跳过旧候选。
+      try {
+        const slug = readBinding(cwd, sid)
+        if (slug) {
+          const old = load(cwd, slug)
+          if (matches(cwd, old, sid) && done(old))
+            return (retained = retainConstraint(cwd, sid, ref, level, design, restriction.draftFrozen))
+        }
+      } catch {
+        // 旧索引或候选仍不可读，由原候选核对流程保留限制。
+      }
+      return register() || (retained = retainConstraint(cwd, sid, ref, level, design, restriction.draftFrozen))
+    }))
   }
   function failRegistration(error: unknown): string {
     if (stopping || (terminating && (!w || intent.request === code(w)))) {
@@ -165,7 +176,11 @@ function processInput(sid: string, prompt: string, delivery: unknown) {
   if (!w) {
     if (retained) {
       finish(undefined)
-      return '已登记本会话的任务前限制，显式新建时承接。请用 doctor --session ' + sid + ' 核对。'
+      return (
+        '已登记本会话的任务前限制，显式新建时承接。待归档任务仍须单独保留或归档。请用 doctor --session ' +
+        sid +
+        ' 核对。'
+      )
     }
     if (!queued) stopping = false
     finish(undefined, 'BINDING_CONFLICT')
@@ -186,7 +201,7 @@ function processInput(sid: string, prompt: string, delivery: unknown) {
     if (stopping) {
       if (!queued) {
         stopping = false
-        return ''
+        return intent ? '未匹配有效暂停目标，请核对当前任务与编号。' : '停写未能登记，请立即停手并核查。'
       }
       const current = taskLock(cwd, slug, () => {
         const current = load(cwd, slug)
@@ -197,6 +212,7 @@ function processInput(sid: string, prompt: string, delivery: unknown) {
       finish(current)
       const changes = current.pause?.changes
       stopping = false
+      if (awaitingCreation(cwd, current)) return '已登记停写，创建尚未收尾。请核对 doctor --session ' + sid
       if (design && !current.holds.length) return '本任务必须先展示方案，使用 task status 核对当前阶段。'
       return (
         '已停写，请核对 ' +

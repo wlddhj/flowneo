@@ -1,11 +1,13 @@
 import { answerable, questionGuidance, requiresConfig, configIssue, terminalChoice } from './action-guidance.ts'
-import { constraints } from './session-constraints.ts'
+import { awaitingCreation, creationPreview, creating } from './creation-recovery.ts'
+import { constraints, constraintLock } from './session-constraints.ts'
 import { recoveryOptions, stopContext, pauseObservation, updatePause } from './recovery-options.ts'
 import { acceptanceIds } from './schema.ts'
 import { touchBinding } from './tasks.ts'
 import { version } from '../../package.json'
 import { randomUUID } from 'node:crypto'
 import {
+  closingLock,
   drainStops,
   mergeStop,
   stopStatus,
@@ -195,7 +197,11 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
   const invalidConfig = configIssue(cwd)
   if (invalidConfig) blockers.push(invalidConfig)
   const sessionConstraints = constraints(cwd, viewer)
-  const constrained = !!sessionConstraints && viewer === w.ownerSession
+  const creationRecovery =
+    viewer && (sessionConstraints || creating(cwd, viewer))
+      ? creationPreview(cwd, viewer, sessionConstraints)
+      : undefined
+  const constrained = !!(sessionConstraints || creationRecovery) && viewer === w.ownerSession && !done(w)
   if (constrained) blockers.push('SESSION_CONSTRAINT')
   const stops = done(w) ? undefined : stopStatus(cwd, w)
   // 同一轮 inspect 中仅复用活动设计的完整现场。第二轮和执行前重新读盘。
@@ -303,7 +309,10 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
   )
   const executable = available.filter((action) => {
     if (invalidConfig && requiresConfig(action)) return false
-    if (sessionConstraints && (action === 'bind' || (constrained && !['pause', 'cancel', 'revoke'].includes(action))))
+    if (
+      (sessionConstraints || creationRecovery) &&
+      (action === 'bind' || (constrained && !['pause', 'cancel', 'revoke'].includes(action)))
+    )
       return false
     if (reviewRequired && ['start', 'return', 'finish', 'pass'].includes(action)) return false
     if (action === 'answer' && !w.design?.questions.length) return false
@@ -355,10 +364,19 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
     return true
   })
   function guidance() {
+    if (creationRecovery?.recoverable && creationRecovery.pendingStop)
+      return '停写已登记，收尾后仍生效。' + creationRecovery.nextAction
     if (blockers.includes('STOP_PENDING'))
       return sessionPending(cwd, w.ownerSession, w)
         ? '会话停写待核实，请运行 doctor --session ' + (w.ownerSession ?? 'ID') + '，在独立终端执行 task reconcile-stop'
         : '停写已登记，请稍后查询任务状态'
+    if (
+      sessionConstraints &&
+      w.state === 'archive_pending' &&
+      (executable.includes('keep') || executable.includes('move'))
+    )
+      return '会话限制已保留。请单独决定保留或归档，随后核对 doctor --session ' + viewer
+    if (creationRecovery) return creationRecovery.nextAction
     if (constrained || (sessionConstraints && !w.ownerSession && !done(w)))
       return '请先核对未关联的会话限制，执行 doctor --session ' + viewer
     if (invalidConfig && !done(w)) return '请先修正项目配置 ' + invalidConfig + '，再执行 doctor 核对。'
@@ -457,6 +475,7 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
     openQuestions: openQuestions(w.design),
     answerableQuestions: executable.includes('answer') ? answerable(w).map((q) => q.id) : [],
     sessionConstraints,
+    creationRecovery,
     waitingFor: Object.fromEntries(
       (w.design?.questions ?? []).flatMap((q) => {
         const missing = q.depends?.filter((id) => !w.design?.answers[id])
@@ -529,6 +548,7 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
 
 // 拒绝过期操作之前，先单独保存失效事件或新的现场核对编号。
 export function refresh(cwd: string, w: Workflow) {
+  if (awaitingCreation(cwd, w)) return
   // 损坏候选修复后需要用原号归属核对。会话停写尚未处理时不能先刷新该号。
   if (rejected(cwd, w, code(w)) && !sessionStopIndex(cwd).has('invalid:' + w.slug)) refreshRejected(cwd, w)
   if (done(w)) return
@@ -618,7 +638,9 @@ function requestReview(cwd: string, w: Workflow, ref: string, allowReturn = true
 export function execute(cwd: string, slug: string, c: Command): Workflow {
   if (c.action === 'move') return archive(cwd, slug, c)
   if (c.action === 'recover') return archive(cwd, slug)
-  const result = projectLock(cwd, () =>
+  const locked = (fn: () => Workflow) =>
+    projectLock(cwd, () => (c.action === 'bind' && c.session ? constraintLock(cwd, c.session, fn) : fn()))
+  const result = locked(() =>
     taskLock(cwd, slug, () => {
       const w = load(cwd, slug)
       const { action, actionId, reason = '', session, evidence } = c
@@ -680,6 +702,9 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
           w.ownerSession === session &&
           !matches(cwd, w, session) &&
           session &&
+          !creating(cwd, session) &&
+          !constraints(cwd, session) &&
+          !sessionPending(cwd, session) &&
           canSwitch(cwd, session, slug)
         )
           bindIndex(cwd, w)
@@ -729,7 +754,11 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
         )
       }
       if (requiresConfig(action)) checkedConfig(cwd)
-      if (!stopping && w.ownerSession) requireFlow(!constraints(cwd, w.ownerSession), 'STOP_PENDING 未关联限制')
+      if (!stopping && !done(w) && w.ownerSession)
+        requireFlow(
+          !creating(cwd, w.ownerSession) && !constraints(cwd, w.ownerSession),
+          'STOP_PENDING 未完成创建或未关联限制',
+        )
       touchBinding(cwd, w, session)
       if (!stopping && !done(w)) adoptBatch(cwd, w)
       const user = () => {
@@ -743,7 +772,10 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
         case 'bind': {
           requireFlow(session, 'BINDING_CONFLICT')
           if (w.ownerSession && !matches(cwd, w, session)) user()
-          requireFlow(!sessionPending(cwd, session) && !constraints(cwd, session), 'STOP_PENDING')
+          requireFlow(
+            !sessionPending(cwd, session) && !creating(cwd, session) && !constraints(cwd, session),
+            'STOP_PENDING',
+          )
           requireFlow(canSwitch(cwd, session, slug), 'BINDING_CONFLICT 请先暂停当前任务')
           if (matches(cwd, w, session)) return w
           if (protectedStage(w) && !w.holds.length) requireFree(cwd, w)
@@ -943,7 +975,12 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
         requireFree(cwd, w, false)
       checkRejected()
       updatePause(cwd, w)
-      save(cwd, w)
+      if (done(w))
+        closingLock(cwd, w, () => {
+          if (action === 'finish') requireFlow(!stopPending(cwd, w), 'PAUSED 待处理停止请求')
+          save(cwd, w)
+        })
+      else save(cwd, w)
       if (previous) {
         bindIndex(cwd, w)
         if (previous.ownerSession !== w.ownerSession) unbind(cwd, previous)

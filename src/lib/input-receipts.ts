@@ -1,4 +1,7 @@
-import { releasedConstraint } from './session-constraints.ts'
+import { constraintOutcome, constraintLock, constraints, retainConstraint } from './session-constraints.ts'
+import { stopReceiptPath, sessionPending } from './claims.ts'
+import { rmSync, realpathSync } from 'node:fs'
+import { join } from 'node:path'
 import { version } from '../../package.json'
 import { randomUUID } from 'node:crypto'
 import {
@@ -9,6 +12,8 @@ import {
   load,
   names,
   operationCode,
+  bindingFile,
+  projectLock,
   pastTasks,
   projectId,
   put,
@@ -171,10 +176,119 @@ export function reliableId(delivery: unknown) {
 function recoveryPath(id: string, fingerprint: string) {
   return '.flow-neo/runtime/stop-recovery/' + hash([id, fingerprint]) + '.json'
 }
+// 旧版通配核对未记录实际目标。仅在可靠重投命中凭据且没有任务证据时提示独立核对。
+const reviewDir = (sid: string) => '.flow-neo/runtime/stop-reviews/' + hash(sid)
+const reviewed = (sid: string, ref: string) => reviewDir(sid) + '/resolved/' + ref + '.json'
+function stopReceipt(cwd: string, sid: string, ref: string) {
+  const raw = read(cwd, stopReceiptPath(ref))
+  if (raw === undefined) return
+  const item = JSON.parse(raw)
+  const event = item?.event
+  requireFlow(
+    item?.source === 'local_interactive' &&
+      event?.ref === ref &&
+      event.session === hash(sid) &&
+      event.project === projectId(cwd) &&
+      /^[a-f0-9]{64}$/.test(item.digest) &&
+      ['development', 'design', 'all-files'].includes(event.level ?? 'development') &&
+      [undefined, 'retained', 'paused', 'unmatched'].includes(item.disposition),
+    'INVALID_STATE 停写核对凭据异常',
+  )
+  if (item.disposition !== undefined) {
+    const { targets, disposition, target } = item
+    requireFlow(
+      Array.isArray(targets) &&
+        (event.targetDigest === undefined || /^[a-f0-9]{64}$/.test(event.targetDigest)) &&
+        (disposition === 'paused'
+          ? targets.length > 0 &&
+            targets.every(
+              (t: { slug: string; taskId: string; epoch: number }) =>
+                typeof t?.slug === 'string' &&
+                (target === '*' || target === t.slug) &&
+                /^[a-f0-9-]{36}$/.test(t.taskId) &&
+                Number.isSafeInteger(t.epoch) &&
+                t.epoch > 0,
+            )
+          : targets.length === 0 && (disposition === 'unmatched') === !!event.targetDigest),
+      'INVALID_STATE 停写去向与目标不匹配',
+    )
+  }
+  return item
+}
+export function legacyReview(cwd: string, sid: string) {
+  const file = names(cwd, reviewDir(sid)).find((n) => /^[a-f0-9]{64}\.json$/.test(n))
+  if (!file) return
+  const ref = file.slice(0, -5),
+    path = reviewDir(sid) + '/' + file
+  const receipt = stopReceipt(cwd, sid, ref)
+  requireFlow(receipt && read(cwd, path) === hash([realpathSync(cwd), receipt]), 'INVALID_STATE 旧停写凭据异常')
+  const event = receipt.event
+  return {
+    ref,
+    level: event.level ?? 'development',
+    requireDesign: event.requireDesign ?? event.level === 'design',
+    draftFrozen: !!event.draftFrozen,
+    digest: hash([receipt, read(cwd, bindingFile(sid)), constraints(cwd, sid)?.digest, sessionPending(cwd, sid)]),
+  }
+}
+export function reviewLegacyStop(cwd: string, sid: string, digest: string, retain: boolean) {
+  return projectLock(cwd, () =>
+    constraintLock(cwd, sid, () => {
+      const v = legacyReview(cwd, sid)
+      requireFlow(v && v.digest === digest && !sessionPending(cwd, sid), 'STALE_REQUEST 请重新核对')
+      if (retain)
+        requireFlow(retainConstraint(cwd, sid, v.ref, v.level, v.requireDesign, v.draftFrozen), 'RECOVERY_REQUIRED')
+      put(
+        cwd,
+        reviewed(sid, v.ref),
+        json({ digest, ref: v.ref, retain, source: 'local_interactive', at: new Date().toISOString() }),
+      )
+      rmSync(join(cwd, reviewDir(sid), v.ref + '.json'), { force: true })
+      return { ref: v.ref, retained: retain, nextAction: '已核对旧记录，没有恢复、批准或开工。' }
+    }),
+  )
+}
+function priorStop(cwd: string, sid: string, ref: string): { reason: string; outcome: Receipt['outcome'] } | undefined {
+  const outcome = constraintOutcome(cwd, sid, ref)
+  const item = stopReceipt(cwd, sid, ref)
+  if (outcome) {
+    requireFlow(!item?.disposition || item.disposition === 'retained', 'INVALID_STATE 停写去向冲突')
+    return { reason: outcome, outcome: 'applied' }
+  }
+  if (!item) return
+  if (item.disposition === 'retained') {
+    requireFlow(
+      constraints(cwd, sid)?.events.some((e) => e.ref === ref) || constraintOutcome(cwd, sid, ref),
+      'INVALID_STATE 转存记录缺失',
+    )
+    return { reason: 'SESSION_CONSTRAINT_RETAINED', outcome: 'queued' }
+  }
+  if (item.disposition === 'unmatched') return { reason: 'STOP_UNMATCHED', outcome: 'rejected' }
+  if (item.disposition === 'paused' || item.target !== '*') return { reason: 'STOP_RECONCILED', outcome: 'applied' }
+  for (const w of legacyTasks(cwd))
+    if (w.log.some((e) => e.actionId === ref)) return { reason: 'STOP_RECONCILED', outcome: 'applied' }
+  if (item.event.targetDigest) return { reason: 'STOP_UNMATCHED', outcome: 'rejected' }
+  return constraintLock(cwd, sid, () => {
+    const raw = read(cwd, reviewed(sid, ref))
+    if (raw !== undefined) {
+      const r = JSON.parse(raw)
+      requireFlow(
+        r.ref === ref && r.source === 'local_interactive' && typeof r.retain === 'boolean',
+        'INVALID_STATE 旧核对异常',
+      )
+      return { reason: 'STOP_REVIEWED', outcome: r.retain ? 'queued' : 'rejected' }
+    }
+    put(cwd, reviewDir(sid) + '/' + ref + '.json', hash([realpathSync(cwd), item]))
+    return {
+      reason: '旧核对未证实目标，未转投。请在独立终端执行 task reconcile-stop --session ' + sid,
+      outcome: 'pending',
+    }
+  })
+}
 function recovered(cwd: string, sid: string, id: string, fingerprint: string): Receipt | undefined {
   const ref = hash([id, 'stop', fingerprint])
-  if (releasedConstraint(cwd, sid, ref))
-    return { ref, fingerprint, action: 'pause', outcome: 'applied', reason: 'SESSION_CONSTRAINT_RELEASED' }
+  const prior = priorStop(cwd, sid, ref)
+  if (prior) return { ref, fingerprint, action: 'pause', ...prior }
   const text = read(cwd, recoveryPath(id, fingerprint))
   if (text === undefined) return
   const r: Receipt = JSON.parse(text)
@@ -204,6 +318,9 @@ export function recoverStop(
       const existing = recovered(cwd, sid, id, fingerprint)
       if (existing) return { ...existing, replayed: true }
     } catch {
+      // 不得绕过有冲突的独立核对决定。单独的故障回执损坏仍可核对日志。
+      const prior = priorStop(cwd, sid, alternate)
+      if (prior) return { ...prior, replayed: true }
       // 备用回执也可能损坏。保留原件，继续从普通回执和任务日志核对。
       damaged = true
     }

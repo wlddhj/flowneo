@@ -11,6 +11,8 @@ description: FlowNeo 阶段三开发执行。按已批准快照或合法配置�
 
 停写登记异常时立即停手，核对实际限制。根据 resumeOptions 一次处理一个原因，恢复后重查 runId 和 canImplement。撤回或取消登记失败只临时停写。
 
+doctor 返回 partial 时先保留原件，按 issues 和 recovery 核实工作区。待核对事件不能因为 paused 为空而视为解除。任务创建中断请先核对 creationRecovery。
+
 ## 开工检查
 
 1. 按 Router 运行 task status SLUG --session ID。必须为 implementing 且 canImplement=true，核对 taskId、session、runId、scope、answers、policy。禁止代用户开工。

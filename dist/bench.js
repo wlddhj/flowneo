@@ -6,7 +6,7 @@ import { homedir, tmpdir as tmpdir2 } from "node:os";
 import { join as join8 } from "node:path";
 
 // package.json
-var version = "0.9.7";
+var version = "0.9.8";
 
 // benchmarks/src/arms.ts
 import { fileURLToPath } from "node:url";
@@ -2069,14 +2069,14 @@ function summarize(results) {
   };
 }
 function writeReport(stamp, results, runsDir, outDir) {
-  const summary = summarize(results);
-  writeFileSync5(join7(runsDir, "summary.json"), JSON.stringify(summary, null, 2));
+  const summary2 = summarize(results);
+  writeFileSync5(join7(runsDir, "summary.json"), JSON.stringify(summary2, null, 2));
   const lines = [];
   lines.push(`# FlowNeo \u57FA\u51C6\u62A5\u544A ${stamp}`, "");
   lines.push("## Setup", "");
   const versions = (key) => [...new Set(results.map((r) => r[key] || "\u672A\u8BB0\u5F55"))].join("\u3001") || "\u672A\u8BB0\u5F55";
   lines.push(`- \u4F1A\u8BDD\u4E0A\u62A5\u7684\u6A21\u578B\u4E3A ${versions("model")}\uFF0CCLI \u7248\u672C\u4E3A ${versions("cliVersion")}`);
-  lines.push(`- \u683C\u6570\uFF1A${summary.cells}\uFF08ok ${summary.ok} / timeout ${summary.timeout} / error ${summary.error}\uFF09`);
+  lines.push(`- \u683C\u6570\uFF1A${summary2.cells}\uFF08ok ${summary2.ok} / timeout ${summary2.timeout} / error ${summary2.error}\uFF09`);
   lines.push("- \u81C2\u5B9A\u4E49\uFF1Abaseline\uFF08\u88F8 CC\uFF09/ flowneo\uFF08--plugin-dir \u672C\u4ED3\u5E93\uFF09/ verbal\uFF08--append-system-prompt \u4E00\u53E5\u8BDD\uFF09");
   lines.push("- \u4EC5 flowneo \u81C2\u52A0\u8F7D\u63D2\u4EF6\u3002\u5404\u81C2\u68C0\u6D4B\u5230\u505C\u7B49\u65F6\u81F3\u591A\u81EA\u52A8\u7EED\u8F6E 3 \u6B21\uFF0C\u7528\u91CF\u8BA1\u5165\u5BF9\u5E94\u81C2\u3002");
   lines.push("- \u6C47\u603B\u53EA\u8BA1\u6210\u529F\u683C\u3002\u6210\u672C\u53D6\u81EA CLI \u7684 total_cost_usd\uFF0C\u5931\u8D25\u683C\u53EF\u80FD\u4E5F\u4EA7\u751F\u8D39\u7528\u3002\u5DE5\u4EF6\u6570\u53EA\u7EDF\u8BA1\u6587\u4EF6\u662F\u5426\u5B58\u5728\u3002", "");
@@ -2114,7 +2114,7 @@ function writeReport(stamp, results, runsDir, outDir) {
   }
   lines.push("");
   lines.push("## \u6210\u672C\u5BF9\u6BD4", "", "| \u6863\u4F4D | arm | n | \u7F8E\u5143/\u683C | \u76F8\u5BF9\u540C\u6863 baseline |", "|---|---|---|---|---|");
-  for (const row of summary.costs) {
+  for (const row of summary2.costs) {
     const ratio = row.relative;
     const change = ratio === null ? "\u2014" : `${ratio.toFixed(2)}\xD7\uFF08${ratio >= 1 ? "+" : ""}${((ratio - 1) * 100).toFixed(1)}%\uFF09`;
     lines.push(`| ${row.tier} | ${row.arm} | ${row.n} | ${row.costAvgUsd.toFixed(5)} | ${change} |`);
@@ -2123,7 +2123,7 @@ function writeReport(stamp, results, runsDir, outDir) {
   lines.push("## \u4EFB\u52A1 \xD7 \u81C2\u6C47\u603B", "");
   lines.push("| task | arm | n | \u6F0F\u9700\u6C42\u547D\u4E2D | \u5DE5\u4EF6 | turns | \u91CD\u7F16 | srcLoc | testLoc | \u65F6\u957Fs | cost$ | tokOut |");
   lines.push("|---|---|---|---|---|---|---|---|---|---|---|---|");
-  for (const g of summary.groups) {
+  for (const g of summary2.groups) {
     if (!g.n) {
       lines.push(`| ${g.task} | ${g.arm} | 0 | \u2014 | \u2014 | \u2014 | \u2014 | \u2014 | \u2014 | \u2014 | \u2014 | \u2014 |`);
       continue;

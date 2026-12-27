@@ -2,6 +2,7 @@ import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { randomUUID } from 'node:crypto'
+import { creationPreview, recoverCreation } from '../lib/creation-recovery.ts'
 import { requiresConfig } from '../lib/action-guidance.ts'
 import { reviewView } from '../lib/review-view.ts'
 import { diagnose } from '../lib/diagnostics.ts'
@@ -14,7 +15,7 @@ import { migrate } from '../lib/migrate.ts'
 import { revision } from '../lib/design.ts'
 import { constraints, releaseConstraint } from '../lib/session-constraints.ts'
 import { reconcileStop, stopPreview } from '../lib/claims.ts'
-import { reserve } from '../lib/input-receipts.ts'
+import { reserve, legacyReview, reviewLegacyStop } from '../lib/input-receipts.ts'
 import { receiptDir, reconcileResult, resultPreview } from '../lib/observations.ts'
 import { bindingFile, create, hash, json, load, matches, pastTasks, read, taskLock } from '../lib/workflow-store.ts'
 import { actions, requireFlow, type Action, type Workflow } from '../lib/workflow.ts'
@@ -154,6 +155,27 @@ export async function runWorkflow(cwd: string, group: string, args: string[]) {
   const [verb, slug] = rest
   const session = flags.get('--session') ?? null
   const key = group + ' ' + verb
+  if (key === 'task recover-create') {
+    requireFlow(
+      rest.length === 2 && session && flags.size === 1,
+      'INVALID_ARGUMENT task recover-create SLUG --session SID',
+    )
+    assertSessionId(session)
+    requireFlow(process.stdin.isTTY && process.stderr.isTTY, 'INTERACTIVE_REQUIRED 请由用户在独立终端核对')
+    const preview = creationPreview(cwd, session)
+    requireFlow(preview && preview.slug === slug, 'RECOVERY_REQUIRED 没有匹配的未完成创建，请核对原任务状态')
+    process.stderr.write(json({ cwd, ...preview }))
+    requireFlow(preview.recoverable, 'RECOVERY_REQUIRED 请核对原创建和绑定')
+    const token = preview.digest.slice(0, 10).toUpperCase()
+    const rl = createInterface({ input: process.stdin, output: process.stderr })
+    try {
+      const reply = await rl.question('仅补齐原创建，未批准、恢复或开工。请输入 完成创建 ' + token + '\n')
+      requireFlow(reply === '完成创建 ' + token, 'CANCELLED')
+      return recoverCreation(cwd, session, slug, preview.digest)
+    } finally {
+      rl.close()
+    }
+  }
   if (key === 'task reconcile-stop' || key === 'task reconcile-result') {
     const stop = key === 'task reconcile-stop'
     const id = flags.get(stop ? '--session' : '--record')
@@ -162,12 +184,34 @@ export async function runWorkflow(cwd: string, group: string, args: string[]) {
     requireFlow(process.stdin.isTTY && process.stderr.isTTY, 'INTERACTIVE_REQUIRED 请由用户在独立终端核对')
     const waiting = stop ? constraints(cwd, id) : undefined
     const view = stop ? (stopPreview(cwd, id) ?? waiting) : resultPreview(cwd, id)
+    if (stop && !view) {
+      const old = legacyReview(cwd, id)
+      requireFlow(old, 'INVALID_ARGUMENT 没有待核对的停写')
+      const token = old.digest.slice(0, 10).toUpperCase()
+      const rl = createInterface({ input: process.stdin, output: process.stderr })
+      try {
+        process.stderr.write(json({ cwd, ...old }))
+        const reply = await rl.question(
+          '旧核对未证实目标。保留到本会话请输入 保留限制 ' +
+            token +
+            '，确认不再需要该项请输入 确认未命中 ' +
+            token +
+            '。退出不变更。\n',
+        )
+        requireFlow(reply === '保留限制 ' + token || reply === '确认未命中 ' + token, 'CANCELLED')
+        return reviewLegacyStop(cwd, id, old.digest, reply === '保留限制 ' + token)
+      } finally {
+        rl.close()
+      }
+    }
     requireFlow(view, 'INVALID_ARGUMENT 没有待核对的停写')
     const token = view.digest.slice(0, 10).toUpperCase()
     const rl = createInterface({ input: process.stdin, output: process.stderr })
     try {
       process.stderr.write(json({ cwd, ...view }))
       if (waiting && view === waiting) {
+        const recovery = creationPreview(cwd, id, waiting)
+        if (recovery) throw Error('RECOVERY_REQUIRED ' + recovery.nextAction)
         const reply = await rl.question(
           '尚未关联任务的限制。保留请退出。仅解除一项请输入 解除 ' +
             token +
@@ -180,6 +224,14 @@ export async function runWorkflow(cwd: string, group: string, args: string[]) {
         return releaseConstraint(cwd, id, waiting.digest, event.ref)
       }
       if (stop) {
+        if ('dispositions' in view) {
+          if (view.dispositions.some((d) => d.disposition === 'unresolved'))
+            throw Error('RECOVERY_REQUIRED 请先核实异常候选，所有限制已保留')
+          if (view.dispositions.some((d) => d.disposition === 'retain'))
+            process.stderr.write('无目标的无号停写将保留为会话限制，不会解除。\n')
+          if (view.dispositions.some((d) => d.disposition === 'unmatched'))
+            process.stderr.write('未命中原编号的操作不会转投。\n')
+        }
         if (waiting) process.stderr.write('另有未关联限制。完成归属核对后请再次查询。\n')
         const reply = await rl.question(
           '核实停写目标。输入 暂停 ' +

@@ -1,3 +1,4 @@
+import { constraintLock, constraints, retainConstraint } from './session-constraints.ts'
 import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { overlaps, drift, tree } from './design.ts'
@@ -6,6 +7,7 @@ import { done, record, requireFlow, type Workflow } from './workflow.ts'
 import {
   bindingFile,
   hash,
+  inputLock,
   json,
   load,
   matches,
@@ -18,6 +20,8 @@ import {
   taskLock,
 } from './workflow-store.ts'
 
+// 仅串行化停写入队和交付主状态发布，不持锁扫描产品树。
+export const closingLock = <T>(cwd: string, w: Workflow, fn: () => T) => inputLock(cwd, 'closing:' + w.taskId, fn)
 const stopDir = (w: Workflow) => '.flow-neo/runtime/stops/' + w.taskId
 
 // 输入先落一个只能收紧权限的事件。暂停提交和记录清理允许在下一次获取任务锁时完成。
@@ -30,10 +34,19 @@ export function queueStop(
   requireDesign = level === 'design',
   draftFrozen = false,
 ) {
-  requireFlow(matches(cwd, w, sid), 'BINDING_CONFLICT')
-  if (done(w) || w.log.some((e) => e.actionId === ref)) return false
-  saveStop(cwd, w, ref, level, requireDesign, draftFrozen)
-  return true
+  return closingLock(cwd, w, () => {
+    const current = load(cwd, w.slug)
+    requireFlow(
+      current.taskId === w.taskId &&
+        current.bindingEpoch === w.bindingEpoch &&
+        matches(cwd, current, sid) &&
+        !done(current),
+      'BINDING_CONFLICT',
+    )
+    if (current.log.some((e) => e.actionId === ref)) return false
+    saveStop(cwd, current, ref, level, requireDesign, draftFrozen)
+    return true
+  })
 }
 function saveStop(
   cwd: string,
@@ -55,6 +68,7 @@ function saveStop(
   put(cwd, stopDir(w) + '/' + hash(ref) + '.json', json(event))
 }
 
+export const stopReceiptPath = (ref: string) => '.flow-neo/runtime/stop-receipts/' + ref + '.json'
 const pendingDir = '.flow-neo/runtime/session-stops'
 interface StopEntry extends StopEvent {
   project: string
@@ -211,46 +225,121 @@ export function stopPreview(cwd: string, sid: string) {
     invalid: entries.invalid,
     missing: [...ids],
     binding: read(cwd, bindingFile(sid)),
+    waiting: constraints(cwd, sid)?.digest,
+    dispositions: pending.map((e) => {
+      const slugs = targets.filter((t) => t.refs.includes(e.ref)).map((t) => t.slug)
+      const unresolved = entries.invalid.length > 0 || e.candidates.some((c) => ids.has(c.taskId))
+      return {
+        ref: e.ref,
+        targets: slugs,
+        disposition: unresolved ? 'unresolved' : slugs.length ? 'pause' : e.targetDigest ? 'unmatched' : 'retain',
+      }
+    }),
   }
   return { ...data, digest: hash(data) }
 }
 
 // 只把临时限制转为正式暂停。全部目标登记完毕前不解除任何共享限制。
 export function reconcileStop(cwd: string, sid: string, digest: string, target: string) {
-  return projectLock(cwd, () => {
-    const view = stopPreview(cwd, sid)
-    requireFlow(view && digest === view.digest, 'STALE_REQUEST 停写候选变化')
-    requireFlow(!view.missing.length && !view.invalid.length, 'RECOVERY_REQUIRED 请先核实异常候选')
-    const selected = view.targets.filter((t) => target === '*' || t.slug === target)
-    requireFlow(selected.length || target === '*', 'INVALID_ARGUMENT 未找到候选')
-    requireFlow(
-      view.pending.every(
-        (e) =>
-          !e.targetDigest ||
-          !view.targets.some((t) => t.refs.includes(e.ref)) ||
-          selected.some((t) => t.refs.includes(e.ref)),
-      ),
-      'INVALID_ARGUMENT 需核对带号暂停的目标',
-    )
-    for (const t of selected)
-      taskLock(cwd, t.slug, () => {
-        const w = load(cwd, t.slug)
-        requireFlow(w.ownerSession === sid && w.taskId === t.taskId && w.seq === t.seq, 'STALE_REQUEST')
-        for (const event of view.pending)
-          if (t.refs.includes(event.ref))
-            saveStop(cwd, w, event.ref, event.level, event.requireDesign, event.draftFrozen)
-      })
-    requireFlow(stopPreview(cwd, sid)?.digest === digest, 'STALE_REQUEST 请重新核对')
-    for (const event of view.pending) {
-      put(
-        cwd,
-        '.flow-neo/runtime/stop-receipts/' + event.ref + '.json',
-        json({ event, target, digest, source: 'local_interactive', at: new Date().toISOString() }),
+  return projectLock(cwd, () =>
+    constraintLock(cwd, sid, () => {
+      const view = stopPreview(cwd, sid)
+      requireFlow(view && digest === view.digest, 'STALE_REQUEST 停写候选变化')
+      const unresolved = view.dispositions.filter((d) => d.disposition === 'unresolved').map((d) => d.ref)
+      requireFlow(!unresolved.length, 'RECOVERY_REQUIRED 请先核实异常候选，所有限制已保留')
+      const selected = view.targets.filter((t) => target === '*' || t.slug === target)
+      requireFlow(selected.length || target === '*', 'INVALID_ARGUMENT 未找到候选')
+      requireFlow(
+        view.pending.every(
+          (e) =>
+            !e.targetDigest ||
+            !view.targets.some((t) => t.refs.includes(e.ref)) ||
+            selected.some((t) => t.refs.includes(e.ref)),
+        ),
+        'INVALID_ARGUMENT 需核对带号暂停的目标',
       )
-      rmSync(join(cwd, pendingDir, event.ref + '.json'))
-    }
-    return { paused: selected.map((t) => t.slug), nextAction: '查询任务状态，核实暂停和绑定后再单独恢复' }
-  })
+      // 在暂停或转存任何事件前，先核对整批已落盘的去向，避免冲突造成部分副作用。
+      const decisions = view.pending.map((event) => {
+        const targets = selected
+          .filter((t) => t.refs.includes(event.ref))
+          .map(({ slug, taskId, epoch }) => ({ slug, taskId, epoch }))
+        const disposition = targets.length ? 'paused' : event.targetDigest ? 'unmatched' : 'retained'
+        const path = stopReceiptPath(event.ref)
+        const raw = read(cwd, path)
+        if (raw !== undefined) {
+          const prior = JSON.parse(raw)
+          requireFlow(
+            prior?.event &&
+              prior.source === 'local_interactive' &&
+              /^[a-f0-9]{64}$/.test(prior.digest) &&
+              Array.isArray(prior.targets) &&
+              hash(prior.event) === hash(event) &&
+              prior.disposition === disposition &&
+              hash(prior.targets) === hash(targets),
+            'RECOVERY_REQUIRED 核对结果冲突',
+          )
+        }
+        return { event, targets, disposition, path, recorded: raw !== undefined }
+      })
+      for (const t of selected)
+        taskLock(cwd, t.slug, () => {
+          const w = load(cwd, t.slug)
+          requireFlow(w.ownerSession === sid && w.taskId === t.taskId && w.seq === t.seq, 'STALE_REQUEST')
+          for (const event of view.pending)
+            if (t.refs.includes(event.ref))
+              saveStop(cwd, w, event.ref, event.level, event.requireDesign, event.draftFrozen)
+        })
+      requireFlow(stopPreview(cwd, sid)?.digest === digest, 'STALE_REQUEST 请重新核对')
+      const retained: string[] = [],
+        unmatched: string[] = []
+      for (const { event, targets, disposition, path, recorded } of decisions) {
+        // 先持久化去向，再清理旧队列。重试复用原事件，不能把空选择当解除。
+        if (disposition === 'retained') {
+          requireFlow(
+            retainConstraint(
+              cwd,
+              sid,
+              event.ref,
+              event.level ?? 'development',
+              event.requireDesign ?? event.level === 'design',
+              !!event.draftFrozen,
+            ),
+            'RECOVERY_REQUIRED 请核对原处理凭据',
+          )
+          retained.push(event.ref)
+        }
+        if (disposition === 'unmatched') unmatched.push(event.ref)
+        if (!recorded)
+          put(
+            cwd,
+            path,
+            json({
+              event,
+              target,
+              targets,
+              disposition,
+              digest,
+              source: 'local_interactive',
+              at: new Date().toISOString(),
+            }),
+          )
+        rmSync(join(cwd, pendingDir, event.ref + '.json'))
+      }
+      const remaining = constraints(cwd, sid)?.events.length ?? 0
+      return {
+        paused: selected.map((t) => t.slug),
+        retained,
+        unresolved,
+        unmatched,
+        remaining,
+        nextAction: retained.length
+          ? '已保留 ' + retained.length + ' 条会话限制，尚未解除。请核对 doctor --session ' + sid
+          : unmatched.length
+            ? '编号未命中，不会转投。请核对原任务及其余限制。'
+            : '查询任务状态，核实暂停和绑定后再单独恢复',
+      }
+    }),
+  )
 }
 function stops(cwd: string, w: Workflow) {
   return names(cwd, stopDir(w)).filter((f) => f.endsWith('.json'))

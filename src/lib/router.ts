@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { startupGuidance } from './action-guidance.ts'
+import { creating } from './creation-recovery.ts'
 import { constraints } from './session-constraints.ts'
 import { load, read, taskRoot, taskLock, matches } from './workflow-store.ts'
 import { inspect, refresh } from './engine.ts'
@@ -96,7 +97,7 @@ export function buildSessionContext(cwd: string, pluginRoot: string | undefined,
   const sessionBlock = (bound: string) =>
     `<FLOWNEO_SESSION>\nsession_id: ${sid}\nbound: ${bound}\ncli: ${cli}\n</FLOWNEO_SESSION>`
   try {
-    if (sessionId && (constraints(cwd, sessionId) || sessionPending(cwd, sessionId)))
+    if (sessionId && (creating(cwd, sessionId) || constraints(cwd, sessionId) || sessionPending(cwd, sessionId)))
       return head + '\n' + sessionBlock('pending') + '\n会话限制待核对，先运行 doctor --session ' + sessionId
     const slug = sessionId ? readBinding(cwd, sessionId) : null
     if (slug) {
@@ -112,10 +113,15 @@ export function buildSessionContext(cwd: string, pluginRoot: string | undefined,
 /** 按项目配置和会话进度构造提醒。讨论由 01 技能主持，Hook 不派发代理。 */
 export function buildTurnReminder(cwd: string, sessionId: string | null): string {
   const config = readConfig(cwd)
-  if (sessionId && constraints(cwd, sessionId))
-    return '【FlowNeo】未关联会话限制，请核对 doctor --session ' + sessionId + '，显式新建承接或在独立终端逐项核对。'
   if (sessionId && sessionPending(cwd, sessionId))
     return '【FlowNeo】会话停写待核实，用户请在独立终端执行 task reconcile-stop --session ' + sessionId
+  if (sessionId && creating(cwd, sessionId)) return '【FlowNeo】创建尚未完成。请先核对 doctor --session ' + sessionId
+  if (sessionId && constraints(cwd, sessionId))
+    return (
+      '【FlowNeo】未关联会话限制，请核对 doctor --session ' +
+      sessionId +
+      '。若有待归档任务请先单独处理，随后显式新建承接或在独立终端逐项核对。'
+    )
   const slug = sessionId ? readBinding(cwd, sessionId) : null
   if (slug && (read(cwd, taskRoot(slug) + '/workflow.json') !== undefined || managedTraces(cwd, taskRoot(slug)))) {
     return taskLock(cwd, slug, () => {

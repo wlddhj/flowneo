@@ -4,7 +4,8 @@ import { join, resolve } from 'node:path'
 import { digest, readProjectFile, replaceFile } from './install-files.ts'
 import { assertSessionId, managedTraces, makeSlug, readBinding, safeName } from './tasks.ts'
 import { initial, nextSteps, openQuestions, record, requireFlow, stageOf, stages, type Workflow } from './workflow.ts'
-import { constraints, constraintLock, completeInheritance, requireUnclaimed } from './session-constraints.ts'
+import { creating, creationPreview, finishCreation, publishCreation } from './creation-recovery.ts'
+import { constraints, constraintLock, requireUnclaimed } from './session-constraints.ts'
 import { updatePause } from './recovery-options.ts'
 import { sessionPending, stopping, mergeStop } from './claims.ts'
 import { requireSettled } from './observations.ts'
@@ -115,6 +116,9 @@ export function load(cwd: string, slug: string, root = taskRoot(slug)): Workflow
   const raw = read(cwd, root + '/workflow.json')
   if (raw === undefined)
     throw Error((managedTraces(cwd, root) ? 'INVALID_STATE 主状态丢失 ' : 'MIGRATION_REQUIRED ') + slug)
+  return parseWorkflow(cwd, slug, raw)
+}
+export function parseWorkflow(cwd: string, slug: string, raw: string): Workflow {
   let w: Workflow
   try {
     w = JSON.parse(raw)
@@ -342,18 +346,23 @@ export function create(
       if (other.log[0].actionId === actionId) {
         requireFlow(other.log[0].fingerprint === op.fingerprint, 'ACTION_CONFLICT')
         if (sid && other.ownerSession === sid && other.bindingEpoch === 1) {
-          const creating = other.log
-            .slice(1)
-            .every((e) => e.fingerprint === 'stop' || e.fingerprint === 'require-design')
-          if (creating) {
-            if (read(cwd, taskRoot(slug) + '/status.md') === undefined)
-              put(cwd, taskRoot(slug) + '/status.md', summary(other))
-            if (!readBinding(cwd, sid) && canSwitch(cwd, sid, slug)) bindIndex(cwd, other)
-          }
-          completeInheritance(cwd, other, constraints(cwd, sid))
+          constraintLock(cwd, sid, () => {
+            const preview = creationPreview(cwd, sid)
+            if (preview?.taskId === other.taskId) finishCreation(cwd, sid, slug, preview.digest)
+          })
         }
         return { ...other, replay: { firstSeq: 1, lastSeq: 1 } }
       }
+    }
+    if (sid && creating(cwd, sid)) {
+      const replay = constraintLock(cwd, sid, () => {
+        const preview = creationPreview(cwd, sid)
+        if (!preview || preview.workflowSaved || preview.creationId !== actionId) return
+        requireFlow(preview.creationFingerprint === op.fingerprint, 'ACTION_CONFLICT')
+        finishCreation(cwd, sid, preview.slug, preview.digest)
+        return load(cwd, preview.slug)
+      })
+      if (replay) return { ...replay, replay: { firstSeq: 1, lastSeq: 1 } }
     }
     for (const old of pastTasks(cwd)) {
       if (old.log[0].actionId !== actionId) continue
@@ -363,6 +372,7 @@ export function create(
     // 仅串行化最终发布和会话限制登记。事件在创建前入账，或在绑定可见后重新核对候选。
     const publish = () => {
       requireFlow(!sessionPending(cwd, sid), 'STOP_PENDING 核对会话停写')
+      requireFlow(!sid || !creating(cwd, sid), 'RECOVERY_REQUIRED 请先执行 doctor --session ' + sid + ' 核对原创建')
       requireFlow(!sid || canSwitch(cwd, sid), 'BINDING_CONFLICT 请先暂停或交接当前任务')
       const moving = names(cwd, '.flow-neo/runtime')
         .filter((f) => /^archive-.+\.json$/.test(f))
@@ -399,9 +409,7 @@ export function create(
       read(cwd, taskRoot(slug) + '/workflow.json')
       mkdirSync(join(cwd, '.flow-neo/tasks'), { recursive: true })
       mkdirSync(join(cwd, taskRoot(slug)))
-      save(cwd, w)
-      bindIndex(cwd, w)
-      completeInheritance(cwd, w, view)
+      publishCreation(cwd, w, view, () => save(cwd, w))
       return w
     }
     return sid ? constraintLock(cwd, sid, publish) : publish()

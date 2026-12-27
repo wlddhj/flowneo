@@ -20,32 +20,32 @@ function readProjectFile(cwd, rel) {
   if (parts.some((part) => !part || part === "." || part === ".." || /[\\:]/.test(part))) {
     throw new Error(`\u65E0\u6548\u5B89\u88C5\u8DEF\u5F84 ${rel}`);
   }
-  let path = cwd;
+  let path2 = cwd;
   for (const [i, part] of parts.entries()) {
-    path = join(path, part);
-    const stat = lstatSync(path, { throwIfNoEntry: false });
+    path2 = join(path2, part);
+    const stat = lstatSync(path2, { throwIfNoEntry: false });
     if (!stat) return void 0;
     if (i === parts.length - 1 ? !stat.isFile() : !stat.isDirectory()) {
-      throw new Error(`\u5B89\u88C5\u8DEF\u5F84\u5B58\u5728\u94FE\u63A5\u6216\u7C7B\u578B\u51B2\u7A81 ${path}`);
+      throw new Error(`\u5B89\u88C5\u8DEF\u5F84\u5B58\u5728\u94FE\u63A5\u6216\u7C7B\u578B\u51B2\u7A81 ${path2}`);
     }
   }
   try {
-    return readFileSync(path);
+    return readFileSync(path2);
   } catch (error) {
     if (error.code === "ENOENT") return void 0;
     throw error;
   }
 }
-function replaceFile(path, data, mode) {
+function replaceFile(path2, data, mode) {
   if (!data) {
-    rmSync(path);
+    rmSync(path2);
     return;
   }
-  mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.${randomUUID()}.tmp`;
+  mkdirSync(dirname(path2), { recursive: true });
+  const tmp = `${path2}.${randomUUID()}.tmp`;
   try {
     writeFileSync(tmp, data, { flag: "wx", mode });
-    renameSync(tmp, path);
+    renameSync(tmp, path2);
   } finally {
     rmSync(tmp, { force: true });
   }
@@ -138,10 +138,6 @@ import { join as join4, resolve } from "node:path";
 import { existsSync, mkdirSync as mkdirSync2, readdirSync, rmSync as rmSync3, lstatSync as lstatSync2, utimesSync, writeFileSync as writeFileSync2 } from "node:fs";
 import { join as join3 } from "node:path";
 
-// src/lib/claims.ts
-import { rmSync as rmSync2 } from "node:fs";
-import { join as join2 } from "node:path";
-
 // src/lib/workflow.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
 var stages = {
@@ -215,6 +211,8 @@ var nextSteps = {
 };
 
 // src/lib/claims.ts
+import { rmSync as rmSync2 } from "node:fs";
+import { join as join2 } from "node:path";
 var stopDir = (w) => ".flow-neo/runtime/stops/" + w.taskId;
 var pendingDir = ".flow-neo/runtime/session-stops";
 function sessionEntries(cwd) {
@@ -254,15 +252,15 @@ function stops(cwd, w) {
 }
 function taskStops(cwd, w, files2 = stops(cwd, w)) {
   return files2.map((file) => {
-    const path = stopDir(w) + "/" + file;
-    const raw = read(cwd, path);
+    const path2 = stopDir(w) + "/" + file;
+    const raw = read(cwd, path2);
     if (!raw) throw Error("INVALID_STATE \u505C\u5199\u8BB0\u5F55");
     const item2 = JSON.parse(raw);
     requireFlow(
       item2.taskId === w.taskId && item2.projectId === w.projectId && item2.epoch <= w.bindingEpoch && typeof item2.ref === "string" && file === hash(item2.ref) + ".json" && validStop(item2),
       "INVALID_STATE \u505C\u5199\u8BB0\u5F55"
     );
-    return { path, item: item2 };
+    return { path: path2, item: item2 };
   });
 }
 function validStop(e) {
@@ -280,7 +278,7 @@ function drainStops(cwd, w, apply) {
     apply(item2);
   }
   return () => {
-    for (const { path } of entries) rmSync2(join2(cwd, path), { force: true });
+    for (const { path: path2 } of entries) rmSync2(join2(cwd, path2), { force: true });
   };
 }
 function mergeStop(w, item2) {
@@ -313,9 +311,9 @@ function managedTraces(cwd, root) {
 }
 function touchBinding(cwd, w, sid) {
   if (!sid || !matches(cwd, w, sid)) return;
-  const path = join3(cwd, bindingFile(sid));
-  const stat = lstatSync2(path, { throwIfNoEntry: false });
-  if (stat?.isFile() && Date.now() - stat.mtimeMs >= 6e4) utimesSync(path, /* @__PURE__ */ new Date(), /* @__PURE__ */ new Date());
+  const path2 = join3(cwd, bindingFile(sid));
+  const stat = lstatSync2(path2, { throwIfNoEntry: false });
+  if (stat?.isFile() && Date.now() - stat.mtimeMs >= 6e4) utimesSync(path2, /* @__PURE__ */ new Date(), /* @__PURE__ */ new Date());
 }
 function parseSessionId(input2) {
   try {
@@ -325,6 +323,14 @@ function parseSessionId(input2) {
   } catch {
     return null;
   }
+}
+
+// src/lib/creation-recovery.ts
+var path = (sid) => ".flow-neo/runtime/creating/" + hash(sid) + ".json";
+function awaitingCreation(cwd, w) {
+  if (!w.ownerSession || w.state !== "exploring") return false;
+  const raw = read(cwd, path(w.ownerSession));
+  return raw !== void 0 && JSON.parse(raw)?.taskId === w.taskId;
 }
 
 // src/lib/recovery-options.ts
@@ -446,21 +452,21 @@ function readConfig(cwd) {
 var taskRoot = (slug) => ".flow-neo/tasks/" + safeName(slug);
 var json = (x) => JSON.stringify(x, null, 2) + "\n";
 var hash = (x) => digest(JSON.stringify(x));
-function put(cwd, path, data) {
-  readProjectFile(cwd, path);
-  replaceFile(join4(cwd, path), Buffer.from(data), 384);
+function put(cwd, path2, data) {
+  readProjectFile(cwd, path2);
+  replaceFile(join4(cwd, path2), Buffer.from(data), 384);
 }
-function read(cwd, path) {
-  return readProjectFile(cwd, path)?.toString("utf8");
+function read(cwd, path2) {
+  return readProjectFile(cwd, path2)?.toString("utf8");
 }
 function names(cwd, relative2) {
   read(cwd, relative2 + "/.flowneo-check");
-  const path = join4(cwd, relative2);
-  return existsSync2(path) ? readdirSync2(path).sort() : [];
+  const path2 = join4(cwd, relative2);
+  return existsSync2(path2) ? readdirSync2(path2).sort() : [];
 }
 function lock(cwd, name, run) {
   const rel = ".flow-neo/runtime/" + name + ".lock";
-  const path = join4(cwd, rel);
+  const path2 = join4(cwd, rel);
   const body = json({ pid: process.pid, id: randomUUID4() });
   const start = Date.now();
   for (; ; ) {
@@ -473,7 +479,7 @@ function lock(cwd, name, run) {
       } catch (error) {
         if (error.code === "ESRCH" && read(cwd, rel) === old) {
           try {
-            renameSync2(path, path + "." + randomUUID4() + ".stale");
+            renameSync2(path2, path2 + "." + randomUUID4() + ".stale");
           } catch (e) {
             if (e.code !== "ENOENT") throw e;
           }
@@ -485,7 +491,7 @@ function lock(cwd, name, run) {
     }
     mkdirSync3(join4(cwd, ".flow-neo/runtime"), { recursive: true });
     try {
-      writeFileSync3(path, body, { flag: "wx", mode: 384 });
+      writeFileSync3(path2, body, { flag: "wx", mode: 384 });
       break;
     } catch (e) {
       if (e.code !== "EEXIST") throw e;
@@ -494,7 +500,7 @@ function lock(cwd, name, run) {
   try {
     return run();
   } finally {
-    if (read(cwd, rel) === body) rmSync4(path);
+    if (read(cwd, rel) === body) rmSync4(path2);
   }
 }
 var projectLock = (cwd, run) => lock(cwd, "project", run);
@@ -535,6 +541,9 @@ function load(cwd, slug, root = taskRoot(slug)) {
   const raw = read(cwd, root + "/workflow.json");
   if (raw === void 0)
     throw Error((managedTraces(cwd, root) ? "INVALID_STATE \u4E3B\u72B6\u6001\u4E22\u5931 " : "MIGRATION_REQUIRED ") + slug);
+  return parseWorkflow(cwd, slug, raw);
+}
+function parseWorkflow(cwd, slug, raw) {
   let w;
   try {
     w = JSON.parse(raw);
@@ -615,15 +624,15 @@ function projectPath(cwd, raw, allowTask = false) {
     rel && !isAbsolute(rel) && !/^(?:\.\.|\.git)(?:\/|$)/i.test(rel) && !/[\\:*?"<>|]/.test(rel) && (allowTask || !/^\.flow-neo(?:\/|$)/i.test(rel)),
     "OUT_OF_SCOPE " + raw
   );
-  let path = cwd;
+  let path2 = cwd;
   for (const item2 of rel.split("/")) {
-    path = join5(path, item2);
-    const st = lstatSync3(path, { throwIfNoEntry: false });
+    path2 = join5(path2, item2);
+    const st = lstatSync3(path2, { throwIfNoEntry: false });
     requireFlow(!st || st.isDirectory() || st.isFile() && st.nlink === 1, "OUT_OF_SCOPE \u94FE\u63A5\u6216\u7279\u6B8A\u8DEF\u5F84 " + rel);
   }
   return rel;
 }
-var contains = (scope, path) => scope.some((s) => s.endsWith("/") ? path.startsWith(s) : path === s);
+var contains = (scope, path2) => scope.some((s) => s.endsWith("/") ? path2.startsWith(s) : path2 === s);
 var overlaps = (a, b) => {
   const fold = (s) => s.normalize().toLowerCase();
   return a.some((x) => b.some((y) => contains([fold(x)], fold(y)) || contains([fold(y)], fold(x))));
@@ -732,8 +741,8 @@ var unmatchedPath = (sid, id) => ".flow-neo/runtime/unassigned/" + hash([sid, id
 var alreadyUnassigned = (cwd, sid, id) => read(cwd, unmatchedPath(sid, id)) !== void 0;
 var directory = (w) => taskRoot(w.slug) + "/observations/";
 var exceptions = (taskId) => ".flow-neo/runtime/exceptions/" + hash(taskId);
-var item = (cwd, path) => {
-  const raw = read(cwd, path);
+var item = (cwd, path2) => {
+  const raw = read(cwd, path2);
   return raw === void 0 ? void 0 : JSON.parse(raw);
 };
 function observation(w, sid, input2, op, id, event) {
@@ -835,7 +844,7 @@ function classifyResult(cwd, input2, op, pre) {
   }
   if (patchList) {
     if (originalOutcome === "failure" || hash([...reported].sort()) !== hash([...op.paths].sort())) conflictPath = true;
-  } else if (reported.some((path) => !op.paths.includes(path))) conflictPath = true;
+  } else if (reported.some((path2) => !op.paths.includes(path2))) conflictPath = true;
   if (res && typeof res === "object" && op.kind === "write") {
     const detail = res;
     const positive = detail.success === true || detail.is_error === false || detail.exit_code === 0;
@@ -854,9 +863,9 @@ function classifyResult(cwd, input2, op, pre) {
 }
 function anomaly(cwd, taskId, id, o, reason) {
   const body = { ...o, event: "unknown", reason };
-  const path = exceptions(taskId) + "/" + id + "-" + o.result + ".json";
-  if (read(cwd, path) !== void 0) return false;
-  put(cwd, path, json(body));
+  const path2 = exceptions(taskId) + "/" + id + "-" + o.result + ".json";
+  if (read(cwd, path2) !== void 0) return false;
+  put(cwd, path2, json(body));
   return true;
 }
 function resultPaths(cwd, input2, op) {
@@ -864,7 +873,7 @@ function resultPaths(cwd, input2, op) {
 }
 function unassigned(cwd, sid, input2, op) {
   const id = hash(input2.tool_use_id || randomUUID5());
-  const path = unmatchedPath(sid, id);
+  const path2 = unmatchedPath(sid, id);
   const { result, reported } = classifyResult(cwd, input2, op);
   const value = {
     tool: input2.tool_name,
@@ -872,18 +881,18 @@ function unassigned(cwd, sid, input2, op) {
     at: (/* @__PURE__ */ new Date()).toISOString(),
     result
   };
-  appendResult(cwd, path, id, value);
+  appendResult(cwd, path2, id, value);
 }
-function appendResult(cwd, path, id, value) {
+function appendResult(cwd, path2, id, value) {
   const result = value.result;
-  const existing = read(cwd, path);
-  if (existing === void 0) put(cwd, path, json({ id, ...value, event: "unknown" }));
+  const existing = read(cwd, path2);
+  if (existing === void 0) put(cwd, path2, json({ id, ...value, event: "unknown" }));
   else {
     const original = JSON.parse(existing);
     if (original.result === result || original.conflicts?.[result]) return;
     original.conflicts ??= {};
     original.conflicts[result] = value;
-    put(cwd, path, json(original));
+    put(cwd, path2, json(original));
   }
 }
 function sameCall(taskId, id, pre, post) {
@@ -1096,6 +1105,7 @@ function rememberRun(cwd, w) {
   }
 }
 function refresh(cwd, w) {
+  if (awaitingCreation(cwd, w)) return;
   if (rejected(cwd, w, code(w)) && !sessionStopIndex(cwd).has("invalid:" + w.slug)) refreshRejected(cwd, w);
   if (done(w)) return;
   const seq = w.seq;
@@ -1195,7 +1205,9 @@ function safeCommand(command) {
   );
   if (cli) {
     const rest = command.slice(cli.length).replace(/^task new (?:"[\p{L}\p{N} _./:-]+"|'[\p{L}\p{N} _./:-]+')(?= |$)/u, "task new NAME");
-    return /^(?:task|design|review|archive|doctor)(?: [\p{L}\p{N}_.:/-]+)*$/u.test(rest) && !rest.includes(" --verify-tool ") && !rest.includes(" --repair-summary") && !/^(?:task (?:start|cancel|resume|reconcile)|design (?:approve|answer|revoke)|archive (?:move|keep))\b/.test(rest);
+    return /^(?:task|design|review|archive|doctor)(?: [\p{L}\p{N}_.:/-]+)*$/u.test(rest) && !rest.includes(" --verify-tool ") && !rest.includes(" --repair-summary") && !/^(?:task (?:start|cancel|resume|reconcile|recover-create)|design (?:approve|answer|revoke)|archive (?:move|keep))\b/.test(
+      rest
+    );
   }
   return /^(?:pwd|ls|cat|head|tail|wc|grep|rg)(?: [\p{L}\p{N}_.:/-]+)*$/u.test(command) && !command.includes("--pre") && !command.includes("--hostname-bin");
 }
@@ -1238,10 +1250,10 @@ function callbackOperation(cwd, input2) {
   } catch {
     const args = input2.tool_input ?? {};
     const paths = /* @__PURE__ */ new Set();
-    const collect = (path) => {
-      if (typeof path === "string")
+    const collect = (path2) => {
+      if (typeof path2 === "string")
         try {
-          paths.add(projectPath(cwd, path, true));
+          paths.add(projectPath(cwd, path2, true));
         } catch {
         }
     };

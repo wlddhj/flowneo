@@ -1,7 +1,8 @@
+import { creationPreview } from './creation-recovery.ts'
 import { constraints } from './session-constraints.ts'
 import { stopPreview } from './claims.ts'
 import { resultHolds } from './observations.ts'
-import { inputCoverage, inputEvidence } from './input-receipts.ts'
+import { inputCoverage, inputEvidence, legacyReview } from './input-receipts.ts'
 import { validDecision } from './approval.ts'
 import { drift, revision } from './design.ts'
 import { randomUUID } from 'node:crypto'
@@ -217,10 +218,29 @@ export function diagnose(cwd: string, session: string | null, slug?: string, rep
   if (historyAlerts.length) issues.push('LATE_RESULT 历史任务收到新证据，请查阅 historyAlerts 并另行核对，不改动历史')
   const unresolved = resultHolds(cwd)
   const exceptions = unresolved.length
-  const sessionConstraints = constraints(cwd, session)
-  if (sessionConstraints)
-    issues.push('SESSION_CONSTRAINT 有未关联的会话限制，请核对后新建或执行 task reconcile-stop --session ' + session)
-  const sessionStop = session ? stopPreview(cwd, session) : undefined
+  const failed: string[] = []
+  function section<T>(code: string, fn: () => T) {
+    try {
+      return fn()
+    } catch {
+      failed.push(code)
+      issues.push(code + ' 记录不可核实，请保留原件并核对原工作区与会话')
+    }
+  }
+  const sessionConstraints = section('SESSION_CONSTRAINT_INVALID', () => constraints(cwd, session))
+  const creationRecovery =
+    session && !failed.length
+      ? section('CREATION_INVALID', () => creationPreview(cwd, session, sessionConstraints))
+      : undefined
+  const sessionStop = session ? section('SESSION_STOP_INVALID', () => stopPreview(cwd, session)) : undefined
+  if (creationRecovery) issues.push('RECOVERY_REQUIRED ' + creationRecovery.nextAction)
+  if (!failed.length && sessionConstraints && !creationRecovery && !sessionStop)
+    issues.push(
+      'SESSION_CONSTRAINT 有未关联的会话限制，待归档任务先单独处理，核对后新建或执行 task reconcile-stop --session ' +
+        session,
+    )
+  const legacyStop = session ? section('STOP_REVIEW_INVALID', () => legacyReview(cwd, session)) : undefined
+  if (legacyStop) issues.push('STOP_REVIEW_REQUIRED 核实旧记录，执行 task reconcile-stop --session ' + session)
   if (sessionStop) issues.push('STOP_PENDING 请在独立终端执行 task reconcile-stop --session ' + session)
   if (exceptions)
     issues.push(
@@ -237,11 +257,19 @@ export function diagnose(cwd: string, session: string | null, slug?: string, rep
     version,
     ...config,
     issues: [...new Set(issues)],
+    creationRecovery,
+    ...(failed.length
+      ? {
+          partial: true,
+          recovery: { writeBlocked: true, failed, nextAction: '请核对原工作区和会话限制，禁止删除记录' },
+        }
+      : {}),
     task,
     tasks,
     installations,
     historyAlerts,
     sessionStop,
+    legacyStop,
     sessionConstraints,
     unassigned: unresolved,
     inputCoverage: input,

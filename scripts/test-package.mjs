@@ -47,12 +47,12 @@ function oldWorkflows(dir, old, version) {
       assert.equal(read(file(base + state.legacy.backup + '/03-task-record.md')), 'legacy')
     }
   }
-  if (!['0.9.0', '0.9.1', '0.9.2', '0.9.3', '0.9.4', '0.9.5', '0.9.6'].includes(version)) return () => {}
+  if (!['0.9.0', '0.9.1', '0.9.2', '0.9.3', '0.9.4', '0.9.5', '0.9.6', '0.9.7'].includes(version)) return () => {}
   const sections = (titles) => titles.map((s) => '## ' + s + '\nA1 文件变更检查\n').join('\n')
   const data = (value) => '\n~~~flowneo\n' + JSON.stringify(value) + '\n~~~\n'
   const samples = []
   const tasks = ['running', 'sealed', 'paused', 'approved', 'retained']
-  const recent = version === '0.9.5' || version === '0.9.6'
+  const recent = ['0.9.5', '0.9.6', '0.9.7'].includes(version)
   if (version === '0.9.4' || recent) tasks.push('queued', 'review-again')
   for (const name of tasks) {
     const base = '.flow-neo/tasks/' + name + '/'
@@ -142,7 +142,7 @@ function oldWorkflows(dir, old, version) {
         const before = cli('task', 'status', name, '--session', name, '--read-only')
         assert.equal(before.refreshRequired, name === 'queued' || version === '0.9.4')
         if (recent) {
-          const same = version === '0.9.6' && version === json(join(installed, 'package.json')).version
+          const same = version === json(join(installed, 'package.json')).version
           assert.equal(before.inputEvidence.status, same ? 'observed' : 'historical')
           assert.equal(before.channels.hostInput, same)
           assert.equal(before.bindingStatus, 'matched')

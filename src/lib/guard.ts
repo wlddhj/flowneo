@@ -18,6 +18,7 @@ import { refresh, writable } from './engine.ts'
 import { readBinding, touchBinding } from './tasks.ts'
 import { done, requireFlow, stageOf, type Workflow } from './workflow.ts'
 import { projectLock, hash, json, load, matches, names, put, read, save, taskLock, taskRoot } from './workflow-store.ts'
+import { creating } from './creation-recovery.ts'
 import { constraints } from './session-constraints.ts'
 import { checkedConfig } from './config.ts'
 
@@ -65,7 +66,9 @@ function safeCommand(command: string) {
       /^(?:task|design|review|archive|doctor)(?: [\p{L}\p{N}_.:/-]+)*$/u.test(rest) &&
       !rest.includes(' --verify-tool ') &&
       !rest.includes(' --repair-summary') &&
-      !/^(?:task (?:start|cancel|resume|reconcile)|design (?:approve|answer|revoke)|archive (?:move|keep))\b/.test(rest)
+      !/^(?:task (?:start|cancel|resume|reconcile|recover-create)|design (?:approve|answer|revoke)|archive (?:move|keep))\b/.test(
+        rest,
+      )
     )
   }
   return (
@@ -307,12 +310,23 @@ export function preTool(cwd: string, sid: string | null, input: ToolInput, entry
     try {
       op = classify(cwd, input)
     } catch (err) {
-      if (slug || names(cwd, '.flow-neo/tasks').length) throw err
+      if (
+        slug ||
+        (sid && creating(cwd, sid)) ||
+        constraints(cwd, sid) ||
+        sessionPending(cwd, sid) ||
+        names(cwd, '.flow-neo/tasks').length
+      )
+        throw err
       return
     }
     if (op.kind === 'read') return
+    if (sid && creating(cwd, sid)) return 'RECOVERY_REQUIRED 请先核对未完成创建，执行 doctor --session ' + sid
     const constraint = constraints(cwd, sid)
-    if (constraint && constraint.level !== 'design') return 'STOP_PENDING 本会话有尚未关联的停写，请先核对'
+    if (constraint)
+      return constraint.level === 'design'
+        ? 'STOP_PENDING 本会话要求先审，请先显式新建任务准备文稿'
+        : 'STOP_PENDING 本会话有尚未关联的停写，请先核对'
     if (sid && op.paths.length === 1 && op.paths[0] === '.flow-neo/runtime/probe-' + hash(sid)) {
       const path = guardPath(sid)
       projectLock(cwd, () =>
@@ -330,14 +344,14 @@ export function preTool(cwd: string, sid: string | null, input: ToolInput, entry
     }
     if (!slug || !sid) {
       projectLock(cwd, () => {
-        const pending = constraints(cwd, sid)
-        requireFlow(!pending || pending.level === 'design', 'STOP_PENDING 请核对会话限制')
+        requireFlow((!sid || !creating(cwd, sid)) && !constraints(cwd, sid), 'STOP_PENDING 请核对会话限制')
         unbound(cwd, sid, op)
       })
       return
     }
     return projectLock(cwd, () =>
       taskLock(cwd, slug, () => {
+        requireFlow(!creating(cwd, sid) && !constraints(cwd, sid), 'STOP_PENDING 请核对会话限制')
         const w = load(cwd, slug)
         touchBinding(cwd, w, sid)
         if (done(w)) return 'PAUSED ' + w.state
