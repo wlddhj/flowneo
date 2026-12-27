@@ -5,6 +5,8 @@ description: FlowNeo 阶段四代码审查。只读核验已完成的变更和�
 
 # 阶段四：代码自查审查
 
+doctor 返回 partial 时分开核对 taskHealth 和 recovery.failed，保留可读任务原状态，信息不全时不得通过。
+
 遇到 INVALID_CONFIG 先核对具体配置项，修正后重新查询可执行动作。启动摘要不能替代现场复核。
 
 只读排查可使用 task status SLUG --session ID --read-only。发现 STOP_PENDING、DESIGN_REVIEW_REQUIRED 或跨任务范围冲突时，先核对相关约束，不得通过审查。

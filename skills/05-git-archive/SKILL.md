@@ -5,6 +5,8 @@ description: FlowNeo 阶段五交付与可恢复归档。核对经历的阶段�
 
 # 阶段五：交付归档
 
+修复摘要后先比对 repair.status 和 lastRepair 的操作号与备份。结果未明时保留现场，禁止继续归档。
+
 发现未关联限制或终止请求待核对时先查 doctor --session ID。交付与工作流审批分别核验，不得补签。
 
 交付前核对 effectiveStopLevel 和 designReview。待合并的全文件停写、范围冲突或未完成的重审均不得放行交付。封存后保留历史决定。

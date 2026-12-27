@@ -1,5 +1,5 @@
-import { constraintLock, constraints, retainConstraint } from './session-constraints.ts'
-import { rmSync } from 'node:fs'
+import { constraintOutcome, constraintLock, constraints, retainConstraint } from './session-constraints.ts'
+import { realpathSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { overlaps, drift, tree } from './design.ts'
 import { pendingEvidence } from './observations.ts'
@@ -13,6 +13,8 @@ import {
   matches,
   names,
   operationCode,
+  pastTasks,
+  taskRoot,
   projectId,
   projectLock,
   put,
@@ -175,19 +177,87 @@ function relevant(index: ReturnType<typeof sessionStopIndex>, sid: string | null
 export function sessionPending(cwd: string, sid: string | null, w?: Workflow) {
   return relevant(sessionStopIndex(cwd), sid, w).length > 0
 }
+// 已提交的决定只能核实落地证据并清理原队列，不能依照今天的候选重新选择目标。
+function committedStop(cwd: string, sid: string, event: StopEntry) {
+  const raw = read(cwd, stopReceiptPath(event.ref))
+  if (raw === undefined) return
+  try {
+    const prior = JSON.parse(raw)
+    const { targets, disposition } = prior
+    requireFlow(
+      prior.source === 'local_interactive' &&
+        /^[a-f0-9]{64}$/.test(prior.digest) &&
+        (prior.workspace === undefined || prior.workspace === hash(realpathSync(cwd))) &&
+        hash(prior.event) === hash(event) &&
+        Array.isArray(targets),
+      'INVALID_STATE',
+    )
+    const proof = []
+    if (disposition === 'paused') {
+      requireFlow(
+        targets.length > 0 && new Set(targets.map((t: { taskId: string }) => t.taskId)).size === targets.length,
+        'INVALID_STATE',
+      )
+      for (const target of targets) {
+        requireFlow(prior.target === '*' || prior.target === target.slug, 'INVALID_STATE')
+        let w
+        if (read(cwd, taskRoot(target.slug) + '/workflow.json') !== undefined) w = load(cwd, target.slug)
+        if (w?.taskId !== target.taskId) w = [...pastTasks(cwd, target.slug)].find((t) => t.taskId === target.taskId)
+        requireFlow(w && w.ownerSession === sid && w.bindingEpoch === target.epoch, 'INVALID_STATE')
+        const found = w.log.find((e) => e.actionId === event.ref && ['stop', 'require-design'].includes(e.fingerprint))
+        const queued = taskStops(cwd, w).find((e) => e.item.ref === event.ref)?.item
+        requireFlow(
+          found ||
+            (queued &&
+              queued.epoch === target.epoch &&
+              queued.level === event.level &&
+              queued.requireDesign === event.requireDesign &&
+              !!queued.draftFrozen === !!event.draftFrozen),
+          'INVALID_STATE',
+        )
+        proof.push([w.taskId, w.seq, w.state, found, queued])
+      }
+    } else if (disposition === 'retained') {
+      const e = constraints(cwd, sid)?.events.find((e) => e.ref === event.ref)
+      const outcome = constraintOutcome(cwd, sid, event.ref)
+      requireFlow(
+        !event.targetDigest &&
+          !targets.length &&
+          (outcome ||
+            (e &&
+              e.level === (event.level ?? 'development') &&
+              e.requireDesign === (event.requireDesign ?? event.level === 'design') &&
+              e.draftFrozen === !!event.draftFrozen)),
+        'INVALID_STATE',
+      )
+      proof.push(e, outcome)
+    } else requireFlow(disposition === 'unmatched' && event.targetDigest && !targets.length, 'INVALID_STATE')
+    return {
+      ref: event.ref,
+      targets: targets.map((t: { slug: string }) => t.slug) as string[],
+      disposition: 'cleanupOnly',
+      original: disposition as string,
+      proof: hash([raw, proof]),
+    }
+  } catch {
+    return { ref: event.ref, targets: [], disposition: 'unresolved', proof: hash(raw) }
+  }
+}
 export function stopPreview(cwd: string, sid: string) {
   const pending = sessionEntries(cwd).filter((e) => e.session === hash(sid))
   if (!pending.length) return
+  const committed = new Map(pending.map((e) => [e.ref, committedStop(cwd, sid, e)]))
+  const undecided = pending.filter((e) => !committed.get(e.ref))
   const entries = candidates(cwd, sid)
   // 带号停写仅匹配登记时的身份。受损候选修复后必须再次核对原编号。
   const applies = (e: StopEntry, w: Workflow) =>
     !e.targetDigest ||
     e.candidates.some((c) => c.taskId === w.taskId && c.epoch === w.bindingEpoch) ||
     (e.invalid.includes(w.slug) && hash(operationCode(w)) === e.targetDigest)
-  const ids = new Set(pending.flatMap((e) => e.candidates.map((c) => c.taskId)))
+  const ids = new Set(undecided.flatMap((e) => e.candidates.map((c) => c.taskId)))
   const targets = entries.candidates.flatMap((c) => {
     const w = load(cwd, c.slug)
-    const events = pending.filter((e) => applies(e, w))
+    const events = undecided.filter((e) => applies(e, w))
     if (!events.length) return []
     ids.delete(w.taskId)
     const paths = (w.design ?? w.prior)?.scope ?? []
@@ -227,6 +297,8 @@ export function stopPreview(cwd: string, sid: string) {
     binding: read(cwd, bindingFile(sid)),
     waiting: constraints(cwd, sid)?.digest,
     dispositions: pending.map((e) => {
+      const decision = committed.get(e.ref)
+      if (decision) return decision
       const slugs = targets.filter((t) => t.refs.includes(e.ref)).map((t) => t.slug)
       const unresolved = entries.invalid.length > 0 || e.candidates.some((c) => ids.has(c.taskId))
       return {
@@ -259,28 +331,18 @@ export function reconcileStop(cwd: string, sid: string, digest: string, target: 
         'INVALID_ARGUMENT 需核对带号暂停的目标',
       )
       // 在暂停或转存任何事件前，先核对整批已落盘的去向，避免冲突造成部分副作用。
-      const decisions = view.pending.map((event) => {
-        const targets = selected
-          .filter((t) => t.refs.includes(event.ref))
-          .map(({ slug, taskId, epoch }) => ({ slug, taskId, epoch }))
-        const disposition = targets.length ? 'paused' : event.targetDigest ? 'unmatched' : 'retained'
-        const path = stopReceiptPath(event.ref)
-        const raw = read(cwd, path)
-        if (raw !== undefined) {
-          const prior = JSON.parse(raw)
-          requireFlow(
-            prior?.event &&
-              prior.source === 'local_interactive' &&
-              /^[a-f0-9]{64}$/.test(prior.digest) &&
-              Array.isArray(prior.targets) &&
-              hash(prior.event) === hash(event) &&
-              prior.disposition === disposition &&
-              hash(prior.targets) === hash(targets),
-            'RECOVERY_REQUIRED 核对结果冲突',
-          )
-        }
-        return { event, targets, disposition, path, recorded: raw !== undefined }
-      })
+      const cleanupOnly = view.dispositions.filter((d) => d.disposition === 'cleanupOnly').map((d) => d.ref)
+      const decisions = view.pending
+        .filter((e) => !cleanupOnly.includes(e.ref))
+        .map((event) => {
+          const targets = selected
+            .filter((t) => t.refs.includes(event.ref))
+            .map(({ slug, taskId, epoch }) => ({ slug, taskId, epoch }))
+          const disposition = targets.length ? 'paused' : event.targetDigest ? 'unmatched' : 'retained'
+          const path = stopReceiptPath(event.ref)
+          requireFlow(read(cwd, path) === undefined, 'STALE_REQUEST 处理凭据已变化')
+          return { event, targets, disposition, path }
+        })
       for (const t of selected)
         taskLock(cwd, t.slug, () => {
           const w = load(cwd, t.slug)
@@ -292,7 +354,7 @@ export function reconcileStop(cwd: string, sid: string, digest: string, target: 
       requireFlow(stopPreview(cwd, sid)?.digest === digest, 'STALE_REQUEST 请重新核对')
       const retained: string[] = [],
         unmatched: string[] = []
-      for (const { event, targets, disposition, path, recorded } of decisions) {
+      for (const { event, targets, disposition, path } of decisions) {
         // 先持久化去向，再清理旧队列。重试复用原事件，不能把空选择当解除。
         if (disposition === 'retained') {
           requireFlow(
@@ -309,24 +371,38 @@ export function reconcileStop(cwd: string, sid: string, digest: string, target: 
           retained.push(event.ref)
         }
         if (disposition === 'unmatched') unmatched.push(event.ref)
-        if (!recorded)
-          put(
-            cwd,
-            path,
-            json({
-              event,
-              target,
-              targets,
-              disposition,
-              digest,
-              source: 'local_interactive',
-              at: new Date().toISOString(),
-            }),
+        put(
+          cwd,
+          path,
+          json({
+            event,
+            workspace: hash(realpathSync(cwd)),
+            target,
+            targets,
+            disposition,
+            digest,
+            source: 'local_interactive',
+            at: new Date().toISOString(),
+          }),
+        )
+      }
+      for (const event of view.pending) {
+        const file = pendingDir + '/' + event.ref + '.json'
+        const raw = read(cwd, file)
+        requireFlow(raw && hash(JSON.parse(raw)) === hash(event), 'STALE_REQUEST 原队列已变化')
+        if (cleanupOnly.includes(event.ref)) {
+          const before = view.dispositions.find((d) => d.ref === event.ref)
+          const current = committedStop(cwd, sid, event)
+          requireFlow(
+            current?.disposition === 'cleanupOnly' && hash(current) === hash(before),
+            'STALE_REQUEST 已提交决定变化',
           )
-        rmSync(join(cwd, pendingDir, event.ref + '.json'))
+        }
+        rmSync(join(cwd, file))
       }
       const remaining = constraints(cwd, sid)?.events.length ?? 0
       return {
+        cleanupOnly,
         paused: selected.map((t) => t.slug),
         retained,
         unresolved,
@@ -336,7 +412,9 @@ export function reconcileStop(cwd: string, sid: string, digest: string, target: 
           ? '已保留 ' + retained.length + ' 条会话限制，尚未解除。请核对 doctor --session ' + sid
           : unmatched.length
             ? '编号未命中，不会转投。请核对原任务及其余限制。'
-            : '查询任务状态，核实暂停和绑定后再单独恢复',
+            : !selected.length && cleanupOnly.length
+              ? '已清理原决定对应的残留队列，没有重放暂停或恢复。'
+              : '查询任务状态，核实暂停和绑定后再单独恢复',
       }
     }),
   )
@@ -368,7 +446,7 @@ function taskStops(cwd: string, w: Workflow, files = stops(cwd, w)) {
         validStop(item),
       'INVALID_STATE 停写记录',
     )
-    return { path, item: item as StopEvent }
+    return { path, item: item as StopEvent & { epoch: number } }
   })
 }
 function validStop(e: StopEvent) {

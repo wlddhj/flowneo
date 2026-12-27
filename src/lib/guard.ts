@@ -18,7 +18,7 @@ import { refresh, writable } from './engine.ts'
 import { readBinding, touchBinding } from './tasks.ts'
 import { done, requireFlow, stageOf, type Workflow } from './workflow.ts'
 import { projectLock, hash, json, load, matches, names, put, read, save, taskLock, taskRoot } from './workflow-store.ts'
-import { creating } from './creation-recovery.ts'
+import { creating, pendingUnbound } from './creation-recovery.ts'
 import { constraints } from './session-constraints.ts'
 import { checkedConfig } from './config.ts'
 
@@ -286,6 +286,7 @@ function unbound(cwd: string, sid: string | null, op: Operation) {
     if (
       !sid &&
       !w.ownerSession &&
+      !pendingUnbound(cwd, w) &&
       !w.holds.length &&
       !stopping(cwd, w) &&
       (w.state === 'exploring' || w.state === 'draft') &&

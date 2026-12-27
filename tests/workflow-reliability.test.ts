@@ -22,6 +22,14 @@ function run(cwd: string, args: string[], input?: { prompt: string; turn_id: str
   if (args[0] === 'init') return x.stdout
   return x.stdout ? JSON.parse(x.stdout) : {}
 }
+function invalidWorkflow(cwd: string) {
+  const result = spawnSync(process.execPath, [resolve('dist/cli.js'), 'doctor', '--task', 'demo'], { cwd, encoding: 'utf8' })
+  expect(result.status).toBe(1)
+  const report = JSON.parse(result.stdout)
+  expect(report.partial).toBe(true)
+  expect(report.recovery.failed).toContain('WORKFLOW_INVALID')
+  expect(report.issues.join(' ')).toContain('INVALID_STATE')
+}
 const prompt = (cwd: string, prompt: string, turn_id = 'turn') =>
   run(cwd, [], { prompt, turn_id }).hookSpecificOutput?.additionalContext ?? ''
 const file = (id = 'call', path = 'src/x.ts', response: unknown = { success: true }) => ({
@@ -167,7 +175,7 @@ it('主状态为空时不得提示迁移，诊断不得回退到摘要', () => {
   const f = fixture()
   put(f.cwd, f.root + '/workflow.json', '')
   expect(() => f.current()).toThrow('INVALID_STATE')
-  expect(run(f.cwd, ['doctor', '--task', 'demo']).issues.join(' ')).toContain('INVALID_STATE')
+  invalidWorkflow(f.cwd)
 })
 it('重投宿主批准与带隐式设计的创建，保留首次结果', () => {
   const f = fixture()
@@ -357,7 +365,7 @@ it('主状态丢失且残留快照时不能误迁移', () => {
   unlinkSync(join(f.cwd, f.root, 'workflow.json'))
   put(f.cwd, f.root + '/status.md', 'task: demo\nstage: 2\n')
   expect(() => run(f.cwd, ['task', 'migrate', 'demo'])).toThrow('INVALID_STATE')
-  expect(run(f.cwd, ['doctor', '--task', 'demo']).issues.join(' ')).toContain('INVALID_STATE')
+  invalidWorkflow(f.cwd)
   expect(existsSync(join(f.cwd, f.root, 'workflow.json'))).toBe(false)
 })
 it('损坏快照不按用户修改处理，拒绝推进和摘要修复，主状态可信仍可停止', () => {

@@ -102,7 +102,7 @@ import { realpathSync as realpathSync2, rmSync as rmSync5 } from "node:fs";
 
 // src/lib/workflow-store.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
-import { existsSync as existsSync2, mkdirSync as mkdirSync3, readdirSync as readdirSync2, rmSync as rmSync4, writeFileSync as writeFileSync3, renameSync as renameSync2 } from "node:fs";
+import { existsSync as existsSync2, mkdirSync as mkdirSync4, readdirSync as readdirSync2, rmSync as rmSync4, writeFileSync as writeFileSync3, renameSync as renameSync2 } from "node:fs";
 import { join as join3, resolve } from "node:path";
 
 // src/lib/tasks.ts
@@ -293,6 +293,17 @@ function listTasks(cwd2) {
   const out = [];
   let stops2;
   let results;
+  const shared = [];
+  try {
+    stops2 = sessionStopIndex(cwd2);
+  } catch {
+    shared.push("SESSION_STOP_INVALID");
+  }
+  try {
+    results = resultHolds(cwd2);
+  } catch {
+    shared.push("RESULT_INVALID");
+  }
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
     try {
@@ -300,9 +311,21 @@ function listTasks(cwd2) {
       const current = readProjectFile(cwd2, root2 + "workflow.json");
       if (current) {
         const w = load(cwd2, entry.name);
-        const paused = !!w.holds.length || stopping(cwd2, w, stops2 ??= sessionStopIndex(cwd2));
+        const unavailable = [...shared];
+        let paused = !!w.holds.length;
+        try {
+          paused ||= stopping(cwd2, w, stops2 ?? /* @__PURE__ */ new Map());
+        } catch {
+          unavailable.push("TASK_STOP_INVALID");
+        }
+        let pending = false;
+        try {
+          pending = pendingEvidence(cwd2, w).length > 0;
+        } catch {
+          unavailable.push("EVIDENCE_INVALID");
+        }
         const group = ["retained", "cancelled", "archived"].includes(w.state) ? "closed" : paused ? "paused" : ["pending", "approved", "archive_pending", "archiving"].includes(w.state) ? "awaiting" : "active";
-        const needsAttention = paused || group === "awaiting" || !!pendingEvidence(cwd2, w).length || (results ??= resultHolds(cwd2)).some((r) => overlaps((w.design ?? w.prior)?.scope ?? [], r.paths));
+        const needsAttention = paused || group === "awaiting" || unavailable.length > 0 || pending || (results ?? []).some((r) => overlaps((w.design ?? w.prior)?.scope ?? [], r.paths));
         out.push({
           slug: entry.name,
           task: w.task,
@@ -310,7 +333,8 @@ function listTasks(cwd2) {
           state: w.state,
           group,
           paused,
-          needsAttention
+          needsAttention,
+          ...unavailable.length ? { unavailable } : {}
         });
         continue;
       }
@@ -399,12 +423,51 @@ function parseSessionId(input) {
 }
 
 // src/lib/creation-recovery.ts
-import { realpathSync, rmSync as rmSync3 } from "node:fs";
+import { mkdirSync as mkdirSync3, realpathSync, rmSync as rmSync3 } from "node:fs";
 var path = (sid) => ".flow-neo/runtime/creating/" + hash(sid) + ".json";
 var location = (cwd2) => hash(realpathSync(cwd2));
+var reservations = ".flow-neo/runtime/creation-actions";
+var actionPath = (id) => reservations + "/" + hash(id) + ".json";
+function reservation(cwd2, file) {
+  const raw = read(cwd2, file);
+  if (raw === void 0) return;
+  const { data, record: record3 } = JSON.parse(raw);
+  requireFlow(
+    record3?.workspace === location(cwd2) && typeof data === "string" && hash(data) === record3.initial,
+    "INVALID_STATE \u521B\u5EFA\u52A8\u4F5C\u51ED\u636E\u635F\u574F"
+  );
+  const w = parseWorkflow(cwd2, record3.slug, data);
+  const action = w.log[0];
+  requireFlow(
+    action.event === "create" && w.state === "exploring" && file === actionPath(action.actionId) && record3.session === hash(w.ownerSession) && record3.project === w.projectId && record3.taskId === w.taskId && record3.creation === hash(action) && Array.isArray(record3.events),
+    "INVALID_STATE \u521B\u5EFA\u52A8\u4F5C\u8EAB\u4EFD\u51B2\u7A81"
+  );
+  return { w, record: record3, data };
+}
+function reservedCreations(cwd2) {
+  return names(cwd2, reservations).filter((n) => n.endsWith(".json")).flatMap((n) => {
+    const entry = reservation(cwd2, reservations + "/" + n);
+    if (!entry) return [];
+    const { w } = entry;
+    if (read(cwd2, taskRoot(w.slug) + "/workflow.json") !== void 0) {
+      const current = load(cwd2, w.slug);
+      if (current.state === "cancelled" && current.taskId === w.taskId && hash(current.log[0]) === entry.record.creation)
+        return [];
+    }
+    return [entry];
+  });
+}
+function bySession(cwd2, sid) {
+  const matches2 = reservedCreations(cwd2).filter((e) => e.w.ownerSession === sid);
+  requireFlow(matches2.length <= 1, "ACTION_CONFLICT \u540C\u4F1A\u8BDD\u6709\u591A\u6B21\u672A\u5B8C\u6210\u521B\u5EFA");
+  return matches2[0];
+}
 function journal(cwd2, sid) {
   const raw = read(cwd2, path(sid));
-  if (raw === void 0) return;
+  if (raw === void 0) {
+    const entry = bySession(cwd2, sid);
+    return entry && json(entry.record);
+  }
   try {
     const r = JSON.parse(raw);
     const w = load(cwd2, r.slug);
@@ -457,7 +520,7 @@ function lock(cwd2, name, run) {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
       continue;
     }
-    mkdirSync3(join3(cwd2, ".flow-neo/runtime"), { recursive: true });
+    mkdirSync4(join3(cwd2, ".flow-neo/runtime"), { recursive: true });
     try {
       writeFileSync3(path2, body, { flag: "wx", mode: 384 });
       break;

@@ -20,6 +20,7 @@ export interface TaskSummary {
   group: 'active' | 'awaiting' | 'closed' | 'paused' | 'legacy' | 'invalid'
   paused: boolean
   needsAttention: boolean
+  unavailable?: string[]
 }
 
 export function makeSlug(name: string, existing: string[]): string {
@@ -84,6 +85,17 @@ export function listTasks(cwd: string): TaskSummary[] {
   // 只在一次列表查询中复用。执行及写前检查仍从磁盘加载最新证据。
   let stops: ReturnType<typeof sessionStopIndex> | undefined
   let results: ReturnType<typeof resultHolds> | undefined
+  const shared: string[] = []
+  try {
+    stops = sessionStopIndex(cwd)
+  } catch {
+    shared.push('SESSION_STOP_INVALID')
+  }
+  try {
+    results = resultHolds(cwd)
+  } catch {
+    shared.push('RESULT_INVALID')
+  }
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue
     try {
@@ -91,7 +103,19 @@ export function listTasks(cwd: string): TaskSummary[] {
       const current = readProjectFile(cwd, root + 'workflow.json')
       if (current) {
         const w = load(cwd, entry.name)
-        const paused = !!w.holds.length || stopping(cwd, w, (stops ??= sessionStopIndex(cwd)))
+        const unavailable = [...shared]
+        let paused = !!w.holds.length
+        try {
+          paused ||= stopping(cwd, w, stops ?? new Map())
+        } catch {
+          unavailable.push('TASK_STOP_INVALID')
+        }
+        let pending = false
+        try {
+          pending = pendingEvidence(cwd, w).length > 0
+        } catch {
+          unavailable.push('EVIDENCE_INVALID')
+        }
         const group = ['retained', 'cancelled', 'archived'].includes(w.state)
           ? 'closed'
           : paused
@@ -102,8 +126,9 @@ export function listTasks(cwd: string): TaskSummary[] {
         const needsAttention =
           paused ||
           group === 'awaiting' ||
-          !!pendingEvidence(cwd, w).length ||
-          (results ??= resultHolds(cwd)).some((r) => overlaps((w.design ?? w.prior)?.scope ?? [], r.paths))
+          unavailable.length > 0 ||
+          pending ||
+          (results ?? []).some((r) => overlaps((w.design ?? w.prior)?.scope ?? [], r.paths))
         out.push({
           slug: entry.name,
           task: w.task,
@@ -112,6 +137,7 @@ export function listTasks(cwd: string): TaskSummary[] {
           group,
           paused,
           needsAttention,
+          ...(unavailable.length ? { unavailable } : {}),
         })
         continue
       }

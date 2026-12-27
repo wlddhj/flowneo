@@ -127,7 +127,8 @@ export function buildTurnReminder(cwd: string, sessionId: string | null): string
     return taskLock(cwd, slug, () => {
       const w = load(cwd, slug)
       refresh(cwd, w)
-      if (!matches(cwd, w, sessionId)) return 'FlowNeo 绑定失效。请重新交接。'
+      if (!matches(cwd, w, sessionId))
+        return 'FlowNeo 绑定失效。请先执行 doctor --session ' + sessionId + ' 核实当前任务，切换后重新取号。'
       touchBinding(cwd, w, sessionId)
       const view = inspect(cwd, w, sessionId)
       if (

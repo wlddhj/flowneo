@@ -227,6 +227,15 @@ export async function runWorkflow(cwd: string, group: string, args: string[]) {
         if ('dispositions' in view) {
           if (view.dispositions.some((d) => d.disposition === 'unresolved'))
             throw Error('RECOVERY_REQUIRED 请先核实异常候选，所有限制已保留')
+          const cleanup = view.dispositions.filter((d) => d.disposition === 'cleanupOnly')
+          if (cleanup.length) {
+            process.stderr.write('已有 ' + cleanup.length + ' 项已提交决定，仅清理原队列，不会重新暂停或恢复。\n')
+            if (cleanup.length === view.dispositions.length) {
+              const reply = await rl.question('请输入 完成核对 ' + token + '，退出不变更。\n')
+              requireFlow(reply === '完成核对 ' + token, 'CANCELLED')
+              return reconcileStop(cwd, id, view.digest, '*')
+            }
+          }
           if (view.dispositions.some((d) => d.disposition === 'retain'))
             process.stderr.write('无目标的无号停写将保留为会话限制，不会解除。\n')
           if (view.dispositions.some((d) => d.disposition === 'unmatched'))

@@ -5,6 +5,8 @@ description: FlowNeo 阶段二全量或精简设计。通过工作流提交方�
 
 # 阶段二：结构化四阶方案设计
 
+先查 bindingReadiness 与可执行动作。会话占用时核实原任务，允许切换并绑定后重新取号。消息送达、批准与开工分别报告。
+
 重审时展示 designReview.minimumRevision。已批准的旧版必须重新提交并批准。待批且未修改的稿件可重新展示，用最新编号确认。全部停写与重审同时存在时，先由用户在独立终端核对，仅改稿不能恢复实施。
 
 启动提示不授权。先查 answerableQuestions，展示可答的手选题和前置选项。未绑定可让用户在独立终端 design answer SLUG 逐项作答。

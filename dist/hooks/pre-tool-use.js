@@ -3,14 +3,14 @@ import { readFileSync as readFileSync3 } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 // package.json
-var version = "0.9.8";
+var version = "0.9.9";
 
 // src/lib/guard.ts
 import { join as join6 } from "node:path";
 import { existsSync as existsSync4 } from "node:fs";
 
 // src/lib/design.ts
-import { existsSync as existsSync3, realpathSync as realpathSync3, renameSync as renameSync3, readdirSync as readdirSync3, lstatSync as lstatSync3, readFileSync as readFileSync2, rmSync as rmSync7 } from "node:fs";
+import { existsSync as existsSync3, realpathSync as realpathSync4, renameSync as renameSync3, readdirSync as readdirSync3, lstatSync as lstatSync3, readFileSync as readFileSync2, rmSync as rmSync7 } from "node:fs";
 import { join as join5, relative, resolve as resolve2, sep, isAbsolute } from "node:path";
 
 // src/lib/install-files.ts
@@ -78,7 +78,7 @@ var ARTIFACT_SCHEMAS = {
 
 // src/lib/workflow-store.ts
 import { randomUUID as randomUUID4 } from "node:crypto";
-import { existsSync as existsSync2, mkdirSync as mkdirSync3, readdirSync as readdirSync2, rmSync as rmSync6, writeFileSync as writeFileSync3, renameSync as renameSync2 } from "node:fs";
+import { existsSync as existsSync2, mkdirSync as mkdirSync4, readdirSync as readdirSync2, rmSync as rmSync6, writeFileSync as writeFileSync3, renameSync as renameSync2 } from "node:fs";
 import { join as join4, resolve } from "node:path";
 
 // src/lib/tasks.ts
@@ -213,7 +213,7 @@ function constraints(cwd, sid) {
 }
 
 // src/lib/claims.ts
-import { rmSync as rmSync3 } from "node:fs";
+import { realpathSync as realpathSync2, rmSync as rmSync3 } from "node:fs";
 import { join as join2 } from "node:path";
 var stopDir = (w) => ".flow-neo/runtime/stops/" + w.taskId;
 var pendingDir = ".flow-neo/runtime/session-stops";
@@ -422,12 +422,54 @@ function parseSessionId(input) {
 }
 
 // src/lib/creation-recovery.ts
-import { realpathSync as realpathSync2, rmSync as rmSync5 } from "node:fs";
+import { mkdirSync as mkdirSync3, realpathSync as realpathSync3, rmSync as rmSync5 } from "node:fs";
 var path = (sid) => ".flow-neo/runtime/creating/" + hash(sid) + ".json";
-var location = (cwd) => hash(realpathSync2(cwd));
+var location = (cwd) => hash(realpathSync3(cwd));
+var reservations = ".flow-neo/runtime/creation-actions";
+var actionPath = (id) => reservations + "/" + hash(id) + ".json";
+function reservation(cwd, file) {
+  const raw = read(cwd, file);
+  if (raw === void 0) return;
+  const { data, record: record3 } = JSON.parse(raw);
+  requireFlow(
+    record3?.workspace === location(cwd) && typeof data === "string" && hash(data) === record3.initial,
+    "INVALID_STATE \u521B\u5EFA\u52A8\u4F5C\u51ED\u636E\u635F\u574F"
+  );
+  const w = parseWorkflow(cwd, record3.slug, data);
+  const action = w.log[0];
+  requireFlow(
+    action.event === "create" && w.state === "exploring" && file === actionPath(action.actionId) && record3.session === hash(w.ownerSession) && record3.project === w.projectId && record3.taskId === w.taskId && record3.creation === hash(action) && Array.isArray(record3.events),
+    "INVALID_STATE \u521B\u5EFA\u52A8\u4F5C\u8EAB\u4EFD\u51B2\u7A81"
+  );
+  return { w, record: record3, data };
+}
+function reservedCreations(cwd) {
+  return names(cwd, reservations).filter((n) => n.endsWith(".json")).flatMap((n) => {
+    const entry = reservation(cwd, reservations + "/" + n);
+    if (!entry) return [];
+    const { w } = entry;
+    if (read(cwd, taskRoot(w.slug) + "/workflow.json") !== void 0) {
+      const current = load(cwd, w.slug);
+      if (current.state === "cancelled" && current.taskId === w.taskId && hash(current.log[0]) === entry.record.creation)
+        return [];
+    }
+    return [entry];
+  });
+}
+function pendingUnbound(cwd, w) {
+  return !w.ownerSession && w.state === "exploring" && read(cwd, actionPath(w.log[0].actionId)) !== void 0;
+}
+function bySession(cwd, sid) {
+  const matches2 = reservedCreations(cwd).filter((e) => e.w.ownerSession === sid);
+  requireFlow(matches2.length <= 1, "ACTION_CONFLICT \u540C\u4F1A\u8BDD\u6709\u591A\u6B21\u672A\u5B8C\u6210\u521B\u5EFA");
+  return matches2[0];
+}
 function journal(cwd, sid) {
   const raw = read(cwd, path(sid));
-  if (raw === void 0) return;
+  if (raw === void 0) {
+    const entry = bySession(cwd, sid);
+    return entry && json(entry.record);
+  }
   try {
     const r = JSON.parse(raw);
     const w = load(cwd, r.slug);
@@ -440,7 +482,7 @@ function journal(cwd, sid) {
 var creating = (cwd, sid) => journal(cwd, sid) !== void 0;
 function awaitingCreation(cwd, w) {
   if (!w.ownerSession || w.state !== "exploring") return false;
-  const raw = read(cwd, path(w.ownerSession));
+  const raw = journal(cwd, w.ownerSession);
   return raw !== void 0 && JSON.parse(raw)?.taskId === w.taskId;
 }
 
@@ -602,7 +644,7 @@ function lock(cwd, name, run) {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
       continue;
     }
-    mkdirSync3(join4(cwd, ".flow-neo/runtime"), { recursive: true });
+    mkdirSync4(join4(cwd, ".flow-neo/runtime"), { recursive: true });
     try {
       writeFileSync3(path2, body, { flag: "wx", mode: 384 });
       break;
@@ -728,7 +770,7 @@ function projectPath(cwd, raw, allowTask = false) {
   let base = resolve2(cwd);
   let full = resolve2(base, raw);
   if (process.platform === "darwin") {
-    const canonical = (s) => s.replace(/^\/(tmp|var)(?=\/)/, (prefix) => realpathSync3(prefix));
+    const canonical = (s) => s.replace(/^\/(tmp|var)(?=\/)/, (prefix) => realpathSync4(prefix));
     base = canonical(base);
     full = canonical(full);
   }
@@ -1354,7 +1396,7 @@ function unbound(cwd, sid, op) {
     requireFlow(!held.unknown, "CLAIM_UNKNOWN " + slug);
     if (overlaps(held.paths, op.paths)) throw Error("BINDING_CONFLICT " + slug);
     if (done(w)) continue;
-    if (!sid && !w.ownerSession && !w.holds.length && !stopping(cwd, w) && (w.state === "exploring" || w.state === "draft") && op.paths.length && op.paths.every((p) => p === taskRoot(slug) + "/" + files[stageOf(w) - 1]))
+    if (!sid && !w.ownerSession && !pendingUnbound(cwd, w) && !w.holds.length && !stopping(cwd, w) && (w.state === "exploring" || w.state === "draft") && op.paths.length && op.paths.every((p) => p === taskRoot(slug) + "/" + files[stageOf(w) - 1]))
       return;
     if (sid && w.ownerSession === sid) throw Error("BINDING_CONFLICT " + slug);
     if (overlaps(w.design?.scope ?? [], op.paths)) {

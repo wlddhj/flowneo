@@ -4,7 +4,15 @@ import { join, resolve } from 'node:path'
 import { digest, readProjectFile, replaceFile } from './install-files.ts'
 import { assertSessionId, managedTraces, makeSlug, readBinding, safeName } from './tasks.ts'
 import { initial, nextSteps, openQuestions, record, requireFlow, stageOf, stages, type Workflow } from './workflow.ts'
-import { creating, creationPreview, finishCreation, publishCreation } from './creation-recovery.ts'
+import {
+  creating,
+  creationPreview,
+  finishCreation,
+  publishCreation,
+  finishUnbound,
+  uniqueCreation,
+  reservedCreations,
+} from './creation-recovery.ts'
 import { constraints, constraintLock, requireUnclaimed } from './session-constraints.ts'
 import { updatePause } from './recovery-options.ts'
 import { sessionPending, stopping, mergeStop } from './claims.ts'
@@ -25,6 +33,18 @@ export function names(cwd: string, relative: string) {
   read(cwd, relative + '/.flowneo-check')
   const path = join(cwd, relative)
   return existsSync(path) ? readdirSync(path).sort() : []
+}
+
+// 系统生成的普通文件不是任务，目录与链接仍须经过 readProjectFile 的路径校验。
+export function workflowDirectories(cwd: string, relative: string) {
+  read(cwd, relative + '/.flowneo-check')
+  const path = join(cwd, relative)
+  return existsSync(path)
+    ? readdirSync(path, { withFileTypes: true })
+        .filter((e) => !e.isFile())
+        .map((e) => e.name)
+        .sort()
+    : []
 }
 
 // 原子建锁。只有确认本机进程已退出才清理遗留锁，不能按超时时间猜测。
@@ -298,7 +318,7 @@ export function canSwitch(cwd: string, sid: string, slug?: string) {
   const active = readBinding(cwd, sid)
   if (active === slug) return true
   if (!active) {
-    for (const name of names(cwd, '.flow-neo/tasks')) {
+    for (const name of workflowDirectories(cwd, '.flow-neo/tasks')) {
       if (name === slug) continue
       const root = taskRoot(name)
       if (read(cwd, root + '/workflow.json') === undefined) continue
@@ -336,48 +356,37 @@ export function create(
     const config = checkedConfig(cwd)
     const existing = names(cwd, '.flow-neo/tasks')
     const op = { actionId, fingerprint: hash([name, sid, explicitDesign, ...options]) }
-    for (const slug of existing) {
-      let other
-      try {
-        other = load(cwd, slug)
-      } catch {
-        continue
+    const { published, reserved, stagedOwners, claimed } = uniqueCreation(cwd, actionId)
+    if (claimed) {
+      const prior = published ?? reserved?.w
+      if (prior) requireFlow(prior.log[0].fingerprint === op.fingerprint, 'ACTION_CONFLICT')
+      const replay = (w: Workflow) => ({ ...w, replay: { firstSeq: 1, lastSeq: 1 } })
+      if (!sid && reserved) return replay(finishUnbound(cwd, reserved.w))
+      if (sid && (!prior || (prior.ownerSession === sid && prior.bindingEpoch === 1 && prior.state === 'exploring'))) {
+        const completed = constraintLock(cwd, sid, () => {
+          const preview = creationPreview(cwd, sid)
+          if (preview?.creationId !== actionId) return
+          requireFlow(preview.creationFingerprint === op.fingerprint, 'ACTION_CONFLICT')
+          finishCreation(cwd, sid, preview.slug, preview.digest)
+          return load(cwd, preview.slug)
+        })
+        if (completed) return replay(completed)
       }
-      if (other.log[0].actionId === actionId) {
-        requireFlow(other.log[0].fingerprint === op.fingerprint, 'ACTION_CONFLICT')
-        if (sid && other.ownerSession === sid && other.bindingEpoch === 1) {
-          constraintLock(cwd, sid, () => {
-            const preview = creationPreview(cwd, sid)
-            if (preview?.taskId === other.taskId) finishCreation(cwd, sid, slug, preview.digest)
-          })
-        }
-        return { ...other, replay: { firstSeq: 1, lastSeq: 1 } }
-      }
-    }
-    if (sid && creating(cwd, sid)) {
-      const replay = constraintLock(cwd, sid, () => {
-        const preview = creationPreview(cwd, sid)
-        if (!preview || preview.workflowSaved || preview.creationId !== actionId) return
-        requireFlow(preview.creationFingerprint === op.fingerprint, 'ACTION_CONFLICT')
-        finishCreation(cwd, sid, preview.slug, preview.digest)
-        return load(cwd, preview.slug)
-      })
-      if (replay) return { ...replay, replay: { firstSeq: 1, lastSeq: 1 } }
-    }
-    for (const old of pastTasks(cwd)) {
-      if (old.log[0].actionId !== actionId) continue
-      requireFlow(old.log[0].fingerprint === op.fingerprint, 'ACTION_CONFLICT')
-      return { ...old, replay: { firstSeq: 1, lastSeq: 1 } }
+      requireFlow(published, 'RECOVERY_REQUIRED 缺少原创建凭据，请核对原工作区')
+      return replay(published)
     }
     // 仅串行化最终发布和会话限制登记。事件在创建前入账，或在绑定可见后重新核对候选。
     const publish = () => {
       requireFlow(!sessionPending(cwd, sid), 'STOP_PENDING 核对会话停写')
-      requireFlow(!sid || !creating(cwd, sid), 'RECOVERY_REQUIRED 请先执行 doctor --session ' + sid + ' 核对原创建')
+      requireFlow(
+        !sid || (!creating(cwd, sid) && !stagedOwners.has(sid)),
+        'RECOVERY_REQUIRED 请先执行 doctor --session ' + sid + ' 核对原创建',
+      )
       requireFlow(!sid || canSwitch(cwd, sid), 'BINDING_CONFLICT 请先暂停或交接当前任务')
       const moving = names(cwd, '.flow-neo/runtime')
         .filter((f) => /^archive-.+\.json$/.test(f))
         .map((f) => f.slice(8, -5))
-      const slug = safeName(makeSlug(name, [...existing, ...moving]))
+      const slug = safeName(makeSlug(name, [...existing, ...moving, ...reservedCreations(cwd).map((e) => e.w.slug)]))
       const view = constraints(cwd, sid)
       if (view && sid) requireUnclaimed(cwd, sid, view)
       const w = initial(
@@ -407,8 +416,6 @@ export function create(
         updatePause(cwd, w)
       }
       read(cwd, taskRoot(slug) + '/workflow.json')
-      mkdirSync(join(cwd, '.flow-neo/tasks'), { recursive: true })
-      mkdirSync(join(cwd, taskRoot(slug)))
       publishCreation(cwd, w, view, () => save(cwd, w))
       return w
     }

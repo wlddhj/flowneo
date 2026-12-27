@@ -1,9 +1,9 @@
 import { answerable, questionGuidance, requiresConfig, configIssue, terminalChoice } from './action-guidance.ts'
-import { awaitingCreation, creationPreview, creating } from './creation-recovery.ts'
+import { awaitingCreation, creationPreview, creating, pendingUnbound } from './creation-recovery.ts'
 import { constraints, constraintLock } from './session-constraints.ts'
 import { recoveryOptions, stopContext, pauseObservation, updatePause } from './recovery-options.ts'
 import { acceptanceIds } from './schema.ts'
-import { touchBinding } from './tasks.ts'
+import { readBinding, touchBinding } from './tasks.ts'
 import { version } from '../../package.json'
 import { randomUUID } from 'node:crypto'
 import {
@@ -192,6 +192,33 @@ function rememberRun(cwd: string, w: Workflow) {
   }
 }
 
+function bindingReadiness(cwd: string, w: Workflow, viewer: string | null) {
+  const target = w.slug
+  let current: string | null = null
+  const deny = (reason: string) => ({ target, current, canBind: false, reason })
+  if (!viewer) return deny('SESSION_REQUIRED')
+  try {
+    current = readBinding(cwd, viewer)
+    if (done(w)) return deny('CLOSED')
+    if (sessionPending(cwd, viewer) || constraints(cwd, viewer) || creating(cwd, viewer)) return deny('STOP_PENDING')
+    if (current && current !== target) {
+      const old = load(cwd, current)
+      if (old.state === 'archive_pending') return deny('ARCHIVE_PENDING')
+      if (old.state === 'archiving') return deny('RECOVERY_REQUIRED')
+      if (!done(old) && old.stopLevel === 'all-files') return deny('ALL_FILES')
+    }
+    if (!canSwitch(cwd, viewer, target)) return deny('ACTIVE_BINDING')
+    return {
+      target,
+      current,
+      canBind: true,
+      reason: current === target && matches(cwd, w, viewer) ? 'MATCHED' : 'READY',
+    }
+  } catch (error) {
+    return deny(String(error).match(/[A-Z][A-Z_]{3,}/)?.[0] ?? 'BINDING_CONFLICT')
+  }
+}
+
 export function inspect(cwd: string, w: Workflow, viewer: string | null = w.ownerSession) {
   const blockers = [...w.holds]
   const invalidConfig = configIssue(cwd)
@@ -201,6 +228,8 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
     viewer && (sessionConstraints || creating(cwd, viewer))
       ? creationPreview(cwd, viewer, sessionConstraints)
       : undefined
+  const incomplete = pendingUnbound(cwd, w)
+  if (incomplete) blockers.push('RECOVERY_REQUIRED')
   const constrained = !!(sessionConstraints || creationRecovery) && viewer === w.ownerSession && !done(w)
   if (constrained) blockers.push('SESSION_CONSTRAINT')
   const stops = done(w) ? undefined : stopStatus(cwd, w)
@@ -307,7 +336,10 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
     !!owner,
     guarded,
   )
+  const readiness = bindingReadiness(cwd, w, viewer)
   const executable = available.filter((action) => {
+    if (incomplete) return false
+    if (action === 'bind' && !readiness.canBind) return false
     if (invalidConfig && requiresConfig(action)) return false
     if (
       (sessionConstraints || creationRecovery) &&
@@ -364,6 +396,7 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
     return true
   })
   function guidance() {
+    if (incomplete) return '创建尚未完成，请执行 doctor 并使用原参数和原动作编号重试 task new'
     if (creationRecovery?.recoverable && creationRecovery.pendingStop)
       return '停写已登记，收尾后仍生效。' + creationRecovery.nextAction
     if (blockers.includes('STOP_PENDING'))
@@ -394,9 +427,18 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
         '当前文稿未绑定。' +
         (executable.includes('answer') && !executable.includes('approve') ? questionGuidance(w, false) + '。' : '') +
         (executable.includes('approve') ? '可在独立终端单独批准。' : '') +
-        '开工前请核对并执行 task bind ' +
-        w.slug +
-        ' --session SID 后重新取号。'
+        (executable.includes('bind')
+          ? '开工前请核对并执行 task bind ' + w.slug + ' --session SID 后重新取号。'
+          : readiness.reason === 'SESSION_REQUIRED'
+            ? '请带 --session SID 查询后核实 task bind 条件。'
+            : '当前会话' +
+              (readiness.current ? '绑定 ' + readiness.current : '') +
+              '，暂不可切换（' +
+              (readiness.canBind ? '需核实任务证据' : readiness.reason) +
+              '）。' +
+              (readiness.reason === 'ARCHIVE_PENDING'
+                ? '请先单独保留或归档原任务。'
+                : '请先执行 doctor --session SID 核实原任务与限制，再重新查询。'))
       )
     if (!bound && !done(w)) {
       return '绑定异常 ' + binding + '，请运行 doctor --task ' + w.slug + ' 并核对交接'
@@ -525,6 +567,10 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
     inputEvidence: evidence,
     viewer: role,
     bindingStatus: binding,
+    bindingReadiness:
+      executable.includes('bind') || !readiness.canBind
+        ? readiness
+        : { ...readiness, canBind: false, reason: 'TARGET_BLOCKED' },
     refreshRequired:
       !!stops?.pending ||
       pendingRejection ||
@@ -643,6 +689,7 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
   const result = locked(() =>
     taskLock(cwd, slug, () => {
       const w = load(cwd, slug)
+      requireFlow(!pendingUnbound(cwd, w), 'RECOVERY_REQUIRED 请使用原参数和原动作编号重试 task new')
       const { action, actionId, reason = '', session, evidence } = c
       if (w.state === 'cancelled' && action === 'reconcile') {
         const fp = receiptDir(w) + '/' + hash(actionId) + '.json'

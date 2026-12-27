@@ -186,6 +186,7 @@ function stopReceipt(cwd: string, sid: string, ref: string) {
   const event = item?.event
   requireFlow(
     item?.source === 'local_interactive' &&
+      (item.workspace === undefined || item.workspace === hash(realpathSync(cwd))) &&
       event?.ref === ref &&
       event.session === hash(sid) &&
       event.project === projectId(cwd) &&

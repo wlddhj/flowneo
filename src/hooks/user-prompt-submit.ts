@@ -57,8 +57,15 @@ function processInput(sid: string, prompt: string, delivery: unknown) {
   stopping = stopping || unassignedTermination || (intent?.action === 'pause' && (!w || code(w) === intent.request))
   if (!intent && !stopping) {
     if (!w && design) rememberDesign()
-    if (w && !done(w) && /(?:批准|确认|开工|归档).*[0-9A-F]{10}/u.test(prompt))
-      return '本次输入未匹配完整命令，没有生效。请核对当前任务和最新编号，单独回复“批准 编号”或“开工 编号”，或在独立终端确认。'
+    if (/(?:批准|确认|开工|归档).*[0-9A-F]{10}/u.test(prompt)) {
+      if (!w || done(w))
+        return '本次确认未生效，未绑定可执行的目标。请先核对 doctor --session ' + sid + ' 和目标任务，切换后重新取号。'
+      return (
+        '本次输入未匹配完整命令，没有生效。当前绑定 ' +
+        w.slug +
+        '。请先核实目标任务和最新编号，再单独回复“批准 编号”或“开工 编号”，或在独立终端确认。'
+      )
+    }
     return ''
   }
   function registerStop(ref: string) {
@@ -245,7 +252,20 @@ function processInput(sid: string, prompt: string, delivery: unknown) {
     }
     const result = execute(cwd, slug, c)
     const receipt = finish(result)
-    return 'FlowNeo 用户操作结果 ' + json({ ...inspect(cwd, result), outcome: receipt.outcome, replayed: false })
+    const view = inspect(cwd, result)
+    const status =
+      intent.action === 'answer'
+        ? '已记录选择。'
+        : intent.action === 'approve'
+          ? '已批准，未开工。'
+          : ['approve-start', 'start'].includes(intent.action)
+            ? view.canImplement
+              ? '已开工。'
+              : result.state === 'approved'
+                ? '已批准，未开工。'
+                : '当前不可实施，请核对阻塞。'
+            : ''
+    return status + 'FlowNeo 用户操作结果 ' + json({ ...view, outcome: receipt.outcome, replayed: false })
   } catch (e) {
     if (
       intent &&

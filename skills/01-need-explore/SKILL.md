@@ -5,6 +5,8 @@ description: FlowNeo 需求探索与任务创建。识别重任务、记录边�
 
 # 阶段一：需求探索（含任务创建）
 
+创建编号在项目内唯一。中断后查 doctor 的 creations，原会话按原参数与原编号重试，冲突时保留现场。
+
 先核对 requireDesign、designReview 与 effectiveStopLevel。用户要求先审时，即使免设计配置已启用，也必须进入 02。全文件停写期间先保持文稿冻结。
 
 新建前用 doctor --session ID 查 sessionConstraints。同会话新建承接原有限制，核对生效状态后再写 01。不要为已有任务领取未关联限制。
