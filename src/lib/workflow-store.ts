@@ -4,7 +4,9 @@ import { join, resolve } from 'node:path'
 import { digest, readProjectFile, replaceFile } from './install-files.ts'
 import { assertSessionId, managedTraces, makeSlug, readBinding, safeName } from './tasks.ts'
 import { initial, nextSteps, openQuestions, record, requireFlow, stageOf, stages, type Workflow } from './workflow.ts'
-import { sessionPending, stopping } from './claims.ts'
+import { constraints, constraintLock, completeInheritance, requireUnclaimed } from './session-constraints.ts'
+import { updatePause } from './recovery-options.ts'
+import { sessionPending, stopping, mergeStop } from './claims.ts'
 import { requireSettled } from './observations.ts'
 import { checkedConfig } from './config.ts'
 
@@ -339,8 +341,17 @@ export function create(
       }
       if (other.log[0].actionId === actionId) {
         requireFlow(other.log[0].fingerprint === op.fingerprint, 'ACTION_CONFLICT')
-        if (sid && other.ownerSession === sid && !readBinding(cwd, sid) && other.bindingEpoch === 1 && other.seq === 1)
-          bindIndex(cwd, other)
+        if (sid && other.ownerSession === sid && other.bindingEpoch === 1) {
+          const creating = other.log
+            .slice(1)
+            .every((e) => e.fingerprint === 'stop' || e.fingerprint === 'require-design')
+          if (creating) {
+            if (read(cwd, taskRoot(slug) + '/status.md') === undefined)
+              put(cwd, taskRoot(slug) + '/status.md', summary(other))
+            if (!readBinding(cwd, sid) && canSwitch(cwd, sid, slug)) bindIndex(cwd, other)
+          }
+          completeInheritance(cwd, other, constraints(cwd, sid))
+        }
         return { ...other, replay: { firstSeq: 1, lastSeq: 1 } }
       }
     }
@@ -349,19 +360,50 @@ export function create(
       requireFlow(old.log[0].fingerprint === op.fingerprint, 'ACTION_CONFLICT')
       return { ...old, replay: { firstSeq: 1, lastSeq: 1 } }
     }
-    requireFlow(!sessionPending(cwd, sid), 'STOP_PENDING 核对会话停写')
-    requireFlow(!sid || canSwitch(cwd, sid), 'BINDING_CONFLICT 请先暂停或交接当前任务')
-    const moving = names(cwd, '.flow-neo/runtime')
-      .filter((f) => /^archive-.+\.json$/.test(f))
-      .map((f) => f.slice(8, -5))
-    const slug = safeName(makeSlug(name, [...existing, ...moving]))
-    const w = initial(name, slug, projectId(cwd, true), sid, config, requireDesign, isSimulation(cwd))
-    record(w, op, 'create', 'exploring')
-    read(cwd, taskRoot(slug) + '/workflow.json')
-    mkdirSync(join(cwd, '.flow-neo/tasks'), { recursive: true })
-    mkdirSync(join(cwd, taskRoot(slug)))
-    save(cwd, w)
-    bindIndex(cwd, w)
-    return w
+    // 仅串行化最终发布和会话限制登记。事件在创建前入账，或在绑定可见后重新核对候选。
+    const publish = () => {
+      requireFlow(!sessionPending(cwd, sid), 'STOP_PENDING 核对会话停写')
+      requireFlow(!sid || canSwitch(cwd, sid), 'BINDING_CONFLICT 请先暂停或交接当前任务')
+      const moving = names(cwd, '.flow-neo/runtime')
+        .filter((f) => /^archive-.+\.json$/.test(f))
+        .map((f) => f.slice(8, -5))
+      const slug = safeName(makeSlug(name, [...existing, ...moving]))
+      const view = constraints(cwd, sid)
+      if (view && sid) requireUnclaimed(cwd, sid, view)
+      const w = initial(
+        name,
+        slug,
+        projectId(cwd, true),
+        sid,
+        config,
+        requireDesign || !!view?.requireDesign,
+        isSimulation(cwd),
+      )
+      record(w, op, 'create', 'exploring')
+      if (view) {
+        for (const event of view.events) {
+          if (event.requireDesign || event.level === 'design')
+            w.designReview = { ref: event.ref, revision: 0, minimumRevision: 1 }
+          if (event.level === 'design' && !event.draftFrozen)
+            record(
+              w,
+              { actionId: event.ref, fingerprint: 'require-design' },
+              'require-design',
+              w.state,
+              '承接会话先审要求',
+            )
+          else mergeStop(w, event)
+        }
+        updatePause(cwd, w)
+      }
+      read(cwd, taskRoot(slug) + '/workflow.json')
+      mkdirSync(join(cwd, '.flow-neo/tasks'), { recursive: true })
+      mkdirSync(join(cwd, taskRoot(slug)))
+      save(cwd, w)
+      bindIndex(cwd, w)
+      completeInheritance(cwd, w, view)
+      return w
+    }
+    return sid ? constraintLock(cwd, sid, publish) : publish()
   })
 }

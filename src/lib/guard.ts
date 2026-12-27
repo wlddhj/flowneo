@@ -18,6 +18,7 @@ import { refresh, writable } from './engine.ts'
 import { readBinding, touchBinding } from './tasks.ts'
 import { done, requireFlow, stageOf, type Workflow } from './workflow.ts'
 import { projectLock, hash, json, load, matches, names, put, read, save, taskLock, taskRoot } from './workflow-store.ts'
+import { constraints } from './session-constraints.ts'
 import { checkedConfig } from './config.ts'
 
 export interface ToolInput {
@@ -310,6 +311,8 @@ export function preTool(cwd: string, sid: string | null, input: ToolInput, entry
       return
     }
     if (op.kind === 'read') return
+    const constraint = constraints(cwd, sid)
+    if (constraint && constraint.level !== 'design') return 'STOP_PENDING 本会话有尚未关联的停写，请先核对'
     if (sid && op.paths.length === 1 && op.paths[0] === '.flow-neo/runtime/probe-' + hash(sid)) {
       const path = guardPath(sid)
       projectLock(cwd, () =>
@@ -326,7 +329,11 @@ export function preTool(cwd: string, sid: string | null, input: ToolInput, entry
       return 'FLOWNEO_PROBE 已拒绝探测写入'
     }
     if (!slug || !sid) {
-      projectLock(cwd, () => unbound(cwd, sid, op))
+      projectLock(cwd, () => {
+        const pending = constraints(cwd, sid)
+        requireFlow(!pending || pending.level === 'design', 'STOP_PENDING 请核对会话限制')
+        unbound(cwd, sid, op)
+      })
       return
     }
     return projectLock(cwd, () =>

@@ -59,6 +59,7 @@ const pendingDir = '.flow-neo/runtime/session-stops'
 interface StopEntry extends StopEvent {
   project: string
   session: string
+  termination?: 'cancel' | 'revoke'
   targetDigest?: string
   candidates: { slug: string; taskId: string; epoch: number }[]
   invalid: string[]
@@ -85,6 +86,7 @@ export function queueSessionStop(
   request?: string,
   requireDesign = level === 'design',
   draftFrozen = false,
+  termination?: 'cancel' | 'revoke',
 ) {
   const targetDigest = request && hash(request)
   const found = candidates(cwd, sid, targetDigest)
@@ -97,6 +99,7 @@ export function queueSessionStop(
     level,
     requireDesign,
     targetDigest,
+    ...(termination ? { termination } : {}),
     ...(draftFrozen ? { draftFrozen } : {}),
     ...found,
   }
@@ -165,7 +168,7 @@ export function stopPreview(cwd: string, sid: string) {
   // 带号停写仅匹配登记时的身份。受损候选修复后必须再次核对原编号。
   const applies = (e: StopEntry, w: Workflow) =>
     !e.targetDigest ||
-    e.candidates.some((c) => c.taskId === w.taskId) ||
+    e.candidates.some((c) => c.taskId === w.taskId && c.epoch === w.bindingEpoch) ||
     (e.invalid.includes(w.slug) && hash(operationCode(w)) === e.targetDigest)
   const ids = new Set(pending.flatMap((e) => e.candidates.map((c) => c.taskId)))
   const targets = entries.candidates.flatMap((c) => {

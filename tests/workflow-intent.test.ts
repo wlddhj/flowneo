@@ -1,3 +1,4 @@
+import { constraints } from '../src/lib/session-constraints.ts'
 import { archive } from '../src/lib/archive.ts'
 import { it, expect } from 'vitest'
 import { execFile, execFileSync } from 'node:child_process'
@@ -446,12 +447,14 @@ it('归档事务开始后中断，重投只报告未决，恢复完毕后才显�
   expect(receive().replay?.outcome).toBe('applied')
 })
 
-it('没有绑定也没有候选时不能把未登记的停写回报为已排队', () => {
+it('没有绑定也没有候选时仅在会话限制确实落盘后报告排队', () => {
   const f = fixture()
   f.run()
   send(f.cwd, '请暂停开发', 'stop-unbound', 's2')
   const result = send(f.cwd, '请暂停开发', 'stop-unbound', 's2')
-  expect(result).toContain('rejected')
-  expect(result).not.toContain('queued')
+  expect(result).toContain('queued')
+  expect(constraints(f.cwd, 's2')?.events).toHaveLength(1)
+  expect(constraints(f.cwd, 's1')).toBeUndefined()
+  expect(stopPreview(f.cwd, 's2')).toBeUndefined()
   expect(f.current().holds).toEqual([])
 })

@@ -1,3 +1,4 @@
+import { releasedConstraint } from './session-constraints.ts'
 import { version } from '../../package.json'
 import { randomUUID } from 'node:crypto'
 import {
@@ -170,7 +171,10 @@ export function reliableId(delivery: unknown) {
 function recoveryPath(id: string, fingerprint: string) {
   return '.flow-neo/runtime/stop-recovery/' + hash([id, fingerprint]) + '.json'
 }
-function recovered(cwd: string, id: string, fingerprint: string) {
+function recovered(cwd: string, sid: string, id: string, fingerprint: string): Receipt | undefined {
+  const ref = hash([id, 'stop', fingerprint])
+  if (releasedConstraint(cwd, sid, ref))
+    return { ref, fingerprint, action: 'pause', outcome: 'applied', reason: 'SESSION_CONSTRAINT_RELEASED' }
   const text = read(cwd, recoveryPath(id, fingerprint))
   if (text === undefined) return
   const r: Receipt = JSON.parse(text)
@@ -197,7 +201,7 @@ export function recoverStop(
   return inputLock(cwd, alternate, () => {
     let damaged = false
     try {
-      const existing = recovered(cwd, id, fingerprint)
+      const existing = recovered(cwd, sid, id, fingerprint)
       if (existing) return { ...existing, replayed: true }
     } catch {
       // 备用回执也可能损坏。保留原件，继续从普通回执和任务日志核对。
@@ -262,7 +266,7 @@ export function receiveInput(
   if (deniedRequest) rejectRequest(cwd, sid, deniedRequest, id)
   return inputLock(cwd, id, () => {
     if (reliable && (stop || action === 'cancel' || action === 'revoke')) {
-      const saved = recovered(cwd, id, fingerprint)
+      const saved = recovered(cwd, sid, id, fingerprint)
       if (saved) return { ref: saved.ref, replay: { ...saved, replayed: true } }
     }
     // 投递编号定位主回执，停写事件另含正文摘要。故障和正常通路共用同一事件号，

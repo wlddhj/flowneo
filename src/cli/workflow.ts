@@ -2,6 +2,7 @@ import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { randomUUID } from 'node:crypto'
+import { requiresConfig } from '../lib/action-guidance.ts'
 import { reviewView } from '../lib/review-view.ts'
 import { diagnose } from '../lib/diagnostics.ts'
 import { guardPath, resetProbe, verifyGuard } from '../lib/guard.ts'
@@ -11,6 +12,7 @@ import { command, execute, inspect, refresh, reconciliation } from '../lib/engin
 import { archive } from '../lib/archive.ts'
 import { migrate } from '../lib/migrate.ts'
 import { revision } from '../lib/design.ts'
+import { constraints, releaseConstraint } from '../lib/session-constraints.ts'
 import { reconcileStop, stopPreview } from '../lib/claims.ts'
 import { reserve } from '../lib/input-receipts.ts'
 import { receiptDir, reconcileResult, resultPreview } from '../lib/observations.ts'
@@ -52,6 +54,10 @@ async function ask(cwd: string, w: Workflow, action: Action): Promise<Intent> {
     if (w.holds.includes('unverified-write'))
       process.stderr.write('请先核对已有差异。恢复即接受当前基线，不追认原有写入。\n')
     const view = inspect(cwd, w)
+    const configError = view.blockers.find((b) => b.startsWith('INVALID_CONFIG'))
+    if (configError && requiresConfig(action)) throw Error(configError)
+    if (['approve', 'answer', 'start'].includes(action))
+      requireFlow(view.executableActions.includes(action), 'APPROVAL_REQUIRED ' + view.nextAction)
     process.stderr.write(json({ cwd, ...view, digest: w.design?.digest, scope: w.design?.scope }))
     if (action === 'reconcile') {
       const preview = reconciliation(cwd, w)
@@ -71,8 +77,7 @@ async function ask(cwd: string, w: Workflow, action: Action): Promise<Intent> {
     }
     const label: Partial<Record<Action, string>> = {
       start: '开工',
-      approve: '批准 / 批准并开工 / 按推荐批准 / 按推荐批准并开工',
-      answer: 'Q1 选 A',
+      answer: view.answerableQuestions.map((id) => id + ' 选 选项编号').join(' / ') || '问题编号 选 选项编号',
       keep: '保留',
       move: '归档',
       revoke: '撤回',
@@ -84,7 +89,11 @@ async function ask(cwd: string, w: Workflow, action: Action): Promise<Intent> {
       requireFlow(view.resumeOptions.length, 'RECONCILE_REQUIRED ' + view.nextAction)
       label.resume = view.resumeOptions.map((o) => (o.action === 'resume' ? '恢复' : '仅改方案')).join(' / ')
     }
-    if (action === 'approve' && !w.ownerSession) label.approve = '批准 / 按推荐批准'
+    if (action === 'approve') {
+      const choices = view.openQuestions.length ? ['按推荐批准'] : ['批准', '按推荐批准']
+      if (view.executableActions.includes('approve-start')) choices.push(...choices.map((c) => c + '并开工'))
+      label.approve = choices.join(' / ')
+    }
     const reply = await rl.question('输入动作（' + label[action] + '）和空格及编号 ' + id + '\n')
     if (designOnly && reply === '仅改方案 ' + id) return { action, request: id, designOnly: true }
     const choice = parseIntent(reply)
@@ -92,7 +101,11 @@ async function ask(cwd: string, w: Workflow, action: Action): Promise<Intent> {
       choice &&
         choice.request === id &&
         (action !== 'resume' || view.resumeOptions.some((o) => o.action === 'resume')) &&
-        (choice.action === action || (action === 'approve' && w.ownerSession && choice.action === 'approve-start')),
+        (action !== 'approve' || !view.openQuestions.length || choice.recommend) &&
+        (choice.action === action ||
+          (action === 'approve' &&
+            view.executableActions.includes('approve-start') &&
+            choice.action === 'approve-start')),
       'CANCELLED',
     )
     return choice
@@ -147,13 +160,27 @@ export async function runWorkflow(cwd: string, group: string, args: string[]) {
     requireFlow(rest.length === 1 && flags.size === 1 && id, 'INVALID_ARGUMENT ' + key)
     if (stop) assertSessionId(id)
     requireFlow(process.stdin.isTTY && process.stderr.isTTY, 'INTERACTIVE_REQUIRED 请由用户在独立终端核对')
-    const view = stop ? stopPreview(cwd, id) : resultPreview(cwd, id)
+    const waiting = stop ? constraints(cwd, id) : undefined
+    const view = stop ? (stopPreview(cwd, id) ?? waiting) : resultPreview(cwd, id)
     requireFlow(view, 'INVALID_ARGUMENT 没有待核对的停写')
     const token = view.digest.slice(0, 10).toUpperCase()
     const rl = createInterface({ input: process.stdin, output: process.stderr })
     try {
       process.stderr.write(json({ cwd, ...view }))
+      if (waiting && view === waiting) {
+        const reply = await rl.question(
+          '尚未关联任务的限制。保留请退出。仅解除一项请输入 解除 ' +
+            token +
+            ' 事件序号（从 1 开始）。不会恢复或启动任务。\n',
+        )
+        const prefix = '解除 ' + token + ' '
+        const choice = reply.slice(prefix.length)
+        const event = waiting.events[Number(choice) - 1]
+        requireFlow(reply.startsWith(prefix) && /^[1-9]\d*$/.test(choice) && event, 'CANCELLED')
+        return releaseConstraint(cwd, id, waiting.digest, event.ref)
+      }
       if (stop) {
+        if (waiting) process.stderr.write('另有未关联限制。完成归属核对后请再次查询。\n')
         const reply = await rl.question(
           '核实停写目标。输入 暂停 ' +
             token +

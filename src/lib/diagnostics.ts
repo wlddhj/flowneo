@@ -1,3 +1,4 @@
+import { constraints } from './session-constraints.ts'
 import { stopPreview } from './claims.ts'
 import { resultHolds } from './observations.ts'
 import { inputCoverage, inputEvidence } from './input-receipts.ts'
@@ -216,6 +217,9 @@ export function diagnose(cwd: string, session: string | null, slug?: string, rep
   if (historyAlerts.length) issues.push('LATE_RESULT 历史任务收到新证据，请查阅 historyAlerts 并另行核对，不改动历史')
   const unresolved = resultHolds(cwd)
   const exceptions = unresolved.length
+  const sessionConstraints = constraints(cwd, session)
+  if (sessionConstraints)
+    issues.push('SESSION_CONSTRAINT 有未关联的会话限制，请核对后新建或执行 task reconcile-stop --session ' + session)
   const sessionStop = session ? stopPreview(cwd, session) : undefined
   if (sessionStop) issues.push('STOP_PENDING 请在独立终端执行 task reconcile-stop --session ' + session)
   if (exceptions)
@@ -238,6 +242,7 @@ export function diagnose(cwd: string, session: string | null, slug?: string, rep
     installations,
     historyAlerts,
     sessionStop,
+    sessionConstraints,
     unassigned: unresolved,
     inputCoverage: input,
     inputEvidence: evidence,

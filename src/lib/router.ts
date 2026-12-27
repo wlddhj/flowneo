@@ -1,6 +1,8 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { load, read, operationCode, summary, taskRoot, taskLock, matches } from './workflow-store.ts'
+import { startupGuidance } from './action-guidance.ts'
+import { constraints } from './session-constraints.ts'
+import { load, read, taskRoot, taskLock, matches } from './workflow-store.ts'
 import { inspect, refresh } from './engine.ts'
 import { sessionPending } from './claims.ts'
 import { stageOf } from './workflow.ts'
@@ -24,14 +26,21 @@ export function routerPath(cwd: string, pluginRoot?: string): string | null {
 const RE_TASK = /^task:\s*(.*)$/m
 const RE_STAGE = /^stage:\s*(.*)$/m
 
-export function readStatus(cwd: string, slug: string): TaskStatus | null {
+export function readStatus(cwd: string, slug: string, sid?: string): TaskStatus | null {
   if (read(cwd, taskRoot(slug) + '/workflow.json') !== undefined || managedTraces(cwd, taskRoot(slug))) {
     const w = load(cwd, slug)
     return {
       task: w.task,
       slug,
       stage: String(stageOf(w)),
-      raw: summary(w) + '当前操作号 ' + operationCode(w) + '\n',
+      raw:
+        [
+          'task: ' + w.task,
+          'slug: ' + w.slug,
+          'stage: ' + stageOf(w),
+          '状态 ' + w.state + ' · seq ' + w.seq + ' · R' + w.revision,
+          sid ? startupGuidance(cwd, w, sid) : '请先核对 task status ' + slug + ' --read-only',
+        ].join('\n') + '\n',
     }
   }
   const raw = read(cwd, taskRoot(slug) + '/status.md')
@@ -87,9 +96,11 @@ export function buildSessionContext(cwd: string, pluginRoot: string | undefined,
   const sessionBlock = (bound: string) =>
     `<FLOWNEO_SESSION>\nsession_id: ${sid}\nbound: ${bound}\ncli: ${cli}\n</FLOWNEO_SESSION>`
   try {
+    if (sessionId && (constraints(cwd, sessionId) || sessionPending(cwd, sessionId)))
+      return head + '\n' + sessionBlock('pending') + '\n会话限制待核对，先运行 doctor --session ' + sessionId
     const slug = sessionId ? readBinding(cwd, sessionId) : null
     if (slug) {
-      const status = readStatus(cwd, slug)
+      const status = readStatus(cwd, slug, sessionId!)
       if (status) return `${head}\n\n${sessionBlock(slug)}\n\n<FLOWNEO_STATUS>\n${status.raw}\n</FLOWNEO_STATUS>`
     }
   } catch {
@@ -101,6 +112,8 @@ export function buildSessionContext(cwd: string, pluginRoot: string | undefined,
 /** 按项目配置和会话进度构造提醒。讨论由 01 技能主持，Hook 不派发代理。 */
 export function buildTurnReminder(cwd: string, sessionId: string | null): string {
   const config = readConfig(cwd)
+  if (sessionId && constraints(cwd, sessionId))
+    return '【FlowNeo】未关联会话限制，请核对 doctor --session ' + sessionId + '，显式新建承接或在独立终端逐项核对。'
   if (sessionId && sessionPending(cwd, sessionId))
     return '【FlowNeo】会话停写待核实，用户请在独立终端执行 task reconcile-stop --session ' + sessionId
   const slug = sessionId ? readBinding(cwd, sessionId) : null
@@ -128,8 +141,12 @@ export function buildTurnReminder(cwd: string, sessionId: string | null): string
         ' · ' +
         view.nextAction +
         (view.effectiveStopLevel ? ' · 停写层级 ' + view.effectiveStopLevel : '') +
-        ' · 请求 ' +
-        view.requestId +
+        (view.channels.hostInput &&
+        !view.refreshRequired &&
+        !view.blockers.some((b) => b.startsWith('INVALID_CONFIG')) &&
+        view.userRequired.length
+          ? ' · 请求 ' + view.requestId
+          : '') +
         ' · 待答 ' +
         view.openQuestions.join(',') +
         ' · ' +

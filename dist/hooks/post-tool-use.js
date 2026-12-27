@@ -4,7 +4,7 @@ import { readFileSync as readFileSync3, existsSync as existsSync5 } from "node:f
 // src/lib/guard.ts
 import { join as join6 } from "node:path";
 import { existsSync as existsSync4 } from "node:fs";
-import { randomUUID as randomUUID7 } from "node:crypto";
+import { randomUUID as randomUUID8 } from "node:crypto";
 
 // src/lib/design.ts
 import { existsSync as existsSync3, realpathSync, renameSync as renameSync3, readdirSync as readdirSync3, lstatSync as lstatSync3, readFileSync as readFileSync2, rmSync as rmSync5 } from "node:fs";
@@ -130,7 +130,7 @@ function sections(content) {
 }
 
 // src/lib/workflow-store.ts
-import { randomUUID as randomUUID3 } from "node:crypto";
+import { randomUUID as randomUUID4 } from "node:crypto";
 import { existsSync as existsSync2, mkdirSync as mkdirSync3, readdirSync as readdirSync2, rmSync as rmSync4, writeFileSync as writeFileSync3, renameSync as renameSync2 } from "node:fs";
 import { join as join4, resolve } from "node:path";
 
@@ -216,6 +216,39 @@ var nextSteps = {
 
 // src/lib/claims.ts
 var stopDir = (w) => ".flow-neo/runtime/stops/" + w.taskId;
+var pendingDir = ".flow-neo/runtime/session-stops";
+function sessionEntries(cwd) {
+  return names(cwd, pendingDir).filter((f) => f.endsWith(".json")).flatMap((file) => {
+    const raw = read(cwd, pendingDir + "/" + file);
+    if (raw === void 0) return [];
+    requireFlow(raw, "INVALID_STATE \u4F1A\u8BDD\u505C\u5199");
+    const e = JSON.parse(raw);
+    requireFlow(
+      e.project === projectId(cwd) && /^[0-9a-f]{64}$/.test(e.ref) && file === e.ref + ".json" && /^[0-9a-f]{64}$/.test(e.session) && (e.targetDigest === void 0 || /^[0-9a-f]{64}$/.test(e.targetDigest)) && validStop(e) && Array.isArray(e.candidates) && e.candidates.every(
+        (c) => typeof c?.taskId === "string" && typeof c.slug === "string" && Number.isSafeInteger(c.epoch)
+      ) && Array.isArray(e.invalid) && e.invalid.every((s) => typeof s === "string"),
+      "INVALID_STATE \u4F1A\u8BDD\u505C\u5199"
+    );
+    return [e];
+  });
+}
+function sessionStopIndex(cwd) {
+  const index2 = /* @__PURE__ */ new Map();
+  for (const event of sessionEntries(cwd)) {
+    const keys = [
+      "sid:" + event.session,
+      ...event.candidates.map((c) => "task:" + c.taskId),
+      ...event.invalid.map((s) => "invalid:" + s)
+    ];
+    if (!event.targetDigest) keys.push("owner:" + event.session);
+    for (const k of keys) {
+      const items = index2.get(k) ?? [];
+      items.push(event);
+      index2.set(k, items);
+    }
+  }
+  return index2;
+}
 function stops(cwd, w) {
   return names(cwd, stopDir(w)).filter((f) => f.endsWith(".json"));
 }
@@ -294,6 +327,74 @@ function parseSessionId(input2) {
   }
 }
 
+// src/lib/recovery-options.ts
+import { randomUUID as randomUUID3 } from "node:crypto";
+function nextReason(w) {
+  return w.holds.includes("unverified-write") ? "unverified-write" : w.holds.find((h) => h !== "paused" && h !== "handoff") ?? (w.holds.includes("handoff") ? "handoff" : w.holds[0]);
+}
+function stopContext(cwd, w, pendingPaths = [], live) {
+  try {
+    const scope = w.design?.scope ?? w.prior?.scope ?? [];
+    const current = live ?? tree(cwd, [.../* @__PURE__ */ new Set([...scope, ...pendingPaths])]);
+    const before = pendingTree(cwd, w) ?? (w.checks.baseline ? JSON.parse(w.checks.baseline) : void 0);
+    return {
+      treeDigest: hash(current),
+      changes: before ? differences(before, current) : void 0,
+      ...scope.length && !before ? { unknown: "\u7F3A\u5C11\u539F\u59CB\u8DEF\u5F84\u660E\u7EC6\uFF0C\u4EC5\u53EF\u6838\u5BF9\u5F53\u524D\u73B0\u573A", currentPaths: Object.keys(current).sort() } : {},
+      baselineAt: w.design && w.log[(w.execution?.startSeq ?? w.design.submittedSeq) - 1]?.at
+    };
+  } catch {
+    return { treeDigest: void 0, unavailable: "WORKTREE_UNAVAILABLE \u8BF7\u6838\u5BF9\u8303\u56F4\u3001\u6587\u4EF6\u7C7B\u578B\u6216\u5386\u53F2\u4F9D\u636E" };
+  }
+}
+function pauseObservation(cwd, w, live) {
+  let context;
+  let events;
+  try {
+    context = stopContext(cwd, w, [], live);
+    events = hash(pendingEvidence(cwd, w));
+  } catch {
+    context = { treeDigest: void 0, unavailable: "EVIDENCE_UNAVAILABLE" };
+    events = "invalid";
+  }
+  const signature = () => hash([
+    w.taskId,
+    w.seq,
+    w.ownerSession,
+    w.bindingEpoch,
+    w.state,
+    w.revision,
+    w.execution?.runId,
+    w.holds,
+    ...w.draftFrozen || w.holds.length > 1 ? [w.draftFrozen, w.stopLevel, nextReason(w), w.designReview] : [],
+    context,
+    events
+  ]);
+  return { context, signature };
+}
+function updatePause(cwd, w, external = false) {
+  if (!w.holds.includes("paused")) {
+    delete w.stopLevel;
+    delete w.draftFrozen;
+    delete w.pauseNote;
+  }
+  if (!w.holds.length || done(w)) {
+    delete w.pause;
+    return;
+  }
+  const { context, signature } = pauseObservation(cwd, w);
+  if (w.pause?.signature === signature()) return;
+  if (external)
+    record(w, { actionId: randomUUID3(), fingerprint: signature() }, "checkpoint", w.state, "\u73B0\u573A\u6216\u6838\u5BF9\u5BF9\u8C61\u5DF2\u53D8\u5316");
+  w.pause = {
+    id: requestCode(),
+    at: (/* @__PURE__ */ new Date()).toISOString(),
+    reason: nextReason(w),
+    signature: signature(),
+    ...context
+  };
+}
+
 // src/lib/config.ts
 var DEFAULT_CONFIG = {
   reminders: { perTurn: true },
@@ -360,7 +461,7 @@ function names(cwd, relative2) {
 function lock(cwd, name, run) {
   const rel = ".flow-neo/runtime/" + name + ".lock";
   const path = join4(cwd, rel);
-  const body = json({ pid: process.pid, id: randomUUID3() });
+  const body = json({ pid: process.pid, id: randomUUID4() });
   const start = Date.now();
   for (; ; ) {
     requireFlow(Date.now() - start < 1200, "LOCK_BUSY " + name);
@@ -372,7 +473,7 @@ function lock(cwd, name, run) {
       } catch (error) {
         if (error.code === "ESRCH" && read(cwd, rel) === old) {
           try {
-            renameSync2(path, path + "." + randomUUID3() + ".stale");
+            renameSync2(path, path + "." + randomUUID4() + ".stale");
           } catch (e) {
             if (e.code !== "ENOENT") throw e;
           }
@@ -419,7 +520,7 @@ function projectId(cwd, create = false) {
   const rel = ".flow-neo/runtime/project-id";
   const id = read(cwd, rel);
   if (!id && create && id === void 0) {
-    const value = randomUUID3();
+    const value = randomUUID4();
     put(cwd, rel, value);
     return value;
   }
@@ -625,7 +726,7 @@ function drift(cwd, w) {
 }
 
 // src/lib/observations.ts
-import { randomUUID as randomUUID4 } from "node:crypto";
+import { randomUUID as randomUUID5 } from "node:crypto";
 var index = (sid, id) => ".flow-neo/runtime/calls/" + hash([sid, id]) + ".json";
 var unmatchedPath = (sid, id) => ".flow-neo/runtime/unassigned/" + hash([sid, id]) + ".json";
 var alreadyUnassigned = (cwd, sid, id) => read(cwd, unmatchedPath(sid, id)) !== void 0;
@@ -762,7 +863,7 @@ function resultPaths(cwd, input2, op) {
   return [.../* @__PURE__ */ new Set([...op.paths, ...classifyResult(cwd, input2, op).reported])];
 }
 function unassigned(cwd, sid, input2, op) {
-  const id = hash(input2.tool_use_id || randomUUID4());
+  const id = hash(input2.tool_use_id || randomUUID5());
   const path = unmatchedPath(sid, id);
   const { result, reported } = classifyResult(cwd, input2, op);
   const value = {
@@ -850,7 +951,7 @@ function receive(cwd, root, w, sid, input2, op, id) {
   if (conflict || w.state !== "implementing") {
     if (!w.holds.includes("unverified-write")) {
       w.holds.push("unverified-write");
-      record(w, { actionId: randomUUID4(), fingerprint: result }, "hold", w.state, "\u5DE5\u5177\u7ED3\u679C\u5F52\u5C5E\u51B2\u7A81");
+      record(w, { actionId: randomUUID5(), fingerprint: result }, "hold", w.state, "\u5DE5\u5177\u7ED3\u679C\u5F52\u5C5E\u51B2\u7A81");
     }
     return "FlowNeo \u5199\u5165\u8BC1\u636E\u5F02\u5E38\uFF0C\u5DF2\u6682\u505C\u3002\u8BF7\u6838\u5BF9\u5DEE\u5F02\u540E\u51B3\u5B9A\u662F\u5426\u6062\u590D\u3002";
   }
@@ -953,16 +1054,11 @@ function resultHolds(cwd, ranges) {
   });
 }
 
-// src/lib/recovery-options.ts
-function nextReason(w) {
-  return w.holds.includes("unverified-write") ? "unverified-write" : w.holds.find((h) => h !== "paused" && h !== "handoff") ?? (w.holds.includes("handoff") ? "handoff" : w.holds[0]);
-}
-
 // src/lib/engine.ts
-import { randomUUID as randomUUID6 } from "node:crypto";
+import { randomUUID as randomUUID7 } from "node:crypto";
 
 // src/lib/input-receipts.ts
-import { randomUUID as randomUUID5 } from "node:crypto";
+import { randomUUID as randomUUID6 } from "node:crypto";
 var deniedPath = (project, sid, request) => ".flow-neo/runtime/rejected/" + hash([project, sid, request]) + ".json";
 function rejected(cwd, w, request) {
   return !!(request && w.ownerSession && read(cwd, deniedPath(w.projectId, w.ownerSession, request)) !== void 0);
@@ -977,79 +1073,20 @@ function refreshRejected(cwd, w) {
       w.attempt = latest.attempt;
       return;
     }
-    const attempt = { request, ref: hash(["rejected", w.taskId, request]), token: randomUUID5() };
+    const attempt = { request, ref: hash(["rejected", w.taskId, request]), token: randomUUID6() };
     put(cwd, attemptFile(w), json(attempt));
     w.attempt = attempt;
   });
 }
+
+// src/lib/approval.ts
+var code = operationCode;
 
 // src/lib/engine.ts
 function legacyGap(w) {
   if (w.batches !== void 0 || done(w)) return;
   w.legacyGap = legacyIssue(w);
   w.batches = [];
-}
-function stopContext(cwd, w, pendingPaths = [], live) {
-  try {
-    const scope = w.design?.scope ?? w.prior?.scope ?? [];
-    const current = live ?? tree(cwd, [.../* @__PURE__ */ new Set([...scope, ...pendingPaths])]);
-    const before = pendingTree(cwd, w) ?? (w.checks.baseline ? JSON.parse(w.checks.baseline) : void 0);
-    return {
-      treeDigest: hash(current),
-      changes: before ? differences(before, current) : void 0,
-      ...scope.length && !before ? { unknown: "\u7F3A\u5C11\u539F\u59CB\u8DEF\u5F84\u660E\u7EC6\uFF0C\u4EC5\u53EF\u6838\u5BF9\u5F53\u524D\u73B0\u573A", currentPaths: Object.keys(current).sort() } : {},
-      baselineAt: w.design && w.log[(w.execution?.startSeq ?? w.design.submittedSeq) - 1]?.at
-    };
-  } catch {
-    return { treeDigest: void 0, unavailable: "WORKTREE_UNAVAILABLE \u8BF7\u6838\u5BF9\u8303\u56F4\u3001\u6587\u4EF6\u7C7B\u578B\u6216\u5386\u53F2\u4F9D\u636E" };
-  }
-}
-function pauseObservation(cwd, w, live) {
-  let context;
-  let events;
-  try {
-    context = stopContext(cwd, w, [], live);
-    events = hash(pendingEvidence(cwd, w));
-  } catch {
-    context = { treeDigest: void 0, unavailable: "EVIDENCE_UNAVAILABLE" };
-    events = "invalid";
-  }
-  const signature = () => hash([
-    w.taskId,
-    w.seq,
-    w.ownerSession,
-    w.bindingEpoch,
-    w.state,
-    w.revision,
-    w.execution?.runId,
-    w.holds,
-    ...w.draftFrozen || w.holds.length > 1 ? [w.draftFrozen, w.stopLevel, nextReason(w), w.designReview] : [],
-    context,
-    events
-  ]);
-  return { context, signature };
-}
-function updatePause(cwd, w, external = false) {
-  if (!w.holds.includes("paused")) {
-    delete w.stopLevel;
-    delete w.draftFrozen;
-    delete w.pauseNote;
-  }
-  if (!w.holds.length || done(w)) {
-    delete w.pause;
-    return;
-  }
-  const { context, signature } = pauseObservation(cwd, w);
-  if (w.pause?.signature === signature()) return;
-  if (external)
-    record(w, { actionId: randomUUID6(), fingerprint: signature() }, "checkpoint", w.state, "\u73B0\u573A\u6216\u6838\u5BF9\u5BF9\u8C61\u5DF2\u53D8\u5316");
-  w.pause = {
-    id: requestCode(),
-    at: (/* @__PURE__ */ new Date()).toISOString(),
-    reason: nextReason(w),
-    signature: signature(),
-    ...context
-  };
 }
 function rememberRun(cwd, w) {
   try {
@@ -1059,11 +1096,11 @@ function rememberRun(cwd, w) {
   }
 }
 function refresh(cwd, w) {
-  refreshRejected(cwd, w);
+  if (rejected(cwd, w, code(w)) && !sessionStopIndex(cwd).has("invalid:" + w.slug)) refreshRejected(cwd, w);
   if (done(w)) return;
   const seq = w.seq;
   if (w.stopLevel === "design" && !w.designReview) {
-    const ref = randomUUID6();
+    const ref = randomUUID7();
     requestReview(cwd, w, ref);
     record(w, { actionId: ref, fingerprint: "require-design" }, "require-design", w.state, "\u4FDD\u7559\u65E7\u7248\u91CD\u5BA1\u8981\u6C42");
   }
@@ -1097,7 +1134,7 @@ function refresh(cwd, w) {
   if (stage) {
     legacyGap(w);
     rememberRun(cwd, w);
-    invalidate(w, { actionId: randomUUID6(), fingerprint: "drift" }, stage, "\u9700\u6C42\u3001\u65B9\u6848\u6216\u5FEB\u7167\u5DF2\u53D8\u66F4");
+    invalidate(w, { actionId: randomUUID7(), fingerprint: "drift" }, stage, "\u9700\u6C42\u3001\u65B9\u6848\u6216\u5FEB\u7167\u5DF2\u53D8\u66F4");
   } else if (w.design && w.checks.pending && !w.holds.includes("unverified-write")) {
     let current;
     try {
@@ -1109,7 +1146,7 @@ function refresh(cwd, w) {
       w.holds.push("unverified-write");
       record(
         w,
-        { actionId: randomUUID6(), fingerprint: "external-drift" },
+        { actionId: randomUUID7(), fingerprint: "external-drift" },
         "hold",
         w.state,
         "\u6279\u51C6\u524D\u6587\u4EF6\u53D8\u5316\uFF0C\u8BF7\u6838\u5BF9\u5DEE\u5F02"
@@ -1228,7 +1265,7 @@ function postTool(cwd, sid, input2) {
     return;
   }
   return projectLock(cwd, () => {
-    const id = hash(input2.tool_use_id || randomUUID7());
+    const id = hash(input2.tool_use_id || randomUUID8());
     const orphan = input2.tool_use_id && alreadyUnassigned(cwd, sid, id);
     let found;
     try {

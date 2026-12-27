@@ -36,6 +36,13 @@ it('一轮只读取一次相同范围，第二轮仍独立检测外部变化', (
       ['-r', './meter.cjs', resolve('dist/cli.js'), 'task', 'status', 'demo', '--session', 's1', '--read-only'],
       { cwd: f.cwd, encoding: 'utf8', env: { ...process.env, FLOWNEO_TEST_DRIFT: drift } },
     )
+  const startup = spawnSync(process.execPath, ['-r', './meter.cjs', resolve('dist/hooks/session-start.js')], {
+    cwd: f.cwd,
+    input: JSON.stringify({ session_id: 's1' }),
+    encoding: 'utf8',
+  })
+  expect(startup.stdout).toContain('--read-only')
+  expect(read(f.cwd, 'reads')).toBe('0')
   const plain = run('no')
   expect(plain.status).toBe(0)
   expect(read(f.cwd, 'reads')).toBe('200')

@@ -5,6 +5,8 @@ description: FlowNeo 阶段三开发执行。按已批准快照或合法配置�
 
 # 阶段三：分任务编码执行
 
+绑定异常导致撤回或取消未完成时，保持临时停写。用户核对归属后仍需重新取号决定。禁止用修复绑定代替恢复。
+
 排查时使用 task status SLUG --session ID --read-only。refreshRequired 时核对并刷新后再判断，全部停写 编号 命中后按 effectiveStopLevel 停止修改。重审未完成时禁止沿用旧批准。
 
 停写登记异常时立即停手，核对实际限制。根据 resumeOptions 一次处理一个原因，恢复后重查 runId 和 canImplement。撤回或取消登记失败只临时停写。

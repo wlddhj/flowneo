@@ -1,4 +1,5 @@
 import { readFileSync, existsSync } from 'node:fs'
+import { constraintLock, managedProject, retainConstraint } from '../lib/session-constraints.ts'
 import { hookContext } from '../lib/inject.ts'
 import { safeTurnReminder } from '../lib/router.ts'
 import { parseSessionId, readBinding } from '../lib/tasks.ts'
@@ -23,6 +24,7 @@ const cwd = process.cwd()
 let sessionId: string | null = null
 let message = ''
 let queued = false
+let retained = false
 let stopping = false
 function processInput(sid: string, prompt: string, delivery: unknown) {
   const intent = parseIntent(prompt)
@@ -39,20 +41,25 @@ function processInput(sid: string, prompt: string, delivery: unknown) {
     w = undefined
   }
   const rememberDesign = () => put(cwd, '.flow-neo/runtime/input-' + hash(sid) + '.json', json({ design: true }))
-  if (!w && !existsSync('.flow-neo/runtime/project-id')) {
+  const terminating = intent?.action === 'cancel' || intent?.action === 'revoke'
+  const unassignedTermination = !w && terminating
+  if (!w && !existsSync('.flow-neo/runtime/project-id') && (intent || !managedProject(cwd))) {
     if (design) rememberDesign()
+    const warn =
+      (stopping && (restriction.level !== 'design' || restriction.draftFrozen)) ||
+      intent?.action === 'pause' ||
+      terminating
     stopping = false
-    return ''
+    return warn ? '停写未能登记，尚无可核实的项目或目标。请立即停手并核对入口。' : ''
   }
   const level = intent?.allFiles ? 'all-files' : restriction.level
-  stopping = stopping || (intent?.action === 'pause' && (!w || code(w) === intent.request))
+  stopping = stopping || unassignedTermination || (intent?.action === 'pause' && (!w || code(w) === intent.request))
   if (!intent && !stopping) {
     if (!w && design) rememberDesign()
     if (w && !done(w) && /(?:批准|确认|开工|归档).*[0-9A-F]{10}/u.test(prompt))
       return '本次输入未匹配完整命令，没有生效。请核对当前任务和最新编号，单独回复“批准 编号”或“开工 编号”，或在独立终端确认。'
     return ''
   }
-  const terminating = intent?.action === 'cancel' || intent?.action === 'revoke'
   function registerStop(ref: string) {
     if (w) {
       try {
@@ -73,7 +80,28 @@ function processInput(sid: string, prompt: string, delivery: unknown) {
       }
       w = undefined
     }
-    return (queued = queueSessionStop(cwd, sid, ref, level, intent?.request, design, restriction.draftFrozen))
+    // 在拒绝旧号之前按原号固定候选，否则刷新可能先换号。带号操作不得转到将来新建的任务。
+    const register = () =>
+      queueSessionStop(
+        cwd,
+        sid,
+        ref,
+        level,
+        intent?.request,
+        design,
+        restriction.draftFrozen,
+        unassignedTermination ? (intent.action === 'cancel' ? 'cancel' : 'revoke') : undefined,
+      )
+    if (intent) {
+      queued = register()
+      if (unassignedTermination && intent.request) rejectRequest(cwd, sid, intent.request, ref)
+      return queued
+    }
+    return (queued = constraintLock(
+      cwd,
+      sid,
+      () => register() || (retained = retainConstraint(cwd, sid, ref, level, design, restriction.draftFrozen)),
+    ))
   }
   function failRegistration(error: unknown): string {
     if (stopping || (terminating && (!w || intent.request === code(w)))) {
@@ -120,7 +148,7 @@ function processInput(sid: string, prompt: string, delivery: unknown) {
       stopping ? registerStop : undefined,
       // 已预留但尚未发布的号也会与当前号不同。已绑定请求交由预留机制判定，
       // 否则并发重投会把首次合法操作当成“绑定异常”撤销。
-      !w && intent?.action !== 'pause' ? intent?.request : undefined,
+      !w && !unassignedTermination && intent?.action !== 'pause' ? intent?.request : undefined,
     )
   } catch (error) {
     return failRegistration(error)
@@ -135,9 +163,18 @@ function processInput(sid: string, prompt: string, delivery: unknown) {
   }
   const { ref, finish } = entry
   if (!w) {
-    if (design) rememberDesign()
+    if (retained) {
+      finish(undefined)
+      return '已登记本会话的任务前限制，显式新建时承接。请用 doctor --session ' + sid + ' 核对。'
+    }
     if (!queued) stopping = false
     finish(undefined, 'BINDING_CONFLICT')
+    if (unassignedTermination)
+      return queued
+        ? 'BINDING_CONFLICT 已临时停写，终止操作未完成。请在独立终端执行 flowneo task reconcile-stop --session ' +
+            sid +
+            '，核对后重新取号。'
+        : 'BINDING_CONFLICT 未匹配当前编号，未执行终止或停写，请核对归属。'
     return queued
       ? '已登记停写，归属待核实。请在独立终端执行 flowneo task reconcile-stop --session ' + sid
       : intent?.action === 'pause'
@@ -215,6 +252,12 @@ try {
   sessionId = parseSessionId(raw)
   const input = JSON.parse(raw)
   const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : ''
+  if (
+    !sessionId &&
+    prompt &&
+    (stopRequested(prompt) || ['pause', 'cancel', 'revoke'].includes(parseIntent(prompt)?.action ?? ''))
+  )
+    message = '停写未能登记，缺少可信会话，请立即停手并核对入口。'
   if (sessionId && prompt) {
     if (existsSync('.flow-neo/runtime/project-id')) {
       try {

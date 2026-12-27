@@ -1,4 +1,6 @@
-import { nextReason, recoveryOptions } from './recovery-options.ts'
+import { answerable, questionGuidance, requiresConfig, configIssue, terminalChoice } from './action-guidance.ts'
+import { constraints } from './session-constraints.ts'
+import { recoveryOptions, stopContext, pauseObservation, updatePause } from './recovery-options.ts'
 import { acceptanceIds } from './schema.ts'
 import { touchBinding } from './tasks.ts'
 import { version } from '../../package.json'
@@ -8,6 +10,7 @@ import {
   mergeStop,
   stopStatus,
   sessionPending,
+  sessionStopIndex,
   occupation,
   occupationReason,
   protectedStage,
@@ -47,8 +50,6 @@ import {
   beginBatch,
   changeSet,
   closeBatch,
-  differences,
-  pendingTree,
   artifact,
   drift,
   files,
@@ -158,24 +159,6 @@ function legacyGap(w: Workflow) {
   w.batches = []
 }
 
-function stopContext(cwd: string, w: Workflow, pendingPaths: string[] = [], live?: ReturnType<typeof tree>) {
-  try {
-    // 撤回或设计失效会清空活动授权，核对未返回的写入仍须覆盖原来的文件。
-    const scope = w.design?.scope ?? w.prior?.scope ?? []
-    const current = live ?? tree(cwd, [...new Set([...scope, ...pendingPaths])])
-    const before = pendingTree(cwd, w) ?? (w.checks.baseline ? JSON.parse(w.checks.baseline) : undefined)
-    return {
-      treeDigest: hash(current),
-      changes: before ? differences(before, current) : undefined,
-      ...(scope.length && !before
-        ? { unknown: '缺少原始路径明细，仅可核对当前现场', currentPaths: Object.keys(current).sort() }
-        : {}),
-      baselineAt: w.design && w.log[(w.execution?.startSeq ?? w.design.submittedSeq) - 1]?.at,
-    }
-  } catch {
-    return { treeDigest: undefined, unavailable: 'WORKTREE_UNAVAILABLE 请核对范围、文件类型或历史依据' }
-  }
-}
 export function reconciliation(cwd: string, w: Workflow) {
   const items = pendingEvidence(cwd, w)
   const context =
@@ -199,55 +182,6 @@ export function reconciliation(cwd: string, w: Workflow) {
   const digest = hash([w.taskId, w.seq, w.bindingEpoch, w.state, w.execution?.runId, w.holds, context, items])
   return { items, pendingCalls: groupCalls(items), context, digest }
 }
-function pauseObservation(cwd: string, w: Workflow, live?: ReturnType<typeof tree>) {
-  let context: ReturnType<typeof stopContext>
-  let events: string
-  try {
-    context = stopContext(cwd, w, [], live)
-    events = hash(pendingEvidence(cwd, w))
-  } catch {
-    context = { treeDigest: undefined, unavailable: 'EVIDENCE_UNAVAILABLE' }
-    events = 'invalid'
-  }
-  const signature = () =>
-    hash([
-      w.taskId,
-      w.seq,
-      w.ownerSession,
-      w.bindingEpoch,
-      w.state,
-      w.revision,
-      w.execution?.runId,
-      w.holds,
-      ...(w.draftFrozen || w.holds.length > 1 ? [w.draftFrozen, w.stopLevel, nextReason(w), w.designReview] : []),
-      context,
-      events,
-    ])
-  return { context, signature }
-}
-function updatePause(cwd: string, w: Workflow, external = false) {
-  if (!w.holds.includes('paused')) {
-    delete w.stopLevel
-    delete w.draftFrozen
-    delete w.pauseNote
-  }
-  if (!w.holds.length || done(w)) {
-    delete w.pause
-    return
-  }
-  const { context, signature } = pauseObservation(cwd, w)
-  if (w.pause?.signature === signature()) return
-  if (external)
-    record(w, { actionId: randomUUID(), fingerprint: signature() }, 'checkpoint', w.state, '现场或核对对象已变化')
-  w.pause = {
-    id: requestCode(),
-    at: new Date().toISOString(),
-    reason: nextReason(w),
-    signature: signature(),
-    ...context,
-  }
-}
-
 function rememberRun(cwd: string, w: Workflow) {
   try {
     closeBatch(cwd, w)
@@ -258,6 +192,11 @@ function rememberRun(cwd: string, w: Workflow) {
 
 export function inspect(cwd: string, w: Workflow, viewer: string | null = w.ownerSession) {
   const blockers = [...w.holds]
+  const invalidConfig = configIssue(cwd)
+  if (invalidConfig) blockers.push(invalidConfig)
+  const sessionConstraints = constraints(cwd, viewer)
+  const constrained = !!sessionConstraints && viewer === w.ownerSession
+  if (constrained) blockers.push('SESSION_CONSTRAINT')
   const stops = done(w) ? undefined : stopStatus(cwd, w)
   // 同一轮 inspect 中仅复用活动设计的完整现场。第二轮和执行前重新读盘。
   let liveTree: ReturnType<typeof tree> | undefined
@@ -330,8 +269,7 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
   if (w.state === 'approved') blockers.push('START_REQUIRED')
   if (w.state === 'implementing' || w.state === 'approved') {
     try {
-      checkedConfig(cwd)
-      if (!w.holds.length) {
+      if (!invalidConfig && !w.holds.length) {
         if (w.state === 'implementing') writable(cwd, w, !!changes)
         else checkStart(cwd, w)
       }
@@ -352,6 +290,8 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
   const resumeOptions = recoveryOptions(
     w,
     !bound ||
+      !!invalidConfig ||
+      constrained ||
       needsReview ||
       !!unresolved.length ||
       damaged ||
@@ -362,6 +302,9 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
     guarded,
   )
   const executable = available.filter((action) => {
+    if (invalidConfig && requiresConfig(action)) return false
+    if (sessionConstraints && (action === 'bind' || (constrained && !['pause', 'cancel', 'revoke'].includes(action))))
+      return false
     if (reviewRequired && ['start', 'return', 'finish', 'pass'].includes(action)) return false
     if (action === 'answer' && !w.design?.questions.length) return false
     if (
@@ -416,6 +359,9 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
       return sessionPending(cwd, w.ownerSession, w)
         ? '会话停写待核实，请运行 doctor --session ' + (w.ownerSession ?? 'ID') + '，在独立终端执行 task reconcile-stop'
         : '停写已登记，请稍后查询任务状态'
+    if (constrained || (sessionConstraints && !w.ownerSession && !done(w)))
+      return '请先核对未关联的会话限制，执行 doctor --session ' + viewer
+    if (invalidConfig && !done(w)) return '请先修正项目配置 ' + invalidConfig + '，再执行 doctor 核对。'
     if (!done(w) && binding === 'matched' && !bound)
       return role === 'observer'
         ? '当前为旁观查询，请带原会话 --session SID 查看可执行操作。'
@@ -428,6 +374,7 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
     if (!w.ownerSession && !done(w))
       return (
         '当前文稿未绑定。' +
+        (executable.includes('answer') && !executable.includes('approve') ? questionGuidance(w, false) + '。' : '') +
         (executable.includes('approve') ? '可在独立终端单独批准。' : '') +
         '开工前请核对并执行 task bind ' +
         w.slug +
@@ -471,8 +418,8 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
       return invalidProof ? '送审凭据损坏，请核对后退回 03 重新送审' : '成果改变，请退回 03 重新验证'
     }
     if (blockers.some((b) => b.includes('OUT_OF_SCOPE'))) return '请先解决范围占用冲突'
-    if (evidence.status !== 'observed' && executable.includes('answer') && !executable.includes('approve'))
-      return '请用户先在独立终端执行 flowneo design answer ' + w.slug
+    if (executable.includes('answer') && !executable.includes('approve'))
+      return questionGuidance(w, evidence.status === 'observed')
     if (evidence.status !== 'observed' && executable.includes('approve'))
       return '展示完整设计。当前会话缺少同版输入观测，请用户在独立终端执行 flowneo design approve ' + w.slug
     if (evidence.status !== 'observed' && executable.includes('start'))
@@ -508,6 +455,8 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
     answers: w.design?.answers,
     decision: w.decision,
     openQuestions: openQuestions(w.design),
+    answerableQuestions: executable.includes('answer') ? answerable(w).map((q) => q.id) : [],
+    sessionConstraints,
     waitingFor: Object.fromEntries(
       (w.design?.questions ?? []).flatMap((q) => {
         const missing = q.depends?.filter((id) => !w.design?.answers[id])
@@ -572,16 +521,7 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
     requireDesign: !!(w.designReview || stops?.requireDesign || w.stopLevel === 'design'),
     stopLevel: w.stopLevel ?? (w.holds.includes('paused') ? 'unknown' : undefined),
     channels: { hostInput: evidence.status === 'observed' && role === 'owner' && bound, independentTerminal: true },
-    terminalAction:
-      bound && executable.includes('approve')
-        ? 'flowneo design approve ' + w.slug
-        : bound && executable.includes('answer')
-          ? 'flowneo design answer ' + w.slug
-          : bound && executable.includes('start')
-            ? 'flowneo task start ' + w.slug
-            : bound && executable.includes('resume')
-              ? 'flowneo task resume ' + w.slug
-              : undefined,
+    terminalAction: bound ? terminalChoice(w.slug, executable) : undefined,
     boundaryBlockers: reasons,
     replay: w.replay,
   }
@@ -589,7 +529,8 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
 
 // 拒绝过期操作之前，先单独保存失效事件或新的现场核对编号。
 export function refresh(cwd: string, w: Workflow) {
-  refreshRejected(cwd, w)
+  // 损坏候选修复后需要用原号归属核对。会话停写尚未处理时不能先刷新该号。
+  if (rejected(cwd, w, code(w)) && !sessionStopIndex(cwd).has('invalid:' + w.slug)) refreshRejected(cwd, w)
   if (done(w)) return
   const seq = w.seq
   // 升级时只依据仍在生效的明确 design 暂停，不能从历史文本推断意图。
@@ -787,7 +728,8 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
           'BINDING_CONFLICT',
         )
       }
-      if (!['pause', 'cancel', 'revoke'].includes(action)) checkedConfig(cwd)
+      if (requiresConfig(action)) checkedConfig(cwd)
+      if (!stopping && w.ownerSession) requireFlow(!constraints(cwd, w.ownerSession), 'STOP_PENDING 未关联限制')
       touchBinding(cwd, w, session)
       if (!stopping && !done(w)) adoptBatch(cwd, w)
       const user = () => {
@@ -801,7 +743,7 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
         case 'bind': {
           requireFlow(session, 'BINDING_CONFLICT')
           if (w.ownerSession && !matches(cwd, w, session)) user()
-          requireFlow(!sessionPending(cwd, session), 'STOP_PENDING')
+          requireFlow(!sessionPending(cwd, session) && !constraints(cwd, session), 'STOP_PENDING')
           requireFlow(canSwitch(cwd, session, slug), 'BINDING_CONFLICT 请先暂停当前任务')
           if (matches(cwd, w, session)) return w
           if (protectedStage(w) && !w.holds.length) requireFree(cwd, w)
