@@ -17,7 +17,19 @@ import { claims, stopping, sessionPending, requireFree } from './claims.ts'
 import { refresh, writable } from './engine.ts'
 import { readBinding, touchBinding } from './tasks.ts'
 import { done, requireFlow, stageOf, type Workflow } from './workflow.ts'
-import { projectLock, hash, json, load, matches, names, put, read, save, taskLock, taskRoot } from './workflow-store.ts'
+import {
+  projectLock,
+  hash,
+  json,
+  load,
+  matches,
+  workflowDirectories,
+  put,
+  read,
+  save,
+  taskLock,
+  taskRoot,
+} from './workflow-store.ts'
 import { creating, pendingUnbound } from './creation-recovery.ts'
 import { constraints } from './session-constraints.ts'
 import { checkedConfig } from './config.ts'
@@ -271,7 +283,7 @@ function check(cwd: string, w: Workflow, sid: string, op: Operation, tool: strin
 function unbound(cwd: string, sid: string | null, op: Operation) {
   requireFlow(!sessionPending(cwd, sid), 'STOP_PENDING 核对会话停写')
   requireResultFree(cwd, op.paths, op.kind !== 'write')
-  for (const slug of names(cwd, '.flow-neo/tasks')) {
+  for (const slug of workflowDirectories(cwd, '.flow-neo/tasks')) {
     let w
     try {
       w = load(cwd, slug)
@@ -316,7 +328,7 @@ export function preTool(cwd: string, sid: string | null, input: ToolInput, entry
         (sid && creating(cwd, sid)) ||
         constraints(cwd, sid) ||
         sessionPending(cwd, sid) ||
-        names(cwd, '.flow-neo/tasks').length
+        workflowDirectories(cwd, '.flow-neo/tasks').length
       )
         throw err
       return
@@ -386,7 +398,11 @@ export function postTool(cwd: string, sid: string | null, input: ToolInput) {
   if (!existsSync(join(cwd, '.flow-neo'))) return
   if (!sid) {
     const op = callbackOperation(cwd, input)
-    if (op.kind === 'write' && names(cwd, '.flow-neo/tasks').length && resultPaths(cwd, input, op).length) {
+    if (
+      op.kind === 'write' &&
+      workflowDirectories(cwd, '.flow-neo/tasks').length &&
+      resultPaths(cwd, input, op).length
+    ) {
       projectLock(cwd, () => unassigned(cwd, '', input, op))
       return 'FlowNeo 回调缺少可信会话，已单独记录。使用 doctor 核对。'
     }
@@ -418,7 +434,7 @@ export function postTool(cwd: string, sid: string | null, input: ToolInput) {
         slug = null
       }
     if (!slug) {
-      if (op.kind === 'write' && names(cwd, '.flow-neo/tasks').length) unassigned(cwd, sid, input, op)
+      if (op.kind === 'write' && workflowDirectories(cwd, '.flow-neo/tasks').length) unassigned(cwd, sid, input, op)
       return
     }
     const root = found?.root ?? taskRoot(slug)

@@ -11,6 +11,7 @@ import {
   json,
   load,
   matches,
+  workflowDirectories,
   names,
   operationCode,
   pastTasks,
@@ -83,7 +84,7 @@ interface StopEntry extends StopEvent {
 function candidates(cwd: string, sid: string, targetDigest?: string) {
   const candidates: StopEntry['candidates'] = []
   const invalid: string[] = []
-  for (const slug of names(cwd, '.flow-neo/tasks')) {
+  for (const slug of workflowDirectories(cwd, '.flow-neo/tasks')) {
     try {
       const w = load(cwd, slug)
       if (w.ownerSession === sid && !done(w) && (!targetDigest || hash(operationCode(w)) === targetDigest))
@@ -544,7 +545,7 @@ export function claims(cwd: string, w: Workflow) {
 export function occupation(cwd: string, w: Workflow, ranges = w.design?.scope ?? [], acquiring = true) {
   if (!ranges.length) return
   let unknown
-  for (const slug of names(cwd, '.flow-neo/tasks')) {
+  for (const slug of workflowDirectories(cwd, '.flow-neo/tasks')) {
     if (slug === w.slug) continue
     try {
       const other = load(cwd, slug)

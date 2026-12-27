@@ -53,3 +53,5 @@ verificationScope=content-only 表示仅核验内容。独立检查 git diff --s
 
 - 代码缺陷用 review return SLUG --to 3 --reason BUG-1。退回 03 修复后重新测试送审。设计问题用 --to 2，范围问题用 --to 1。
 - 通过时在审查结果章节独立写「结论：通过」，再单独写「runId: 当前批次」。执行 review pass SLUG。进入 delivering 后再调用 flowneo-git-archive。
+
+复审时分开核对 taskHealth 的 targetBinding、sessionBinding 与 viewerRole。摘要旧修复标为 superseded 仅代表后续合法状态已取代它，不能推断原修复成功。

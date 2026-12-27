@@ -1,11 +1,10 @@
-import { creationPreview, creationInventory } from './creation-recovery.ts'
+import { priorRepair, repairResult, repairSummary } from './summary-repair.ts'
+import { creationReader, checkCreation, creationPreview, creationInventory } from './creation-recovery.ts'
 import { constraints } from './session-constraints.ts'
 import { stopPreview, sessionStopIndex } from './claims.ts'
 import { resultHolds } from './observations.ts'
 import { inputCoverage, inputEvidence, legacyReview } from './input-receipts.ts'
-import { validDecision } from './approval.ts'
-import { drift, revision } from './design.ts'
-import { randomUUID } from 'node:crypto'
+import { revision } from './design.ts'
 import { version } from '../../package.json'
 import { inspectConfig } from './config.ts'
 import { digest } from './install-files.ts'
@@ -13,17 +12,16 @@ import { HOOKS } from './installer.ts'
 import { coverage, inspect } from './engine.ts'
 import { guardPath } from './guard.ts'
 import { listTasks, readBinding } from './tasks.ts'
-import { done, requireFlow, type Workflow } from './workflow.ts'
+import { done, requireFlow, stageOf } from './workflow.ts'
 import {
+  bindingStatus as ownerIndex,
   bindingFile,
   projectLock,
-  json,
   hash,
   load,
   matches,
   names,
   pastTasks,
-  put,
   read,
   summary,
   taskLock,
@@ -68,39 +66,47 @@ function installation(cwd: string, target: 'claude' | 'codex', issues: string[])
     complete: issues.length === start,
   }
 }
-function taskDetails(cwd: string, slug: string, session: string | null, issues: string[]) {
-  return taskLock(cwd, slug, () => {
-    const root = taskRoot(slug)
-    const w = load(cwd, slug)
-    const expected = summary(w)
-    const original = read(cwd, root + '/status.md')
-    const valid = original === expected || original === summary(w, true)
-    if (!valid) issues.push('SUMMARY_OUTDATED 可执行 doctor --task ' + slug + ' --repair-summary')
-    if (!done(w) && w.ownerSession && !matches(cwd, w, w.ownerSession))
-      issues.push('BINDING_CONFLICT 请核对绑定并显式交接')
-    const current = inspect(cwd, w, session)
-    if (current.pendingEvidence.length)
-      issues.push('RECONCILE_REQUIRED ' + current.pendingEvidence.length + ' 项待核对，请执行 task reconcile ' + slug)
-    for (const b of current.blockers)
-      if (
-        /WORKTREE_UNAVAILABLE|STALE_REQUEST|INVALID_STATE|REJECTED_REQUEST|STOP_PENDING|DESIGN_REVIEW_REQUIRED/.test(b)
-      )
-        issues.push(b)
-    if (read(cwd, '.flow-neo/runtime/archive-' + slug + '.json') !== undefined)
-      issues.push('RECOVERY_REQUIRED 归档事务尚未完成')
-    return {
-      current,
-      summary: valid ? 'current' : 'outdated',
-      preview: !valid ? expected : undefined,
-      backup: undefined as string | undefined,
-      originalDigest: hash(original ?? null),
-      policy: w.policy,
-    }
-  })
+function taskDetails(
+  cwd: string,
+  slug: string,
+  session: string | null,
+  issues: string[],
+  reader: ReturnType<typeof creationReader>,
+) {
+  // 诊断期间不获取会清理失主锁的写锁。回读主状态及摘要，变更时只报告部分结果。
+  const root = taskRoot(slug)
+  const w = load(cwd, slug)
+  const expected = summary(w)
+  const original = read(cwd, root + '/status.md')
+  const valid = original === expected || original === summary(w, true)
+  if (!valid) issues.push('SUMMARY_OUTDATED 可执行 doctor --task ' + slug + ' --repair-summary')
+  if (!done(w) && w.ownerSession && !matches(cwd, w, w.ownerSession))
+    issues.push('BINDING_CONFLICT 请核对绑定并显式交接')
+  const current = inspect(cwd, w, session, reader)
+  requireFlow(
+    hash(w) === hash(load(cwd, slug)) && original === read(cwd, root + '/status.md'),
+    'STALE_REQUEST 诊断期间任务已变化',
+  )
+  if (current.pendingEvidence.length)
+    issues.push('RECONCILE_REQUIRED ' + current.pendingEvidence.length + ' 项待核对，请执行 task reconcile ' + slug)
+  for (const b of current.blockers)
+    if (/WORKTREE_UNAVAILABLE|STALE_REQUEST|INVALID_STATE|REJECTED_REQUEST|STOP_PENDING|DESIGN_REVIEW_REQUIRED/.test(b))
+      issues.push(b)
+  if (read(cwd, '.flow-neo/runtime/archive-' + slug + '.json') !== undefined)
+    issues.push('RECOVERY_REQUIRED 归档事务尚未完成')
+  return {
+    current,
+    summary: valid ? 'current' : 'outdated',
+    preview: !valid ? expected : undefined,
+    backup: undefined as string | undefined,
+    originalDigest: hash(original ?? null),
+    policy: w.policy,
+  }
 }
 
 function scan(cwd: string, session: string | null, slug?: string, revisionNumber?: number) {
   const failed: string[] = []
+  const reader = creationReader(cwd)
   const requested = slug
   const issues: string[] = []
   const config = inspectConfig(cwd)
@@ -153,7 +159,7 @@ function scan(cwd: string, session: string | null, slug?: string, revisionNumber
       issues.push(String(e))
     }
     try {
-      task = taskDetails(cwd, slug, session, issues)
+      task = taskDetails(cwd, slug, session, issues, reader)
     } catch (e) {
       issues.push(String(e).startsWith('SyntaxError') ? 'INVALID_STATE 依赖记录不可读' : String(e))
     }
@@ -205,8 +211,32 @@ function scan(cwd: string, session: string | null, slug?: string, revisionNumber
     if (!['unbound', 'matched'].includes(bindingStatus))
       issues.push('BINDING_CONFLICT ' + bindingStatus + ' 请按任务核对并在独立终端确认交接')
   }
+  const { creationHealth } = checkCreation(cwd, session, reader)
+  for (const item of creationHealth.issues) issues.push(item.code + ' ' + item.path + ' 影响' + item.impact)
+  let verifiedTask
+  if (slug && !task && target && !['legacy', 'invalid'].includes(target.group)) {
+    verifiedTask = section('WORKFLOW_INVALID', () => {
+      const w = load(cwd, slug)
+      return {
+        slug,
+        taskId: w.taskId,
+        state: w.state,
+        stage: stageOf(w),
+        ownerSession: w.ownerSession,
+        bindingStatus: ownerIndex(cwd, w),
+        viewer: !w.ownerSession
+          ? 'unbound'
+          : !session
+            ? 'observer'
+            : w.ownerSession === session
+              ? 'owner'
+              : 'other-session',
+      }
+    })
+    if (verifiedTask && !failed.length) failed.push('TASK_DEPENDENCY_INVALID')
+  }
   const historyAlerts = []
-  for (const archived of pastTasks(cwd)) {
+  for (const archived of section('HISTORY_INVALID', () => [...pastTasks(cwd)]) ?? []) {
     const dir = '.flow-neo/runtime/exceptions/' + hash(archived.taskId)
     const count = names(cwd, dir).filter((file) => !archived.reconciled?.[file]).length
     if (count) historyAlerts.push({ taskId: archived.taskId, target: archived.archive?.target, count, records: dir })
@@ -226,10 +256,10 @@ function scan(cwd: string, session: string | null, slug?: string, revisionNumber
   const sessionConstraints = section('SESSION_CONSTRAINT_INVALID', () => constraints(cwd, session))
   const creationRecovery =
     session && !failed.includes('SESSION_CONSTRAINT_INVALID')
-      ? section('CREATION_INVALID', () => creationPreview(cwd, session, sessionConstraints))
+      ? section('CREATION_INVALID', () => creationPreview(cwd, session, sessionConstraints, reader))
       : undefined
   const sessionStop = session ? section('SESSION_STOP_INVALID', () => stopPreview(cwd, session)) : undefined
-  const creations = section('CREATION_INVALID', () => creationInventory(cwd))
+  const creations = section('CREATION_INVALID', () => creationInventory(cwd, reader))
   for (const item of creations ?? []) {
     if (item.orphan) {
       failed.push('CREATION_INVALID')
@@ -262,7 +292,12 @@ function scan(cwd: string, session: string | null, slug?: string, revisionNumber
     issues: [...new Set(issues)],
     creationRecovery,
     creations,
+    creationHealth,
+    verifiedTask,
     taskHealth: {
+      targetBinding: task?.current.bindingStatus ?? verifiedTask?.bindingStatus ?? 'unknown',
+      viewerRole: task?.current.viewer ?? verifiedTask?.viewer ?? 'unknown',
+      sessionBinding: session ? bindingStatus : 'unspecified',
       workflow: !target
         ? 'missing'
         : target.group === 'invalid'
@@ -308,92 +343,6 @@ function scan(cwd: string, session: string | null, slug?: string, revisionNumber
   }
 }
 
-type RepairRecord = {
-  taskId: string
-  operationId: string
-  before: string
-  after: string
-  backup?: string
-  completed?: boolean
-}
-const repairFile = (w: Workflow) => '.flow-neo/runtime/summary-repairs/' + hash(w.taskId) + '.json'
-function priorRepair(cwd: string, w: Workflow): RepairRecord | undefined {
-  const raw = read(cwd, repairFile(w))
-  if (raw === undefined) return
-  const r = JSON.parse(raw)
-  requireFlow(
-    r?.taskId === w.taskId &&
-      /^[a-f0-9-]{36}$/.test(r.operationId) &&
-      /^[a-f0-9]{64}$/.test(r.before) &&
-      /^[a-f0-9]{64}$/.test(r.after) &&
-      (r.backup === undefined || r.backup === taskRoot(w.slug) + '/repairs/' + r.operationId + '/status.md') &&
-      (r.completed === undefined || r.completed === true),
-    'INVALID_STATE 摘要修复凭据异常',
-  )
-  return r
-}
-function repairResult(cwd: string, slug: string, r: RepairRecord) {
-  let status = 'unknown'
-  try {
-    const now = hash(read(cwd, taskRoot(slug) + '/status.md') ?? null)
-    if (r.completed || now === r.after) status = 'committed'
-    else if (now === r.before) status = 'not_applied'
-  } catch {
-    /* 保留凭据供独立回读 */
-  }
-  return { operationId: r.operationId, backup: r.backup, status }
-}
-type Diagnosis = ReturnType<typeof scan>
-function repairSummary(cwd: string, slug: string, view: Diagnosis, attempt: { operationId?: string }) {
-  const task = view.task
-  requireFlow(task && !view.partial, 'INVALID_STATE 摘要修复预检失败')
-  const w = load(cwd, slug)
-  const path = taskRoot(slug) + '/status.md'
-  const original = read(cwd, path)
-  const before = hash(original ?? null),
-    expected = summary(w),
-    after = hash(expected)
-  requireFlow(
-    w.taskId === task.current.taskId && w.seq === task.current.seq && task.originalDigest === before,
-    'STALE_REQUEST 请重新核对摘要',
-  )
-  const prior = priorRepair(cwd, w)
-  if (prior && !prior.completed) {
-    const result = repairResult(cwd, slug, prior)
-    requireFlow(result.status !== 'unknown', 'RECOVERY_REQUIRED 摘要已被外部修改')
-    if (result.status === 'committed') put(cwd, repairFile(w), json({ ...prior, completed: true }))
-    else requireFlow(prior.after === after, 'STALE_REQUEST 修复现场已变化')
-  }
-  if (task.summary === 'current') return { status: 'unchanged', operationId: prior?.operationId, backup: prior?.backup }
-  requireFlow(
-    !w.archive && !view.creationRecovery && !view.sessionStop && !view.creations?.some((e) => e.slug === slug),
-    'RECOVERY_REQUIRED 请先核对创建、归档或停写',
-  )
-  if (w.design) requireFlow(!drift(cwd, w) && (!w.decision || validDecision(w)), 'INVALID_STATE 请核验原设计或批准依据')
-  const operationId = randomUUID()
-  const record: RepairRecord =
-    prior && !prior.completed && prior.before === before
-      ? prior
-      : {
-          taskId: w.taskId,
-          operationId,
-          before,
-          after,
-          backup: original === undefined ? undefined : taskRoot(slug) + '/repairs/' + operationId + '/status.md',
-        }
-  attempt.operationId = record.operationId
-  put(cwd, repairFile(w), json(record))
-  if (record.backup && original !== undefined) {
-    if (read(cwd, record.backup) === undefined) put(cwd, record.backup, original)
-    requireFlow(read(cwd, record.backup) === original, 'INVALID_STATE 修复备份不匹配')
-  }
-  requireFlow(hash(load(cwd, slug)) === hash(w) && read(cwd, path) === original, 'STALE_REQUEST 主状态或摘要已变化')
-  put(cwd, path, expected)
-  requireFlow(read(cwd, path) === expected, 'RECOVERY_REQUIRED 摘要写入结果未明')
-  const completed = { ...record, completed: true }
-  put(cwd, repairFile(w), json(completed))
-  return repairResult(cwd, slug, completed)
-}
 export function diagnose(cwd: string, session: string | null, slug?: string, repair = false, revisionNumber?: number) {
   const view = scan(cwd, session, slug, revisionNumber)
   const target = slug ?? view.task?.current.slug
@@ -403,12 +352,12 @@ export function diagnose(cwd: string, session: string | null, slug?: string, rep
     const w = load(cwd, target)
     const record = priorRepair(cwd, w)
     if (record && (!currentOnly || !record.completed || attempt.operationId === record.operationId))
-      return repairResult(cwd, target, record)
+      return repairResult(cwd, w, record)
   }
   const failure = (e: unknown, snapshot = view) => {
     let result
     try {
-      result = prior(true)
+      result = prior(repair)
     } catch {
       result = { status: 'unknown' }
     }
@@ -418,7 +367,7 @@ export function diagnose(cwd: string, session: string | null, slug?: string, rep
       repair: repair ? (result ?? { status: 'not_applied' }) : undefined,
       lastRepair: repair ? undefined : result,
       issues: [...snapshot.issues, String(e)],
-      taskHealth: { ...snapshot.taskHealth, writeBlocked: true },
+      taskHealth: { ...snapshot.taskHealth, dependencies: 'incomplete', writeBlocked: true },
       recovery: {
         failed: [...(snapshot.recovery?.failed ?? []), 'SUMMARY_REPAIR_FAILED'],
         writeBlocked: true,
@@ -427,12 +376,28 @@ export function diagnose(cwd: string, session: string | null, slug?: string, rep
     }
   }
   try {
+    const lastRepair = prior()
+    // 最后一次读取修复凭据也可能跨过任务流转或外部编辑，不能继续使用先前的健康结论。
+    if (target && view.task) {
+      const latest = load(cwd, target)
+      requireFlow(
+        latest.taskId === view.task.current.taskId &&
+          latest.seq === view.task.current.seq &&
+          hash(read(cwd, taskRoot(target) + '/status.md') ?? null) === view.task.originalDigest,
+        'STALE_REQUEST 摘要核验期间任务或内容已变化，请重新查询',
+      )
+    }
     if (!repair) {
-      const lastRepair = prior()
-      if (lastRepair?.status === 'unknown') return failure('RECOVERY_REQUIRED 摘要修复结果未明，请比对备份')
+      if (lastRepair?.blocked) return failure('RECOVERY_REQUIRED 摘要修复结果未明，请比对备份')
       return { ...view, lastRepair }
     }
     requireFlow(slug && view.task && !view.partial, 'INVALID_STATE 摘要修复预检失败')
+    if (lastRepair?.blocked) return failure('RECOVERY_REQUIRED 摘要或备份已变化，请核对原件')
+    if (view.task.summary === 'current') {
+      if (lastRepair?.resolution === 'superseded') return { ...view, repair: lastRepair }
+      if (!lastRepair || lastRepair.completionRecorded)
+        return { ...view, repair: { ...lastRepair, status: 'unchanged', currentSummary: 'current' } }
+    }
     const owner = load(cwd, slug).ownerSession
     const result = projectLock(cwd, () => {
       const fresh = scan(cwd, owner ?? session, slug)
@@ -445,7 +410,9 @@ export function diagnose(cwd: string, session: string | null, slug?: string, rep
       return taskLock(cwd, slug, () => repairSummary(cwd, slug, fresh, attempt))
     })
     const after = scan(cwd, session, slug)
-    if (result.status === 'unknown') return failure('RECOVERY_REQUIRED 摘要回读失败，请核对修复结果', after)
+    if ('blocked' in result && result.blocked) return failure('RECOVERY_REQUIRED 摘要回读失败，请核对修复结果', after)
+    if (after.task?.summary !== 'current' && result.status !== 'committed')
+      return failure('STALE_REQUEST 摘要回读时现场已变化', after)
     if (result.status === 'committed') {
       if (after.task?.summary !== 'current')
         return failure('STALE_REQUEST 修复已提交，但当前摘要已变化，请重新核对', after)

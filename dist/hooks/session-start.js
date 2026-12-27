@@ -12,6 +12,14 @@ function hookContext(event, context2) {
 import { existsSync as existsSync3, readFileSync as readFileSync2 } from "node:fs";
 import { join as join4 } from "node:path";
 
+// src/lib/session-constraints.ts
+import { realpathSync as realpathSync2, rmSync as rmSync5 } from "node:fs";
+
+// src/lib/workflow-store.ts
+import { randomUUID as randomUUID2 } from "node:crypto";
+import { existsSync as existsSync2, mkdirSync as mkdirSync4, readdirSync as readdirSync2, rmSync as rmSync4, writeFileSync as writeFileSync3, renameSync as renameSync2 } from "node:fs";
+import { join as join3, resolve } from "node:path";
+
 // src/lib/install-files.ts
 import { randomUUID, createHash } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
@@ -52,58 +60,6 @@ function replaceFile(path2, data, mode) {
     rmSync(tmp, { force: true });
   }
 }
-
-// src/lib/config.ts
-var DEFAULT_CONFIG = {
-  reminders: { perTurn: true },
-  archive: { strategy: "prompt" },
-  lint: { routerLimit: 1500 },
-  schema: { strictness: "loose" },
-  stages: { skipDesign: false, skipReview: false, multiAgentDiscussion: false },
-  workflow: { guard: "auto" }
-};
-var enums = {
-  "archive.strategy": ["auto", "manual", "prompt"],
-  "schema.strictness": ["strict", "loose"],
-  "workflow.guard": ["auto", "required"]
-};
-var record = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
-function inspectConfig(cwd2) {
-  const config = structuredClone(DEFAULT_CONFIG);
-  const errors = [];
-  try {
-    const file = readProjectFile(cwd2, ".flow-neo/config/plugin.config.json");
-    const raw = file ? JSON.parse(file.toString()) : {};
-    if (!record(raw)) throw Error("\u914D\u7F6E\u5FC5\u987B\u4E3A\u5BF9\u8C61");
-    for (const [group, fields] of Object.entries(config)) {
-      const section = raw[group];
-      if (section === void 0) continue;
-      if (!record(section)) {
-        errors.push(group);
-        continue;
-      }
-      for (const [key, fallback] of Object.entries(fields)) {
-        const name = group + "." + key;
-        const v = section[key];
-        if (v === void 0) continue;
-        if (typeof v !== typeof fallback || typeof v === "string" && !enums[name]?.includes(v) || typeof v === "number" && (!Number.isSafeInteger(v) || v <= 0))
-          errors.push(name);
-        else Object.assign(fields, { [key]: v });
-      }
-    }
-  } catch (e) {
-    errors.push(String(e));
-  }
-  return { config, errors };
-}
-
-// src/lib/session-constraints.ts
-import { realpathSync as realpathSync2, rmSync as rmSync5 } from "node:fs";
-
-// src/lib/workflow-store.ts
-import { randomUUID as randomUUID2 } from "node:crypto";
-import { existsSync as existsSync2, mkdirSync as mkdirSync4, readdirSync as readdirSync2, rmSync as rmSync4, writeFileSync as writeFileSync3, renameSync as renameSync2 } from "node:fs";
-import { join as join3, resolve } from "node:path";
 
 // src/lib/tasks.ts
 import { existsSync, mkdirSync as mkdirSync2, readdirSync, rmSync as rmSync2, lstatSync as lstatSync2, utimesSync, writeFileSync as writeFileSync2 } from "node:fs";
@@ -266,6 +222,94 @@ function resultHolds(cwd2, ranges) {
   });
 }
 
+// src/lib/claims.ts
+var stopDir = (w) => ".flow-neo/runtime/stops/" + w.taskId;
+var pendingDir = ".flow-neo/runtime/session-stops";
+function sessionEntries(cwd2) {
+  return names(cwd2, pendingDir).filter((f) => f.endsWith(".json")).flatMap((file) => {
+    const raw = read(cwd2, pendingDir + "/" + file);
+    if (raw === void 0) return [];
+    requireFlow(raw, "INVALID_STATE \u4F1A\u8BDD\u505C\u5199");
+    const e = JSON.parse(raw);
+    requireFlow(
+      e.project === projectId(cwd2) && /^[0-9a-f]{64}$/.test(e.ref) && file === e.ref + ".json" && /^[0-9a-f]{64}$/.test(e.session) && (e.targetDigest === void 0 || /^[0-9a-f]{64}$/.test(e.targetDigest)) && validStop(e) && Array.isArray(e.candidates) && e.candidates.every(
+        (c) => typeof c?.taskId === "string" && typeof c.slug === "string" && Number.isSafeInteger(c.epoch)
+      ) && Array.isArray(e.invalid) && e.invalid.every((s) => typeof s === "string"),
+      "INVALID_STATE \u4F1A\u8BDD\u505C\u5199"
+    );
+    return [e];
+  });
+}
+function sessionStopIndex(cwd2) {
+  const index = /* @__PURE__ */ new Map();
+  for (const event of sessionEntries(cwd2)) {
+    const keys = [
+      "sid:" + event.session,
+      ...event.candidates.map((c) => "task:" + c.taskId),
+      ...event.invalid.map((s) => "invalid:" + s)
+    ];
+    if (!event.targetDigest) keys.push("owner:" + event.session);
+    for (const k of keys) {
+      const items = index.get(k) ?? [];
+      items.push(event);
+      index.set(k, items);
+    }
+  }
+  return index;
+}
+function relevant(index, sid, w) {
+  if (!w) return sid ? index.get("sid:" + hash(sid)) ?? [] : [];
+  return [
+    ...sid ? index.get("owner:" + hash(sid)) ?? [] : [],
+    ...index.get("task:" + w.taskId) ?? [],
+    ...index.get("invalid:" + w.slug) ?? []
+  ];
+}
+function sessionPending(cwd2, sid, w) {
+  return relevant(sessionStopIndex(cwd2), sid, w).length > 0;
+}
+function stops(cwd2, w) {
+  return names(cwd2, stopDir(w)).filter((f) => f.endsWith(".json"));
+}
+function stopping(cwd2, w, index) {
+  return stops(cwd2, w).length > 0 || relevant(index ?? sessionStopIndex(cwd2), w.ownerSession, w).length > 0;
+}
+function taskStops(cwd2, w, files2 = stops(cwd2, w)) {
+  return files2.map((file) => {
+    const path2 = stopDir(w) + "/" + file;
+    const raw = read(cwd2, path2);
+    if (!raw) throw Error("INVALID_STATE \u505C\u5199\u8BB0\u5F55");
+    const item2 = JSON.parse(raw);
+    requireFlow(
+      item2.taskId === w.taskId && item2.projectId === w.projectId && item2.epoch <= w.bindingEpoch && typeof item2.ref === "string" && file === hash(item2.ref) + ".json" && validStop(item2),
+      "INVALID_STATE \u505C\u5199\u8BB0\u5F55"
+    );
+    return { path: path2, item: item2 };
+  });
+}
+function validStop(e) {
+  return (e.level === void 0 || ["all-files", "development", "design"].includes(e.level)) && (e.draftFrozen === void 0 || e.draftFrozen === true) && (e.requireDesign === void 0 || typeof e.requireDesign === "boolean");
+}
+function stronger(a, b) {
+  const levels = ["development", "design", "all-files"];
+  return levels.indexOf(b ?? "") > levels.indexOf(a ?? "") ? b : a;
+}
+function stopStatus(cwd2, w) {
+  const events = [
+    ...taskStops(cwd2, w).map((x) => x.item),
+    ...new Set(relevant(sessionStopIndex(cwd2), w.ownerSession, w))
+  ];
+  let level = w.stopLevel;
+  for (const e of events) level = stronger(level, e.level);
+  return {
+    pending: events.length > 0,
+    level,
+    draftFrozen: !!w.draftFrozen || events.some((e) => e.draftFrozen),
+    requireDesign: events.some((e) => e.requireDesign || e.level === "design"),
+    digest: events.length ? hash(events) : void 0
+  };
+}
+
 // src/lib/tasks.ts
 function safeName(s) {
   if (!s || !/^[\p{L}\p{N}_-][\p{L}\p{N}_.-]{0,159}$/u.test(s) || s.endsWith(".")) throw Error("INVALID_NAME");
@@ -283,8 +327,8 @@ function readBinding(cwd2, sessionId2) {
 }
 var RE_TASK = /^task:\s*(.*)$/m;
 var RE_STAGE = /^stage:\s*(.*)$/m;
-function managedTraces(cwd2, root2) {
-  return ["revisions", "runs", "observations", "legacy"].some((name) => existsSync(join2(cwd2, root2, name))) || !!readProjectFile(cwd2, root2.replace(/\/$/, "") + "/status.md")?.toString().includes(" \xB7 seq ");
+function managedTraces(cwd2, root3) {
+  return ["revisions", "runs", "observations", "legacy"].some((name) => existsSync(join2(cwd2, root3, name))) || !!readProjectFile(cwd2, root3.replace(/\/$/, "") + "/status.md")?.toString().includes(" \xB7 seq ");
 }
 function listTasks(cwd2) {
   readProjectFile(cwd2, ".flow-neo/tasks/.flowneo-check");
@@ -304,13 +348,12 @@ function listTasks(cwd2) {
   } catch {
     shared.push("RESULT_INVALID");
   }
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
+  for (const slug of workflowDirectories(cwd2, ".flow-neo/tasks")) {
     try {
-      const root2 = ".flow-neo/tasks/" + safeName(entry.name) + "/";
-      const current = readProjectFile(cwd2, root2 + "workflow.json");
+      const root3 = ".flow-neo/tasks/" + safeName(slug) + "/";
+      const current = readProjectFile(cwd2, root3 + "workflow.json");
       if (current) {
-        const w = load(cwd2, entry.name);
+        const w = load(cwd2, slug);
         const unavailable = [...shared];
         let paused = !!w.holds.length;
         try {
@@ -327,7 +370,7 @@ function listTasks(cwd2) {
         const group = ["retained", "cancelled", "archived"].includes(w.state) ? "closed" : paused ? "paused" : ["pending", "approved", "archive_pending", "archiving"].includes(w.state) ? "awaiting" : "active";
         const needsAttention = paused || group === "awaiting" || unavailable.length > 0 || pending || (results ?? []).some((r) => overlaps((w.design ?? w.prior)?.scope ?? [], r.paths));
         out.push({
-          slug: entry.name,
+          slug,
           task: w.task,
           stage: String(stageOf(w)),
           state: w.state,
@@ -338,11 +381,11 @@ function listTasks(cwd2) {
         });
         continue;
       }
-      if (managedTraces(cwd2, root2)) throw Error("INVALID_STATE");
-      const raw = readProjectFile(cwd2, root2 + "status.md")?.toString();
+      if (managedTraces(cwd2, root3)) throw Error("INVALID_STATE");
+      const raw = readProjectFile(cwd2, root3 + "status.md")?.toString();
       if (raw)
         out.push({
-          slug: entry.name,
+          slug,
           state: "legacy",
           group: "legacy",
           paused: false,
@@ -352,7 +395,7 @@ function listTasks(cwd2) {
         });
     } catch {
       out.push({
-        slug: entry.name,
+        slug,
         task: "\u72B6\u6001\u635F\u574F\uFF0C\u8BF7\u8BCA\u65AD",
         stage: "?",
         state: "invalid",
@@ -390,8 +433,8 @@ function cleanSessions(cwd2, maxAgeMs, active) {
         const slug = readBinding(cwd2, sid);
         if (!slug) return;
         const raw = read(cwd2, bindingFile(sid));
-        const root2 = ".flow-neo/tasks/" + slug + "/";
-        if (read(cwd2, root2 + "workflow.json") !== void 0) {
+        const root3 = ".flow-neo/tasks/" + slug + "/";
+        if (read(cwd2, root3 + "workflow.json") !== void 0) {
           const w = load(cwd2, slug);
           if (!matches(cwd2, w, sid)) return;
           if (sid === active) {
@@ -399,7 +442,7 @@ function cleanSessions(cwd2, maxAgeMs, active) {
             return;
           }
           if (!["retained", "cancelled", "archived"].includes(w.state) || pendingEvidence(cwd2, w).length) return;
-        } else if (!raw || !/^task: [^\n]+\n?$/.test(raw) || read(cwd2, root2 + "status.md") !== void 0 || managedTraces(cwd2, root2))
+        } else if (!raw || !/^task: [^\n]+\n?$/.test(raw) || read(cwd2, root3 + "status.md") !== void 0 || managedTraces(cwd2, root3))
           return;
         if (sid !== active && current.mtimeMs < cutoff) {
           rmSync2(file);
@@ -424,6 +467,52 @@ function parseSessionId(input) {
 
 // src/lib/creation-recovery.ts
 import { mkdirSync as mkdirSync3, realpathSync, rmSync as rmSync3 } from "node:fs";
+
+// src/lib/config.ts
+var DEFAULT_CONFIG = {
+  reminders: { perTurn: true },
+  archive: { strategy: "prompt" },
+  lint: { routerLimit: 1500 },
+  schema: { strictness: "loose" },
+  stages: { skipDesign: false, skipReview: false, multiAgentDiscussion: false },
+  workflow: { guard: "auto" }
+};
+var enums = {
+  "archive.strategy": ["auto", "manual", "prompt"],
+  "schema.strictness": ["strict", "loose"],
+  "workflow.guard": ["auto", "required"]
+};
+var record2 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+function inspectConfig(cwd2) {
+  const config = structuredClone(DEFAULT_CONFIG);
+  const errors = [];
+  try {
+    const file = readProjectFile(cwd2, ".flow-neo/config/plugin.config.json");
+    const raw = file ? JSON.parse(file.toString()) : {};
+    if (!record2(raw)) throw Error("\u914D\u7F6E\u5FC5\u987B\u4E3A\u5BF9\u8C61");
+    for (const [group, fields] of Object.entries(config)) {
+      const section = raw[group];
+      if (section === void 0) continue;
+      if (!record2(section)) {
+        errors.push(group);
+        continue;
+      }
+      for (const [key, fallback] of Object.entries(fields)) {
+        const name = group + "." + key;
+        const v = section[key];
+        if (v === void 0) continue;
+        if (typeof v !== typeof fallback || typeof v === "string" && !enums[name]?.includes(v) || typeof v === "number" && (!Number.isSafeInteger(v) || v <= 0))
+          errors.push(name);
+        else Object.assign(fields, { [key]: v });
+      }
+    }
+  } catch (e) {
+    errors.push(String(e));
+  }
+  return { config, errors };
+}
+
+// src/lib/creation-recovery.ts
 var path = (sid) => ".flow-neo/runtime/creating/" + hash(sid) + ".json";
 var location = (cwd2) => hash(realpathSync(cwd2));
 var reservations = ".flow-neo/runtime/creation-actions";
@@ -431,10 +520,16 @@ var actionPath = (id) => reservations + "/" + hash(id) + ".json";
 function reservation(cwd2, file) {
   const raw = read(cwd2, file);
   if (raw === void 0) return;
-  const { data, record: record3 } = JSON.parse(raw);
+  let payload;
+  try {
+    payload = JSON.parse(raw);
+  } catch {
+    throw Error("INVALID_STATE \u521B\u5EFA\u52A8\u4F5C\u51ED\u636E\u4E0D\u53EF\u8BFB\uFF0C\u8BF7\u6267\u884C doctor --check-create");
+  }
+  const { data, record: record3 } = payload ?? {};
   requireFlow(
     record3?.workspace === location(cwd2) && typeof data === "string" && hash(data) === record3.initial,
-    "INVALID_STATE \u521B\u5EFA\u52A8\u4F5C\u51ED\u636E\u635F\u574F"
+    "INVALID_STATE \u521B\u5EFA\u52A8\u4F5C\u51ED\u636E\u635F\u574F\uFF0C\u8BF7\u6267\u884C doctor --check-create"
   );
   const w = parseWorkflow(cwd2, record3.slug, data);
   const action = w.log[0];
@@ -444,10 +539,24 @@ function reservation(cwd2, file) {
   );
   return { w, record: record3, data };
 }
-function reservedCreations(cwd2) {
-  return names(cwd2, reservations).filter((n) => n.endsWith(".json")).flatMap((n) => {
-    const entry = reservation(cwd2, reservations + "/" + n);
-    if (!entry) return [];
+function creationReader(cwd2) {
+  let files2;
+  const entries = /* @__PURE__ */ new Map();
+  return {
+    names: () => files2 ??= names(cwd2, reservations),
+    get(file) {
+      const prior = entries.get(file);
+      if (prior) return prior;
+      const entry = reservation(cwd2, file);
+      requireFlow(entry, "STALE_REQUEST \u521B\u5EFA\u9884\u7559\u5DF2\u53D8\u5316\uFF0C\u8BF7\u6267\u884C doctor --check-create");
+      entries.set(file, entry);
+      return entry;
+    }
+  };
+}
+function reservedCreations(cwd2, reader = creationReader(cwd2)) {
+  return reader.names().filter((n) => n.endsWith(".json")).flatMap((n) => {
+    const entry = reader.get(reservations + "/" + n);
     const { w } = entry;
     if (read(cwd2, taskRoot(w.slug) + "/workflow.json") !== void 0) {
       const current = load(cwd2, w.slug);
@@ -457,15 +566,15 @@ function reservedCreations(cwd2) {
     return [entry];
   });
 }
-function bySession(cwd2, sid) {
-  const matches2 = reservedCreations(cwd2).filter((e) => e.w.ownerSession === sid);
+function bySession(cwd2, sid, reader) {
+  const matches2 = reservedCreations(cwd2, reader).filter((e) => e.w.ownerSession === sid);
   requireFlow(matches2.length <= 1, "ACTION_CONFLICT \u540C\u4F1A\u8BDD\u6709\u591A\u6B21\u672A\u5B8C\u6210\u521B\u5EFA");
   return matches2[0];
 }
-function journal(cwd2, sid) {
+function journal(cwd2, sid, reader = creationReader(cwd2)) {
   const raw = read(cwd2, path(sid));
   if (raw === void 0) {
-    const entry = bySession(cwd2, sid);
+    const entry = bySession(cwd2, sid, reader);
     return entry && json(entry.record);
   }
   try {
@@ -477,7 +586,7 @@ function journal(cwd2, sid) {
   }
   return raw;
 }
-var creating = (cwd2, sid) => journal(cwd2, sid) !== void 0;
+var creating = (cwd2, sid, reader = creationReader(cwd2)) => journal(cwd2, sid, reader) !== void 0;
 
 // src/lib/workflow-store.ts
 var taskRoot = (slug) => ".flow-neo/tasks/" + safeName(slug);
@@ -494,6 +603,11 @@ function names(cwd2, relative) {
   read(cwd2, relative + "/.flowneo-check");
   const path2 = join3(cwd2, relative);
   return existsSync2(path2) ? readdirSync2(path2).sort() : [];
+}
+function workflowDirectories(cwd2, relative) {
+  read(cwd2, relative + "/.flowneo-check");
+  const path2 = join3(cwd2, relative);
+  return existsSync2(path2) ? readdirSync2(path2, { withFileTypes: true }).filter((e) => !e.isFile()).map((e) => e.name).sort() : [];
 }
 function lock(cwd2, name, run) {
   const rel = ".flow-neo/runtime/" + name + ".lock";
@@ -551,10 +665,10 @@ function isSimulation(cwd2) {
   const id = process.env.FLOWNEO_BENCH_RUN;
   return !!id && /^bench-cell-[\w-]+$/.test(resolve(cwd2).split(/[\\/]/).pop()) && read(cwd2, ".git/flowneo-benchmark") === id;
 }
-function load(cwd2, slug, root2 = taskRoot(slug)) {
-  const raw = read(cwd2, root2 + "/workflow.json");
+function load(cwd2, slug, root3 = taskRoot(slug)) {
+  const raw = read(cwd2, root3 + "/workflow.json");
   if (raw === void 0)
-    throw Error((managedTraces(cwd2, root2) ? "INVALID_STATE \u4E3B\u72B6\u6001\u4E22\u5931 " : "MIGRATION_REQUIRED ") + slug);
+    throw Error((managedTraces(cwd2, root3) ? "INVALID_STATE \u4E3B\u72B6\u6001\u4E22\u5931 " : "MIGRATION_REQUIRED ") + slug);
   return parseWorkflow(cwd2, slug, raw);
 }
 function parseWorkflow(cwd2, slug, raw) {
@@ -648,92 +762,28 @@ function constraints(cwd2, sid) {
   };
 }
 
-// src/lib/claims.ts
-var stopDir = (w) => ".flow-neo/runtime/stops/" + w.taskId;
-var pendingDir = ".flow-neo/runtime/session-stops";
-function sessionEntries(cwd2) {
-  return names(cwd2, pendingDir).filter((f) => f.endsWith(".json")).flatMap((file) => {
-    const raw = read(cwd2, pendingDir + "/" + file);
-    if (raw === void 0) return [];
-    requireFlow(raw, "INVALID_STATE \u4F1A\u8BDD\u505C\u5199");
-    const e = JSON.parse(raw);
-    requireFlow(
-      e.project === projectId(cwd2) && /^[0-9a-f]{64}$/.test(e.ref) && file === e.ref + ".json" && /^[0-9a-f]{64}$/.test(e.session) && (e.targetDigest === void 0 || /^[0-9a-f]{64}$/.test(e.targetDigest)) && validStop(e) && Array.isArray(e.candidates) && e.candidates.every(
-        (c) => typeof c?.taskId === "string" && typeof c.slug === "string" && Number.isSafeInteger(c.epoch)
-      ) && Array.isArray(e.invalid) && e.invalid.every((s) => typeof s === "string"),
-      "INVALID_STATE \u4F1A\u8BDD\u505C\u5199"
-    );
-    return [e];
-  });
-}
-function sessionStopIndex(cwd2) {
-  const index = /* @__PURE__ */ new Map();
-  for (const event of sessionEntries(cwd2)) {
-    const keys = [
-      "sid:" + event.session,
-      ...event.candidates.map((c) => "task:" + c.taskId),
-      ...event.invalid.map((s) => "invalid:" + s)
-    ];
-    if (!event.targetDigest) keys.push("owner:" + event.session);
-    for (const k of keys) {
-      const items = index.get(k) ?? [];
-      items.push(event);
-      index.set(k, items);
-    }
+// package.json
+var version = "0.9.10";
+
+// src/lib/input-receipts.ts
+var root2 = ".flow-neo/runtime/inputs/";
+var observed = (sid) => root2 + hash(sid) + "/observed.json";
+function inputEvidence(cwd2, sid) {
+  if (!sid) return { status: "unobserved" };
+  try {
+    const raw = read(cwd2, observed(sid));
+    if (raw === void 0) return { status: "unobserved" };
+    const marker = JSON.parse(raw);
+    if (typeof marker?.at !== "string" || new Date(marker.at).toISOString() !== marker.at || marker.session !== void 0 && marker.session !== hash(sid) || marker.version !== void 0 && typeof marker.version !== "string")
+      return { status: "invalid" };
+    return {
+      status: marker.version === version && marker.session === hash(sid) ? "observed" : "historical",
+      at: marker.at,
+      version: marker.version
+    };
+  } catch {
+    return { status: "invalid" };
   }
-  return index;
-}
-function relevant(index, sid, w) {
-  if (!w) return sid ? index.get("sid:" + hash(sid)) ?? [] : [];
-  return [
-    ...sid ? index.get("owner:" + hash(sid)) ?? [] : [],
-    ...index.get("task:" + w.taskId) ?? [],
-    ...index.get("invalid:" + w.slug) ?? []
-  ];
-}
-function sessionPending(cwd2, sid, w) {
-  return relevant(sessionStopIndex(cwd2), sid, w).length > 0;
-}
-function stops(cwd2, w) {
-  return names(cwd2, stopDir(w)).filter((f) => f.endsWith(".json"));
-}
-function stopping(cwd2, w, index) {
-  return stops(cwd2, w).length > 0 || relevant(index ?? sessionStopIndex(cwd2), w.ownerSession, w).length > 0;
-}
-function taskStops(cwd2, w, files2 = stops(cwd2, w)) {
-  return files2.map((file) => {
-    const path2 = stopDir(w) + "/" + file;
-    const raw = read(cwd2, path2);
-    if (!raw) throw Error("INVALID_STATE \u505C\u5199\u8BB0\u5F55");
-    const item2 = JSON.parse(raw);
-    requireFlow(
-      item2.taskId === w.taskId && item2.projectId === w.projectId && item2.epoch <= w.bindingEpoch && typeof item2.ref === "string" && file === hash(item2.ref) + ".json" && validStop(item2),
-      "INVALID_STATE \u505C\u5199\u8BB0\u5F55"
-    );
-    return { path: path2, item: item2 };
-  });
-}
-function validStop(e) {
-  return (e.level === void 0 || ["all-files", "development", "design"].includes(e.level)) && (e.draftFrozen === void 0 || e.draftFrozen === true) && (e.requireDesign === void 0 || typeof e.requireDesign === "boolean");
-}
-function stronger(a, b) {
-  const levels = ["development", "design", "all-files"];
-  return levels.indexOf(b ?? "") > levels.indexOf(a ?? "") ? b : a;
-}
-function stopStatus(cwd2, w) {
-  const events = [
-    ...taskStops(cwd2, w).map((x) => x.item),
-    ...new Set(relevant(sessionStopIndex(cwd2), w.ownerSession, w))
-  ];
-  let level = w.stopLevel;
-  for (const e of events) level = stronger(level, e.level);
-  return {
-    pending: events.length > 0,
-    level,
-    draftFrozen: !!w.draftFrozen || events.some((e) => e.draftFrozen),
-    requireDesign: events.some((e) => e.requireDesign || e.level === "design"),
-    digest: events.length ? hash(events) : void 0
-  };
 }
 
 // src/lib/action-guidance.ts
@@ -746,7 +796,8 @@ function startupGuidance(cwd2, w, sid) {
   const prefix = stop.pending ? "STOP_PENDING \u505C\u5199\u5F85\u6838\u5BF9\u3002" : w.holds.length ? "\u6682\u505C " + w.holds.join("\u3001") + "\u3002" : "";
   const issue = matches(cwd2, w, sid) ? configIssue(cwd2) : "BINDING_CONFLICT \u7ED1\u5B9A\u5F02\u5E38";
   const check = issue ? "\u8BF7\u6838\u5BF9 " + issue + "\uFF0C\u6267\u884C doctor --session " + sid : "\u8BF7\u5148\u6838\u5BF9 task status " + w.slug + " --session " + sid + " --read-only";
-  return prefix + (stop.draftFrozen || stop.level === "all-files" ? "\u6587\u7A3F\u51BB\u7ED3\u3002" : "") + check;
+  const channel = ["pending", "approved"].includes(w.state) && inputEvidence(cwd2, sid).status !== "observed" ? "\u672A\u89C2\u5BDF\u5230\u540C\u7248\u8F93\u5165\uFF0C\u8BF7\u6838\u5B9E\u7EC8\u7AEF\u786E\u8BA4\u65B9\u5F0F\u3002" : "";
+  return prefix + channel + (stop.draftFrozen || stop.level === "all-files" ? "\u6587\u7A3F\u51BB\u7ED3\u3002" : "") + check;
 }
 
 // src/lib/router.ts

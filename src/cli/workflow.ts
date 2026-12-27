@@ -1,15 +1,13 @@
-import { rmSync } from 'node:fs'
-import { join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { randomUUID } from 'node:crypto'
-import { creationPreview, recoverCreation } from '../lib/creation-recovery.ts'
+import { checkCreation, creationPreview, recoverCreation } from '../lib/creation-recovery.ts'
 import { requiresConfig } from '../lib/action-guidance.ts'
 import { reviewView } from '../lib/review-view.ts'
 import { diagnose } from '../lib/diagnostics.ts'
 import { guardPath, resetProbe, verifyGuard } from '../lib/guard.ts'
 import { listTasks, assertSessionId } from '../lib/tasks.ts'
 import { code, parseIntent, type Intent } from '../lib/approval.ts'
-import { command, execute, inspect, refresh, reconciliation } from '../lib/engine.ts'
+import { handoffDigest, command, execute, inspect, refresh, reconciliation } from '../lib/engine.ts'
 import { archive } from '../lib/archive.ts'
 import { migrate } from '../lib/migrate.ts'
 import { revision } from '../lib/design.ts'
@@ -47,14 +45,31 @@ function difference(before: string, after: string) {
   }
   return out
 }
-async function ask(cwd: string, w: Workflow, action: Action): Promise<Intent> {
+async function ask(cwd: string, w: Workflow, action: Action, session: string | null): Promise<Intent> {
   requireFlow(process.stdin.isTTY && process.stderr.isTTY, 'INTERACTIVE_REQUIRED 请由用户在独立终端确认')
   const rl = createInterface({ input: process.stdin, output: process.stderr })
   try {
     const id = code(w)
     if (w.holds.includes('unverified-write'))
       process.stderr.write('请先核对已有差异。恢复即接受当前基线，不追认原有写入。\n')
-    const view = inspect(cwd, w)
+    const view = inspect(cwd, w, action === 'bind' ? session : w.ownerSession)
+    if (action === 'bind') {
+      const ready = view.bindingReadiness
+      requireFlow(
+        session && ready.canBind && ready.requiresConfirmation,
+        'BINDING_CONFLICT ' +
+          ready.reason +
+          ' 当前任务 ' +
+          (ready.current ?? '无') +
+          '，目标 ' +
+          w.slug +
+          '。' +
+          view.nextAction +
+          ' 请重新查询 task status ' +
+          w.slug +
+          ' --session SID --read-only',
+      )
+    }
     const configError = view.blockers.find((b) => b.startsWith('INVALID_CONFIG'))
     if (configError && requiresConfig(action)) throw Error(configError)
     if (['approve', 'answer', 'start'].includes(action))
@@ -73,6 +88,17 @@ async function ask(cwd: string, w: Workflow, action: Action): Promise<Intent> {
     }
     if (w.design && !['cancel', 'revoke'].includes(action)) process.stderr.write(json(revision(cwd, w, w.revision)))
     if (action === 'bind') {
+      process.stderr.write(
+        '目标 ' +
+          w.slug +
+          ' 原归属 ' +
+          w.ownerSession +
+          '，交接至 ' +
+          session +
+          '（当前任务 ' +
+          (view.bindingReadiness.current ?? '无') +
+          '）。交接会切换绑定并更新编号，不会批准或开工。\n',
+      )
       requireFlow((await rl.question('确认接管，请输入 交接 ' + id + '\n')) === '交接 ' + id, 'CANCELLED')
       return { action }
     }
@@ -144,17 +170,29 @@ export async function runWorkflow(cwd: string, group: string, args: string[]) {
           '--revision',
           '--verify-tool',
           '--task',
+          '--check-create',
           '--repair-summary',
         ].includes(arg),
       'INVALID_ARGUMENT ' + arg,
     )
-    const value = arg === '--read-only' || arg === '--design' || arg === '--repair-summary' ? 'true' : args[++i]
+    const value =
+      arg === '--read-only' || arg === '--check-create' || arg === '--design' || arg === '--repair-summary'
+        ? 'true'
+        : args[++i]
     requireFlow(value && !value.startsWith('--'), 'INVALID_ARGUMENT ' + arg)
     flags.set(arg, value)
   }
   const [verb, slug] = rest
   const session = flags.get('--session') ?? null
   const key = group + ' ' + verb
+  if (flags.has('--check-create')) {
+    requireFlow(
+      group === 'doctor' && !rest.length && [...flags.keys()].every((f) => ['--session', '--check-create'].includes(f)),
+      'INVALID_ARGUMENT doctor --check-create [--session SID]',
+    )
+    if (session) assertSessionId(session)
+    return { protocol: 1, ...checkCreation(cwd, session) }
+  }
   if (key === 'task recover-create') {
     requireFlow(
       rest.length === 2 && session && flags.size === 1,
@@ -349,11 +387,8 @@ export async function runWorkflow(cwd: string, group: string, args: string[]) {
     const options = [...flags]
       .filter(([k]) => !['--design', '--session', '--action-id'].includes(k))
       .sort(([a], [b]) => a.localeCompare(b))
-    const constraint = session && read(cwd, '.flow-neo/runtime/input-' + hash(session) + '.json')
-    const force = flags.has('--design') || !!(constraint && JSON.parse(constraint).design)
-    const created = create(cwd, slug, session, force, flags.get('--action-id'), flags.has('--design'), options)
-    if (constraint && !created.replay)
-      rmSync(join(cwd, '.flow-neo/runtime/input-' + hash(session) + '.json'), { force: true })
+    const explicit = flags.has('--design')
+    const created = create(cwd, slug, session, explicit, flags.get('--action-id'), explicit, options)
     return inspect(cwd, created, session)
   }
   if (key === 'task migrate') return migrate(cwd, slug, flags.get('--apply'))
@@ -447,7 +482,8 @@ export async function runWorkflow(cwd: string, group: string, args: string[]) {
   const interactive =
     ['start', 'answer', 'approve', 'revoke', 'cancel', 'resume', 'keep', 'move', 'reconcile'].includes(action) ||
     (action === 'bind' && !!w.ownerSession && !matches(cwd, w, session))
-  const intent = interactive ? await ask(cwd, w, action) : { action, reason: flags.get('--reason') }
+  const expectedHandoff = interactive && action === 'bind' && session ? handoffDigest(cwd, w, session) : undefined
+  const intent = interactive ? await ask(cwd, w, action, session) : { action, reason: flags.get('--reason') }
   const c = command(w, intent, interactive ? { source: 'local_interactive', ref: randomUUID() } : undefined)
   c.session = session
   if (flags.has('--action-id') && !flags.has('--seq')) c.implicitSeq = true
@@ -466,5 +502,5 @@ export async function runWorkflow(cwd: string, group: string, args: string[]) {
     w.state !== 'cancelled'
   )
     c.reservation = reserve(cwd, w, c, c.actionId)
-  return inspect(cwd, execute(cwd, slug, c), session)
+  return inspect(cwd, execute(cwd, slug, c, expectedHandoff), session)
 }

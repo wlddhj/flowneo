@@ -65,3 +65,5 @@ NO REQUIREMENT LEFT AMBIGUOUS — CLARIFY OR MARK ASSUMPTION BEFORE PROCEEDING
 ## 完成条件
 
 读取命令结果。进入 draft 后继续设计，进入 implementing 后先复核 canImplement。其他情况说明当前断点。
+
+新建前用 doctor --check-create --session SID 核对创建依赖。普通文件仅占名称。历史、暂存或在途异常按 creationHealth.issues 核对原件和影响范围，勿清理或改写。

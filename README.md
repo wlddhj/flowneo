@@ -75,7 +75,7 @@ codex plugin marketplace upgrade flowneo-marketplace
 codex plugin list --marketplace flowneo-marketplace
 ```
 
-在 `flowneo@flowneo-marketplace` 这一行确认状态为 `installed, enabled`，版本号与目标版本一致。比如升级到 v0.9.9 后，`VERSION` 应显示 `0.9.9`。更新命令跟随市场配置的 Git 分支或标签，未固定版本时会获取最新提交。
+在 `flowneo@flowneo-marketplace` 这一行确认状态为 `installed, enabled`，版本号与目标版本一致。比如升级到 v0.9.10 后，`VERSION` 应显示 `0.9.10`。更新命令跟随市场配置的 Git 分支或标签，未固定版本时会获取最新提交。
 
 更新后新建 Codex 会话。若桌面客户端仍显示旧版，请完全退出后重新打开。在 `/hooks` 中核对 FlowNeo 的 Hook 定义，确认来源和命令后再信任。
 
@@ -227,6 +227,20 @@ $flowneo-multi-agent-discussion 管理员切换租户后，登录续期应该保
 {"runId":"替换为当前执行批次","changed":["src/export.ts"]}
 ~~~
 
+### 创建检查、摘要恢复和交接
+
+```sh
+flowneo doctor --check-create --session SID
+flowneo doctor --session SID --task SLUG
+flowneo task status SLUG --session SID --read-only
+```
+
+- 新建前可省略会话，只检查公共依赖。提供会话还检查当前绑定、未完成创建、停写与先审承接。命令只读，不能混用任务、修复或工具确认参数。没有已知阻塞返回 0，发现阻塞或不可核实的依赖返回 1。只有证据不完整才标记 `partial`。名称、参数和动作编号仍在执行时重新检查。
+- 常规诊断按原范围退出。查看 `creationHealth.issues` 中的相对路径和影响范围。原动作重试有冲突时，其他名称的新建仍可能成功。历史损坏时先核实备份，禁止删除记录。普通文件只占名称，同名自动避让。链接和缺损的受管理目录仍需核查。
+- `taskHealth.binding` 保留旧版会话含义。核对 `sessionBinding`、`targetBinding`、`viewerRole` 和 `bindingReadiness`。依赖损坏时 `verifiedTask` 只展示能独立验证的主状态。目标归其他会话时，先处理原任务的停写、回调或交付。允许接管后才由用户在独立终端确认。切换后取新号，消息送达、答题、批准和开工分别核对。
+- `lastRepair.status` 记录原操作结果，`currentSummary` 表示当前摘要状态。若 `resolution=superseded`，后续合法流转已生成正确摘要，原提交仍可为未知。无需再次备份或覆盖。仅 `backupState=verified` 表示已核实备份，`planned` 仅说明预定位置。旧凭据无法证明后续关系、备份缺失或内容冲突时请保留原件逐项核对。
+- 回退前停写并备份完整工作区及管理目录，用当前版本核对所有未完成创建、修复、交接与停写。旧版仅在副本上只读核对，禁止通过删除凭据恢复写入。
+
 ### 任务命令与恢复
 
 在项目根目录执行。项目安装可用 `node .flow-neo/runtime/flowneo.mjs` 替代下列命令中的 `flowneo`。插件安装使用当前插件的 `dist/cli.js`。避免不同版本同时写入。
@@ -250,7 +264,7 @@ flowneo design diff order-export --revision 1
 - `doctor --task SLUG` 核对主状态、绑定、快照和生成摘要。先查看预览，确认后加 `--repair-summary` 备份旧摘要并重建。主状态损坏时保留现场，从可信副本比对，禁止从摘要推断批准。
 - `doctor` 对普通暂停、待批准返回 0。指定主状态或必要依赖不可读时返回 1，查看 `partial`、`taskHealth` 和 `recovery.failed`。保留可读任务的原状态，信息不全时停止写入。
 - 摘要修复预检失败不改摘要和备份。即使退出码为 1，也要核对 `repair.status`。用只读诊断的 `lastRepair` 比对操作号与备份。未执行为 `not_applied`，无需修复为 `unchanged`，已提交为 `committed`，结果未明为 `unknown`，此时保留文件并人工核对。
-- 从 v0.9.0 至 v0.9.8 升级时统一项目与插件入口，先核对 `doctor --session SID` 和任务状态。可验证的旧批准继续有效，缺失的跨轮依据须按提示核对。已交付的旧 05 沿用原规则，旧任务被重复回调卡住时先核对交付证据，再单独归档。
+- 从 v0.9.0 至 v0.9.9 升级时统一项目与插件入口，先核对 `doctor --session SID` 和任务状态。可验证的旧批准继续有效，缺失的跨轮依据须按提示核对。已交付的旧 05 沿用原规则，旧任务被重复回调卡住时先核对交付证据，再单独归档。
 - `task migrate SLUG` 只预览旧任务，核对后追加 `--apply TOKEN` 备份并迁移。已有 03 记录会保留，后续工作需重新授权。历史目录保持只读。
 - `archive move SLUG` 可稍后迁移已保留的任务。迁移中断用 `archive recover SLUG`。源和目标有冲突时保留两处，待人工核对。
 

@@ -841,7 +841,7 @@ var pendingDir = ".flow-neo/runtime/session-stops";
 function candidates(cwd2, sid, targetDigest) {
   const candidates2 = [];
   const invalid = [];
-  for (const slug of names(cwd2, ".flow-neo/tasks")) {
+  for (const slug of workflowDirectories(cwd2, ".flow-neo/tasks")) {
     try {
       const w = load(cwd2, slug);
       if (w.ownerSession === sid && !done(w) && (!targetDigest || hash(operationCode(w)) === targetDigest))
@@ -1011,7 +1011,7 @@ function claims(cwd2, w) {
 function occupation(cwd2, w, ranges = w.design?.scope ?? [], acquiring = true) {
   if (!ranges.length) return;
   let unknown;
-  for (const slug of names(cwd2, ".flow-neo/tasks")) {
+  for (const slug of workflowDirectories(cwd2, ".flow-neo/tasks")) {
     if (slug === w.slug) continue;
     try {
       const other = load(cwd2, slug);
@@ -1079,13 +1079,12 @@ function listTasks(cwd2) {
   } catch {
     shared.push("RESULT_INVALID");
   }
-  for (const entry of readdirSync2(dir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
+  for (const slug of workflowDirectories(cwd2, ".flow-neo/tasks")) {
     try {
-      const root3 = ".flow-neo/tasks/" + safeName(entry.name) + "/";
+      const root3 = ".flow-neo/tasks/" + safeName(slug) + "/";
       const current = readProjectFile(cwd2, root3 + "workflow.json");
       if (current) {
-        const w = load(cwd2, entry.name);
+        const w = load(cwd2, slug);
         const unavailable = [...shared];
         let paused = !!w.holds.length;
         try {
@@ -1102,7 +1101,7 @@ function listTasks(cwd2) {
         const group = ["retained", "cancelled", "archived"].includes(w.state) ? "closed" : paused ? "paused" : ["pending", "approved", "archive_pending", "archiving"].includes(w.state) ? "awaiting" : "active";
         const needsAttention = paused || group === "awaiting" || unavailable.length > 0 || pending2 || (results ?? []).some((r) => overlaps((w.design ?? w.prior)?.scope ?? [], r.paths));
         out.push({
-          slug: entry.name,
+          slug,
           task: w.task,
           stage: String(stageOf(w)),
           state: w.state,
@@ -1117,7 +1116,7 @@ function listTasks(cwd2) {
       const raw = readProjectFile(cwd2, root3 + "status.md")?.toString();
       if (raw)
         out.push({
-          slug: entry.name,
+          slug,
           state: "legacy",
           group: "legacy",
           paused: false,
@@ -1127,7 +1126,7 @@ function listTasks(cwd2) {
         });
     } catch {
       out.push({
-        slug: entry.name,
+        slug,
         task: "\u72B6\u6001\u635F\u574F\uFF0C\u8BF7\u8BCA\u65AD",
         stage: "?",
         state: "invalid",
@@ -1422,7 +1421,7 @@ function parseWorkflow(cwd2, slug, raw) {
   return w;
 }
 function* pastTasks(cwd2, slug) {
-  for (const entry of names(cwd2, ".flow-neo/history")) {
+  for (const entry of workflowDirectories(cwd2, ".flow-neo/history")) {
     const root3 = ".flow-neo/history/" + entry;
     try {
       const w = JSON.parse(read(cwd2, root3 + "/workflow.json") ?? "null");
@@ -1471,7 +1470,7 @@ function bindingStatus(cwd2, w) {
   try {
     const raw = read(cwd2, bindingFile(sid));
     if (raw === void 0) {
-      const multiple = names(cwd2, ".flow-neo/tasks").some((slug) => {
+      const multiple = workflowDirectories(cwd2, ".flow-neo/tasks").some((slug) => {
         if (slug === w.slug) return false;
         try {
           const other = load(cwd2, slug);
@@ -1613,7 +1612,7 @@ function constraints(cwd2, sid) {
 function claimedTask(cwd2, sid, view) {
   let found;
   const refs = new Set(view.events.map((e) => e.ref));
-  for (const slug of names(cwd2, ".flow-neo/tasks")) {
+  for (const slug of workflowDirectories(cwd2, ".flow-neo/tasks")) {
     let w;
     try {
       w = load(cwd2, slug);
@@ -1644,10 +1643,16 @@ var stagePath = (slug) => taskRoot(slug) + "/.creating.json";
 function reservation(cwd2, file) {
   const raw = read(cwd2, file);
   if (raw === void 0) return;
-  const { data, record: record3 } = JSON.parse(raw);
+  let payload;
+  try {
+    payload = JSON.parse(raw);
+  } catch {
+    throw Error("INVALID_STATE \u521B\u5EFA\u52A8\u4F5C\u51ED\u636E\u4E0D\u53EF\u8BFB\uFF0C\u8BF7\u6267\u884C doctor --check-create");
+  }
+  const { data, record: record3 } = payload ?? {};
   requireFlow(
     record3?.workspace === location(cwd2) && typeof data === "string" && hash(data) === record3.initial,
-    "INVALID_STATE \u521B\u5EFA\u52A8\u4F5C\u51ED\u636E\u635F\u574F"
+    "INVALID_STATE \u521B\u5EFA\u52A8\u4F5C\u51ED\u636E\u635F\u574F\uFF0C\u8BF7\u6267\u884C doctor --check-create"
   );
   const w = parseWorkflow(cwd2, record3.slug, data);
   const action = w.log[0];
@@ -1657,10 +1662,24 @@ function reservation(cwd2, file) {
   );
   return { w, record: record3, data };
 }
-function reservedCreations(cwd2) {
-  return names(cwd2, reservations).filter((n) => n.endsWith(".json")).flatMap((n) => {
-    const entry = reservation(cwd2, reservations + "/" + n);
-    if (!entry) return [];
+function creationReader(cwd2) {
+  let files2;
+  const entries = /* @__PURE__ */ new Map();
+  return {
+    names: () => files2 ??= names(cwd2, reservations),
+    get(file) {
+      const prior = entries.get(file);
+      if (prior) return prior;
+      const entry = reservation(cwd2, file);
+      requireFlow(entry, "STALE_REQUEST \u521B\u5EFA\u9884\u7559\u5DF2\u53D8\u5316\uFF0C\u8BF7\u6267\u884C doctor --check-create");
+      entries.set(file, entry);
+      return entry;
+    }
+  };
+}
+function reservedCreations(cwd2, reader = creationReader(cwd2)) {
+  return reader.names().filter((n) => n.endsWith(".json")).flatMap((n) => {
+    const entry = reader.get(reservations + "/" + n);
     const { w } = entry;
     if (read(cwd2, taskRoot(w.slug) + "/workflow.json") !== void 0) {
       const current = load(cwd2, w.slug);
@@ -1684,6 +1703,32 @@ function creationSource(cwd2, root3, slug) {
     throw Error("RECOVERY_REQUIRED \u65E0\u6CD5\u6838\u5B9E\u521B\u5EFA\u8EAB\u4EFD\uFF0C\u8BF7\u6838\u5BF9 " + root3 + " \u7684\u4E3B\u72B6\u6001\u4E0E\u5907\u4EFD");
   }
 }
+function visitSources(cwd2, visit, onError) {
+  function check(code2, file, fn) {
+    try {
+      return fn();
+    } catch (e) {
+      if (!onError) throw e;
+      onError(code2, file);
+    }
+  }
+  for (const kind of ["active", "history"]) {
+    const root3 = kind === "active" ? ".flow-neo/tasks" : ".flow-neo/history";
+    const code2 = kind === "active" ? "WORKFLOW_INVALID" : "HISTORY_INVALID";
+    for (const name of check(code2, root3, () => workflowDirectories(cwd2, root3)) ?? []) {
+      const dir = root3 + "/" + name;
+      check(code2, dir + "/workflow.json", () => {
+        const w = creationSource(cwd2, dir, kind === "active" ? name : void 0);
+        if (w) visit(w, kind, dir + "/workflow.json");
+      });
+      if (kind === "active")
+        check("CREATION_INVALID", dir + "/.creating.json", () => {
+          const stage = read(cwd2, stagePath(name));
+          if (stage !== void 0) visit(parseWorkflow(cwd2, name, stage), "stage", stagePath(name));
+        });
+    }
+  }
+}
 function creationClaims(cwd2, id) {
   const claims2 = /* @__PURE__ */ new Map();
   const stagedOwners = /* @__PURE__ */ new Set();
@@ -1695,23 +1740,12 @@ function creationClaims(cwd2, id) {
     claims2.set(key, w);
     if (committed) published = w;
   };
-  for (const slug of workflowDirectories(cwd2, ".flow-neo/tasks")) {
-    const w = creationSource(cwd2, taskRoot(slug), slug);
-    if (w) add(w, true);
-    const stage = read(cwd2, stagePath(slug));
-    if (stage !== void 0) {
-      const staged = parseWorkflow(cwd2, slug, stage);
-      if (staged.ownerSession) stagedOwners.add(staged.ownerSession);
-      add(staged);
-    }
-  }
-  for (const dir of workflowDirectories(cwd2, ".flow-neo/history")) {
-    const w = creationSource(cwd2, ".flow-neo/history/" + dir);
-    if (w && w.log[0].actionId === id) {
+  visitSources(cwd2, (w, kind) => {
+    if (kind === "stage" && w.ownerSession) stagedOwners.add(w.ownerSession);
+    if (kind === "history" && w.log[0].actionId === id)
       requireFlow(w.state === "archived", "RECOVERY_REQUIRED \u8BF7\u5148\u6838\u5B9E\u5F52\u6863\u4E8B\u52A1 " + w.slug);
-      add(w, true);
-    }
-  }
+    add(w, kind !== "stage");
+  });
   const reserved = reservation(cwd2, actionPath(id));
   if (reserved) add(reserved.w);
   const conflicts = [...claims2.values()].map((w) => ({ slug: w.slug, taskId: w.taskId }));
@@ -1720,15 +1754,15 @@ function creationClaims(cwd2, id) {
 function pendingUnbound(cwd2, w) {
   return !w.ownerSession && w.state === "exploring" && read(cwd2, actionPath(w.log[0].actionId)) !== void 0;
 }
-function bySession(cwd2, sid) {
-  const matches2 = reservedCreations(cwd2).filter((e) => e.w.ownerSession === sid);
+function bySession(cwd2, sid, reader) {
+  const matches2 = reservedCreations(cwd2, reader).filter((e) => e.w.ownerSession === sid);
   requireFlow(matches2.length <= 1, "ACTION_CONFLICT \u540C\u4F1A\u8BDD\u6709\u591A\u6B21\u672A\u5B8C\u6210\u521B\u5EFA");
   return matches2[0];
 }
-function journal(cwd2, sid) {
+function journal(cwd2, sid, reader = creationReader(cwd2)) {
   const raw = read(cwd2, path(sid));
   if (raw === void 0) {
-    const entry = bySession(cwd2, sid);
+    const entry = bySession(cwd2, sid, reader);
     return entry && json(entry.record);
   }
   try {
@@ -1740,14 +1774,14 @@ function journal(cwd2, sid) {
   }
   return raw;
 }
-var creating = (cwd2, sid) => journal(cwd2, sid) !== void 0;
+var creating = (cwd2, sid, reader = creationReader(cwd2)) => journal(cwd2, sid, reader) !== void 0;
 function awaitingCreation(cwd2, w) {
   if (!w.ownerSession || w.state !== "exploring") return false;
   const raw = journal(cwd2, w.ownerSession);
   return raw !== void 0 && JSON.parse(raw)?.taskId === w.taskId;
 }
-function creationPreview(cwd2, sid, view = constraints(cwd2, sid)) {
-  const raw = journal(cwd2, sid);
+function creationPreview(cwd2, sid, view = constraints(cwd2, sid), reader = creationReader(cwd2)) {
+  const raw = journal(cwd2, sid, reader);
   const legacy = raw === void 0 && view ? claimedTask(cwd2, sid, view) : void 0;
   if (!legacy && raw === void 0) return;
   const record3 = raw === void 0 ? void 0 : JSON.parse(raw);
@@ -1758,7 +1792,7 @@ function creationPreview(cwd2, sid, view = constraints(cwd2, sid)) {
     );
   const slug = legacy?.slug ?? record3.slug;
   const root3 = taskRoot(slug);
-  const entry = record3 ? bySession(cwd2, sid) : void 0;
+  const entry = record3 ? bySession(cwd2, sid, reader) : void 0;
   if (entry) requireFlow(hash(entry.record) === hash(record3), "INVALID_STATE \u521B\u5EFA\u51ED\u636E\u51B2\u7A81");
   const staged = record3 ? read(cwd2, stagePath(slug)) : void 0;
   const source = staged ?? (read(cwd2, path(sid)) === void 0 ? entry?.data : void 0);
@@ -1847,58 +1881,13 @@ function hookContext(event, context) {
   });
 }
 
-// src/lib/action-guidance.ts
-function configIssue(cwd2) {
-  const { errors } = inspectConfig(cwd2);
-  return errors.length ? "INVALID_CONFIG " + errors.join(", ") : void 0;
-}
-var requiresConfig = (action) => !["pause", "revoke", "cancel", "move", "recover"].includes(action);
-function answerable(w) {
-  const d = w.design;
-  if (!d || w.state !== "pending") return [];
-  const missing = d.questions.filter((q) => !d.answers[q.id]);
-  const required = new Set(missing.filter((q) => q.manual || !q.recommended).map((q) => q.id));
-  for (let prev = -1; prev !== required.size; ) {
-    prev = required.size;
-    for (const q of missing)
-      if (required.has(q.id)) {
-        for (const id of q.depends ?? []) if (!d.answers[id]) required.add(id);
-      }
-  }
-  return missing.filter((q) => (!required.size || required.has(q.id)) && (q.depends ?? []).every((id) => d.answers[id]));
-}
-function questionGuidance(w, host) {
-  const first = answerable(w)[0];
-  if (!first) return "\u8BF7\u6838\u5BF9\u8BBE\u8BA1\u95EE\u9898\u4E0E\u5DF2\u9009\u7B54\u6848";
-  const options = Object.keys(first.options).join("\u3001");
-  const next = host ? "\u8BF7\u5355\u72EC\u56DE\u590D\u201C" + first.id + " \u9009 \u9009\u9879\u7F16\u53F7 \u5F53\u524D\u64CD\u4F5C\u53F7\u201D" : "\u8BF7\u7528\u6237\u5728\u72EC\u7ACB\u7EC8\u7AEF\u6267\u884C flowneo design answer " + w.slug;
-  return "\u5148\u56DE\u7B54 " + first.id + " " + first.title + "\uFF08" + options + "\uFF09\u3002" + next;
-}
-function terminalChoice(slug, actions2) {
-  for (const [action, group] of [
-    ["approve", "design"],
-    ["answer", "design"],
-    ["start", "task"],
-    ["resume", "task"]
-  ])
-    if (actions2.includes(action)) return "flowneo " + group + " " + action + " " + slug;
-}
-function startupGuidance(cwd2, w, sid) {
-  const stop = stopStatus(cwd2, w);
-  const prefix = stop.pending ? "STOP_PENDING \u505C\u5199\u5F85\u6838\u5BF9\u3002" : w.holds.length ? "\u6682\u505C " + w.holds.join("\u3001") + "\u3002" : "";
-  const issue = matches(cwd2, w, sid) ? configIssue(cwd2) : "BINDING_CONFLICT \u7ED1\u5B9A\u5F02\u5E38";
-  const check = issue ? "\u8BF7\u6838\u5BF9 " + issue + "\uFF0C\u6267\u884C doctor --session " + sid : "\u8BF7\u5148\u6838\u5BF9 task status " + w.slug + " --session " + sid + " --read-only";
-  return prefix + (stop.draftFrozen || stop.level === "all-files" ? "\u6587\u7A3F\u51BB\u7ED3\u3002" : "") + check;
-}
-
-// package.json
-var version = "0.9.9";
-
-// src/lib/engine.ts
-import { randomUUID as randomUUID9 } from "node:crypto";
-
 // src/lib/input-receipts.ts
 import { rmSync as rmSync8, realpathSync as realpathSync5 } from "node:fs";
+
+// package.json
+var version = "0.9.10";
+
+// src/lib/input-receipts.ts
 import { randomUUID as randomUUID6 } from "node:crypto";
 var root2 = ".flow-neo/runtime/inputs/";
 var observed = (sid) => root2 + hash(sid) + "/observed.json";
@@ -1994,7 +1983,7 @@ function recover(cwd2, r, result) {
   return r;
 }
 function* legacyTasks(cwd2) {
-  for (const slug of names(cwd2, ".flow-neo/tasks")) {
+  for (const slug of workflowDirectories(cwd2, ".flow-neo/tasks")) {
     try {
       yield load(cwd2, slug);
     } catch {
@@ -2206,6 +2195,54 @@ function receiveInput(cwd2, sid, delivery, prompt, action, w, stop, deniedReques
     };
   });
 }
+
+// src/lib/action-guidance.ts
+function configIssue(cwd2) {
+  const { errors } = inspectConfig(cwd2);
+  return errors.length ? "INVALID_CONFIG " + errors.join(", ") : void 0;
+}
+var requiresConfig = (action) => !["pause", "revoke", "cancel", "move", "recover"].includes(action);
+function answerable(w) {
+  const d = w.design;
+  if (!d || w.state !== "pending") return [];
+  const missing = d.questions.filter((q) => !d.answers[q.id]);
+  const required = new Set(missing.filter((q) => q.manual || !q.recommended).map((q) => q.id));
+  for (let prev = -1; prev !== required.size; ) {
+    prev = required.size;
+    for (const q of missing)
+      if (required.has(q.id)) {
+        for (const id of q.depends ?? []) if (!d.answers[id]) required.add(id);
+      }
+  }
+  return missing.filter((q) => (!required.size || required.has(q.id)) && (q.depends ?? []).every((id) => d.answers[id]));
+}
+function questionGuidance(w, host) {
+  const first = answerable(w)[0];
+  if (!first) return "\u8BF7\u6838\u5BF9\u8BBE\u8BA1\u95EE\u9898\u4E0E\u5DF2\u9009\u7B54\u6848";
+  const options = Object.keys(first.options).join("\u3001");
+  const next = host ? "\u8BF7\u5355\u72EC\u56DE\u590D\u201C" + first.id + " \u9009 \u9009\u9879\u7F16\u53F7 \u5F53\u524D\u64CD\u4F5C\u53F7\u201D" : "\u8BF7\u7528\u6237\u5728\u72EC\u7ACB\u7EC8\u7AEF\u6267\u884C flowneo design answer " + w.slug;
+  return "\u5148\u56DE\u7B54 " + first.id + " " + first.title + "\uFF08" + options + "\uFF09\u3002" + next;
+}
+function terminalChoice(slug, actions2) {
+  for (const [action, group] of [
+    ["approve", "design"],
+    ["answer", "design"],
+    ["start", "task"],
+    ["resume", "task"]
+  ])
+    if (actions2.includes(action)) return "flowneo " + group + " " + action + " " + slug;
+}
+function startupGuidance(cwd2, w, sid) {
+  const stop = stopStatus(cwd2, w);
+  const prefix = stop.pending ? "STOP_PENDING \u505C\u5199\u5F85\u6838\u5BF9\u3002" : w.holds.length ? "\u6682\u505C " + w.holds.join("\u3001") + "\u3002" : "";
+  const issue = matches(cwd2, w, sid) ? configIssue(cwd2) : "BINDING_CONFLICT \u7ED1\u5B9A\u5F02\u5E38";
+  const check = issue ? "\u8BF7\u6838\u5BF9 " + issue + "\uFF0C\u6267\u884C doctor --session " + sid : "\u8BF7\u5148\u6838\u5BF9 task status " + w.slug + " --session " + sid + " --read-only";
+  const channel = ["pending", "approved"].includes(w.state) && inputEvidence(cwd2, sid).status !== "observed" ? "\u672A\u89C2\u5BDF\u5230\u540C\u7248\u8F93\u5165\uFF0C\u8BF7\u6838\u5B9E\u7EC8\u7AEF\u786E\u8BA4\u65B9\u5F0F\u3002" : "";
+  return prefix + channel + (stop.draftFrozen || stop.level === "all-files" ? "\u6587\u7A3F\u51BB\u7ED3\u3002" : "") + check;
+}
+
+// src/lib/engine.ts
+import { randomUUID as randomUUID9 } from "node:crypto";
 
 // src/lib/archive.ts
 import { randomUUID as randomUUID8 } from "node:crypto";
@@ -2619,15 +2656,15 @@ function rememberRun(cwd2, w) {
     w.legacyGap = "INCOMPLETE_BASELINE \u6279\u6B21\u7ED3\u675F\u65F6\u65E0\u6CD5\u6838\u5BF9\u73B0\u573A";
   }
 }
-function bindingReadiness(cwd2, w, viewer) {
+function bindingReadiness(cwd2, w, viewer, restricted) {
   const target = w.slug;
   let current = null;
-  const deny = (reason) => ({ target, current, canBind: false, reason });
+  const deny = (reason) => ({ target, current, canBind: false, reason, requiresConfirmation: false });
   if (!viewer) return deny("SESSION_REQUIRED");
   try {
     current = readBinding(cwd2, viewer);
     if (done(w)) return deny("CLOSED");
-    if (sessionPending(cwd2, viewer) || constraints(cwd2, viewer) || creating(cwd2, viewer)) return deny("STOP_PENDING");
+    if (sessionPending(cwd2, viewer) || restricted) return deny("STOP_PENDING");
     if (current && current !== target) {
       const old = load(cwd2, current);
       if (old.state === "archive_pending") return deny("ARCHIVE_PENDING");
@@ -2639,18 +2676,20 @@ function bindingReadiness(cwd2, w, viewer) {
       target,
       current,
       canBind: true,
+      requiresConfirmation: !!w.ownerSession && !matches(cwd2, w, viewer),
       reason: current === target && matches(cwd2, w, viewer) ? "MATCHED" : "READY"
     };
   } catch (error) {
     return deny(String(error).match(/[A-Z][A-Z_]{3,}/)?.[0] ?? "BINDING_CONFLICT");
   }
 }
-function inspect(cwd2, w, viewer = w.ownerSession) {
+function inspect(cwd2, w, viewer = w.ownerSession, reader = creationReader(cwd2)) {
   const blockers = [...w.holds];
   const invalidConfig = configIssue(cwd2);
   if (invalidConfig) blockers.push(invalidConfig);
   const sessionConstraints = constraints(cwd2, viewer);
-  const creationRecovery = viewer && (sessionConstraints || creating(cwd2, viewer)) ? creationPreview(cwd2, viewer, sessionConstraints) : void 0;
+  const restricted = !!(sessionConstraints || viewer && creating(cwd2, viewer, reader));
+  const creationRecovery = viewer && restricted ? creationPreview(cwd2, viewer, sessionConstraints, reader) : void 0;
   const incomplete = pendingUnbound(cwd2, w);
   if (incomplete) blockers.push("RECOVERY_REQUIRED");
   const constrained = !!(sessionConstraints || creationRecovery) && viewer === w.ownerSession && !done(w);
@@ -2735,7 +2774,7 @@ function inspect(cwd2, w, viewer = w.ownerSession) {
     !!owner,
     guarded
   );
-  const readiness = bindingReadiness(cwd2, w, viewer);
+  const readiness = bindingReadiness(cwd2, w, viewer, restricted);
   const executable = available.filter((action) => {
     if (incomplete) return false;
     if (action === "bind" && !readiness.canBind) return false;
@@ -2791,7 +2830,7 @@ function inspect(cwd2, w, viewer = w.ownerSession) {
       return "\u8BF7\u5148\u6838\u5BF9\u672A\u5173\u8054\u7684\u4F1A\u8BDD\u9650\u5236\uFF0C\u6267\u884C doctor --session " + viewer;
     if (invalidConfig && !done(w)) return "\u8BF7\u5148\u4FEE\u6B63\u9879\u76EE\u914D\u7F6E " + invalidConfig + "\uFF0C\u518D\u6267\u884C doctor \u6838\u5BF9\u3002";
     if (!done(w) && binding === "matched" && !bound)
-      return role === "observer" ? "\u5F53\u524D\u4E3A\u65C1\u89C2\u67E5\u8BE2\uFF0C\u8BF7\u5E26\u539F\u4F1A\u8BDD --session SID \u67E5\u770B\u53EF\u6267\u884C\u64CD\u4F5C\u3002" : "\u4EFB\u52A1\u5C5E\u4E8E\u5176\u4ED6\u4F1A\u8BDD\uFF0C\u8BF7\u7531\u539F\u4F1A\u8BDD\u64CD\u4F5C\u3002\u786E\u9700\u63A5\u7BA1\u65F6\u518D\u6838\u5BF9\u4EA4\u63A5\u3002";
+      return role === "observer" ? "\u5F53\u524D\u4E3A\u65C1\u89C2\u67E5\u8BE2\uFF0C\u8BF7\u5E26\u539F\u4F1A\u8BDD --session SID \u67E5\u770B\u53EF\u6267\u884C\u64CD\u4F5C\u3002" : executable.includes("bind") ? "\u4EFB\u52A1\u5C5E\u4E8E\u5176\u4ED6\u4F1A\u8BDD\u3002\u786E\u9700\u63A5\u7BA1\u65F6\u8BF7\u7528\u6237\u5728\u72EC\u7ACB\u7EC8\u7AEF\u6267\u884C task bind " + w.slug + " --session SID\uFF0C\u4EA4\u63A5\u540E\u91CD\u65B0\u53D6\u53F7\u3002" : "\u4EFB\u52A1\u5C5E\u4E8E\u5176\u4ED6\u4F1A\u8BDD\u3002\u5F53\u524D\u4F1A\u8BDD" + (readiness.current ? "\u7ED1\u5B9A " + readiness.current : "") + " \u6682\u4E0D\u53EF\u5207\u6362\uFF08" + (readiness.canBind ? "TARGET_BLOCKED" : readiness.reason) + "\uFF09\u3002\u8BF7\u5148\u6838\u5BF9 doctor --session SID \u548C\u539F\u4EFB\u52A1\u3002";
     if (pendingRejection)
       return "\u65E7\u64CD\u4F5C\u53F7\u5DF2\u88AB\u62D2\u7EDD\uFF0C\u8BF7\u5148\u6838\u5BF9\u7ED1\u5B9A\u5E76\u6267\u884C task status " + w.slug + " \u53D6\u65B0\u53F7\uFF0C\u539F\u64CD\u4F5C\u4E0D\u4F1A\u8865\u6267\u884C";
     if (damaged || w.pause?.unavailable) return "\u73B0\u573A\u65E0\u6CD5\u6838\u9A8C\uFF0C\u8BF7\u68C0\u67E5\u76EE\u5F55\u548C\u6587\u4EF6\u7C7B\u578B\uFF0C\u8FD0\u884C doctor --task " + w.slug;
@@ -2828,6 +2867,11 @@ function inspect(cwd2, w, viewer = w.ownerSession) {
       return "\u5C55\u793A\u5B8C\u6574\u8BBE\u8BA1\u3002\u5F53\u524D\u4F1A\u8BDD\u7F3A\u5C11\u540C\u7248\u8F93\u5165\u89C2\u6D4B\uFF0C\u8BF7\u7528\u6237\u5728\u72EC\u7ACB\u7EC8\u7AEF\u6267\u884C flowneo design approve " + w.slug;
     if (evidence.status !== "observed" && executable.includes("start"))
       return "\u5F53\u524D\u4F1A\u8BDD\u7F3A\u5C11\u540C\u7248\u8F93\u5165\u89C2\u6D4B\uFF0C\u8BF7\u7528\u6237\u5728\u72EC\u7ACB\u7EC8\u7AEF\u6267\u884C flowneo task start " + w.slug;
+    if (evidence.status === "observed" && role === "owner" && bound) {
+      if (executable.includes("approve"))
+        return "\u5C55\u793A\u5B8C\u6574\u65B9\u6848\uFF0C\u5355\u72EC\u56DE\u590D\u201C" + (openQuestions(w.design).length ? "\u6309\u63A8\u8350\u6279\u51C6 " : "\u6279\u51C6 ") + code(w) + "\u201D\u4EC5\u6279\u51C6\uFF0C\u4E0D\u5F00\u5DE5\u3002";
+      if (executable.includes("start")) return "\u5DF2\u6279\u51C6\uFF0C\u672A\u5F00\u5DE5\u3002\u5355\u72EC\u56DE\u590D\u201C\u5F00\u5DE5 " + code(w) + "\u201D\u3002";
+    }
     return nextSteps[w.state];
   }
   return {
@@ -2898,7 +2942,7 @@ function inspect(cwd2, w, viewer = w.ownerSession) {
     inputEvidence: evidence,
     viewer: role,
     bindingStatus: binding,
-    bindingReadiness: executable.includes("bind") || !readiness.canBind ? readiness : { ...readiness, canBind: false, reason: "TARGET_BLOCKED" },
+    bindingReadiness: executable.includes("bind") || !readiness.canBind ? readiness : { ...readiness, canBind: false, requiresConfirmation: false, reason: "TARGET_BLOCKED" },
     refreshRequired: !!stops2?.pending || pendingRejection || blockers.includes("STALE_REQUEST") || w.stopLevel === "design" && !w.designReview,
     pendingStopDigest: stops2?.digest,
     draftFrozen: !!w.draftFrozen,
@@ -2992,7 +3036,24 @@ function requestReview(cwd2, w, ref, allowReturn = true) {
   }
   return false;
 }
-function execute(cwd2, slug, c) {
+function handoffDigest(cwd2, w, sid) {
+  const current = readBinding(cwd2, sid);
+  const old = current && current !== w.slug ? load(cwd2, current) : void 0;
+  return hash([
+    w,
+    read(cwd2, bindingFile(sid)),
+    w.ownerSession && read(cwd2, bindingFile(w.ownerSession)),
+    old,
+    old && stopStatus(cwd2, old),
+    old && pendingEvidence(cwd2, old),
+    pendingEvidence(cwd2, w),
+    stopStatus(cwd2, w),
+    sessionPending(cwd2, sid),
+    constraints(cwd2, sid),
+    creating(cwd2, sid)
+  ]);
+}
+function execute(cwd2, slug, c, expectedHandoff) {
   if (c.action === "move") return archive(cwd2, slug, c);
   if (c.action === "recover") return archive(cwd2, slug);
   const locked = (fn) => projectLock(cwd2, () => c.action === "bind" && c.session ? constraintLock(cwd2, c.session, fn) : fn());
@@ -3032,6 +3093,14 @@ function execute(cwd2, slug, c) {
         );
         return w;
       }
+      function verifyHandoff() {
+        if (expectedHandoff !== void 0)
+          requireFlow(
+            session && action === "bind" && handoffDigest(cwd2, load(cwd2, slug), session) === expectedHandoff,
+            "STALE_REQUEST \u4EA4\u63A5\u73B0\u573A\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9\u4EFB\u52A1\u548C\u4F1A\u8BDD"
+          );
+      }
+      verifyHandoff();
       const previous = action === "bind" ? structuredClone(w) : null;
       const op = {
         actionId,
@@ -3294,6 +3363,7 @@ function execute(cwd2, slug, c) {
       if (!stopping3 && ["start", "approve-start", "return", "resume", "finish", "pass"].includes(action) && (protectedStage(w) || action === "finish" && done(w)) && !w.holds.length)
         requireFree(cwd2, w, false);
       checkRejected();
+      verifyHandoff();
       updatePause(cwd2, w);
       if (done(w))
         closingLock(cwd2, w, () => {
@@ -3385,7 +3455,9 @@ function buildTurnReminder(cwd2, sessionId2) {
       const view = inspect(cwd2, w, sessionId2);
       if (!config.reminders.perTurn && !view.blockers.length && !view.boundaryBlockers.length && view.guardCoverage === "verified")
         return "";
-      return "\u3010FlowNeo\u3011" + slug + " \u9636\u6BB5 " + view.stage + " " + view.state + " \xB7 " + view.nextAction + (view.effectiveStopLevel ? " \xB7 \u505C\u5199\u5C42\u7EA7 " + view.effectiveStopLevel : "") + (view.channels.hostInput && !view.refreshRequired && !view.blockers.some((b) => b.startsWith("INVALID_CONFIG")) && view.userRequired.length ? " \xB7 \u8BF7\u6C42 " + view.requestId : "") + " \xB7 \u5F85\u7B54 " + view.openQuestions.join(",") + " \xB7 " + [...view.blockers, ...view.boundaryBlockers].join(",") + " \xB7 \u5199\u524D\u8986\u76D6 " + view.guardCoverage + " \xB7 \u8F93\u5165 " + view.inputEvidence.status + (view.effectiveDraftFrozen ? " \xB7 \u6587\u7A3F\u51BB\u7ED3" : "") + (w.state === "exploring" && config.stages.multiAgentDiscussion ? " \xB7 \u8C03\u7528\u4E00\u6B21 flowneo-multi-agent-discussion" : "");
+      return "\u3010FlowNeo\u3011" + slug + " \u9636\u6BB5 " + view.stage + " " + view.state + " \xB7 " + view.nextAction + (view.effectiveStopLevel ? " \xB7 \u505C\u5199\u5C42\u7EA7 " + view.effectiveStopLevel : "") + (view.channels.hostInput && !view.refreshRequired && !view.blockers.some((b) => b.startsWith("INVALID_CONFIG")) && view.userRequired.some(
+        (a) => ["approve", "answer", "approve-start", "start", "cancel", "revoke", "resume", "keep", "move"].includes(a)
+      ) ? " \xB7 \u8BF7\u6C42 " + view.requestId : "") + (view.state === "pending" ? " \xB7 \u5DF2\u7B54 " + Object.keys(w.design?.answers ?? {}).length + "\uFF0C\u672A\u6279\u51C6" : "") + " \xB7 \u5F85\u7B54 " + view.openQuestions.join(",") + " \xB7 " + [...view.blockers, ...view.boundaryBlockers].join(",") + " \xB7 \u5199\u524D\u8986\u76D6 " + view.guardCoverage + " \xB7 \u8F93\u5165 " + view.inputEvidence.status + (view.effectiveDraftFrozen ? " \xB7 \u6587\u7A3F\u51BB\u7ED3" : "") + (w.state === "exploring" && config.stages.multiAgentDiscussion ? " \xB7 \u8C03\u7528\u4E00\u6B21 flowneo-multi-agent-discussion" : "");
     });
   }
   if (config.reminders.perTurn === false) return "";
@@ -3445,7 +3517,7 @@ function processInput(sid, prompt, delivery) {
     if (/(?:批准|确认|开工|归档).*[0-9A-F]{10}/u.test(prompt)) {
       if (!w || done(w))
         return "\u672C\u6B21\u786E\u8BA4\u672A\u751F\u6548\uFF0C\u672A\u7ED1\u5B9A\u53EF\u6267\u884C\u7684\u76EE\u6807\u3002\u8BF7\u5148\u6838\u5BF9 doctor --session " + sid + " \u548C\u76EE\u6807\u4EFB\u52A1\uFF0C\u5207\u6362\u540E\u91CD\u65B0\u53D6\u53F7\u3002";
-      return "\u672C\u6B21\u8F93\u5165\u672A\u5339\u914D\u5B8C\u6574\u547D\u4EE4\uFF0C\u6CA1\u6709\u751F\u6548\u3002\u5F53\u524D\u7ED1\u5B9A " + w.slug + "\u3002\u8BF7\u5148\u6838\u5B9E\u76EE\u6807\u4EFB\u52A1\u548C\u6700\u65B0\u7F16\u53F7\uFF0C\u518D\u5355\u72EC\u56DE\u590D\u201C\u6279\u51C6 \u7F16\u53F7\u201D\u6216\u201C\u5F00\u5DE5 \u7F16\u53F7\u201D\uFF0C\u6216\u5728\u72EC\u7ACB\u7EC8\u7AEF\u786E\u8BA4\u3002";
+      return "\u672C\u6B21\u8F93\u5165\u672A\u5339\u914D\u5B8C\u6574\u547D\u4EE4\uFF0C\u6CA1\u6709\u751F\u6548\u3002\u5F53\u524D\u7ED1\u5B9A " + w.slug + "\u3002\u6D88\u606F\u5DF2\u9001\u8FBE\uFF0C\u672A\u636E\u6B64\u6279\u51C6\u6216\u5F00\u5DE5\u3002\u8BF7\u5148\u6838\u5B9E\u76EE\u6807\u4EFB\u52A1\uFF0C\u6267\u884C task status \u76EE\u6807\u4EFB\u52A1 --session " + sid + " --read-only\uFF0C\u6309\u53EF\u6267\u884C\u64CD\u4F5C\u548C\u6700\u65B0\u7F16\u53F7\u786E\u8BA4\u3002";
     }
     return "";
   }
@@ -3586,7 +3658,7 @@ function processInput(sid, prompt, delivery) {
     const result = execute(cwd, slug, c);
     const receipt2 = finish(result);
     const view = inspect(cwd, result);
-    const status = intent.action === "answer" ? "\u5DF2\u8BB0\u5F55\u9009\u62E9\u3002" : intent.action === "approve" ? "\u5DF2\u6279\u51C6\uFF0C\u672A\u5F00\u5DE5\u3002" : ["approve-start", "start"].includes(intent.action) ? view.canImplement ? "\u5DF2\u5F00\u5DE5\u3002" : result.state === "approved" ? "\u5DF2\u6279\u51C6\uFF0C\u672A\u5F00\u5DE5\u3002" : "\u5F53\u524D\u4E0D\u53EF\u5B9E\u65BD\uFF0C\u8BF7\u6838\u5BF9\u963B\u585E\u3002" : "";
+    const status = intent.action === "answer" ? "\u5DF2\u8BB0\u5F55\u9009\u62E9\u3002\u7B54\u9898\u4E0D\u4EE3\u8868\u6279\u51C6\u6216\u5F00\u5DE5\u3002" : intent.action === "approve" ? "\u5DF2\u6279\u51C6\uFF0C\u672A\u5F00\u5DE5\u3002" : ["approve-start", "start"].includes(intent.action) ? view.canImplement ? "\u5DF2\u5F00\u5DE5\u3002" : result.state === "approved" ? "\u5DF2\u6279\u51C6\uFF0C\u672A\u5F00\u5DE5\u3002" : "\u5F53\u524D\u4E0D\u53EF\u5B9E\u65BD\uFF0C\u8BF7\u6838\u5BF9\u963B\u585E\u3002" : "";
     return status + "FlowNeo \u7528\u6237\u64CD\u4F5C\u7ED3\u679C " + json({ ...view, outcome: receipt2.outcome, replayed: false });
   } catch (e) {
     if (intent && ["cancel", "revoke"].includes(intent.action) && intent.request === code(w) && String(e).includes("LOCK_BUSY")) {

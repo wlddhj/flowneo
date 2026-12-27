@@ -22,12 +22,25 @@ if (['task', 'design', 'review', 'archive', 'doctor'].includes(command)) {
   try {
     const result = await runWorkflow(process.cwd(), command, args)
     console.log(JSON.stringify(result, null, 2))
-    if (command === 'doctor' && 'partial' in result && result.partial) {
+    if (
+      command === 'doctor' &&
+      (('partial' in result && result.partial) ||
+        (args.includes('--check-create') && 'creationHealth' in result && result.creationHealth.blocked))
+    ) {
       process.exitCode = 1
       if (args.includes('--repair-summary')) console.error('INVALID_STATE 请核对诊断中的 repair 和 issues')
     }
   } catch (e) {
-    console.error(JSON.stringify({ error: e instanceof Error ? e.message : String(e) }))
+    console.error(
+      JSON.stringify({
+        error:
+          e instanceof SyntaxError
+            ? 'INVALID_STATE 依赖记录不可读，请执行 doctor --check-create'
+            : e instanceof Error
+              ? e.message
+              : String(e),
+      }),
+    )
     process.exitCode = 1
   }
 } else if (command === 'lint') {

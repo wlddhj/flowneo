@@ -1,3 +1,4 @@
+import { inputEvidence } from './input-receipts.ts'
 import { inspectConfig } from './config.ts'
 import { stopStatus } from './claims.ts'
 import { matches } from './workflow-store.ts'
@@ -50,5 +51,9 @@ export function startupGuidance(cwd: string, w: Workflow, sid: string) {
   const check = issue
     ? '请核对 ' + issue + '，执行 doctor --session ' + sid
     : '请先核对 task status ' + w.slug + ' --session ' + sid + ' --read-only'
-  return prefix + (stop.draftFrozen || stop.level === 'all-files' ? '文稿冻结。' : '') + check
+  const channel =
+    ['pending', 'approved'].includes(w.state) && inputEvidence(cwd, sid).status !== 'observed'
+      ? '未观察到同版输入，请核实终端确认方式。'
+      : ''
+  return prefix + channel + (stop.draftFrozen || stop.level === 'all-files' ? '文稿冻结。' : '') + check
 }

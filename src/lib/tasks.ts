@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, rmSync, lstatSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { readProjectFile } from './install-files.ts'
-import { load, matches, projectLock, read, bindingFile } from './workflow-store.ts'
+import { workflowDirectories, load, matches, projectLock, read, bindingFile } from './workflow-store.ts'
 import { overlaps } from './design.ts'
 import { stopping, sessionStopIndex } from './claims.ts'
 import { pendingEvidence, resultHolds } from './observations.ts'
@@ -96,13 +96,12 @@ export function listTasks(cwd: string): TaskSummary[] {
   } catch {
     shared.push('RESULT_INVALID')
   }
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue
+  for (const slug of workflowDirectories(cwd, '.flow-neo/tasks')) {
     try {
-      const root = '.flow-neo/tasks/' + safeName(entry.name) + '/'
+      const root = '.flow-neo/tasks/' + safeName(slug) + '/'
       const current = readProjectFile(cwd, root + 'workflow.json')
       if (current) {
-        const w = load(cwd, entry.name)
+        const w = load(cwd, slug)
         const unavailable = [...shared]
         let paused = !!w.holds.length
         try {
@@ -130,7 +129,7 @@ export function listTasks(cwd: string): TaskSummary[] {
           pending ||
           (results ?? []).some((r) => overlaps((w.design ?? w.prior)?.scope ?? [], r.paths))
         out.push({
-          slug: entry.name,
+          slug: slug,
           task: w.task,
           stage: String(stageOf(w)),
           state: w.state,
@@ -145,7 +144,7 @@ export function listTasks(cwd: string): TaskSummary[] {
       const raw = readProjectFile(cwd, root + 'status.md')?.toString()
       if (raw)
         out.push({
-          slug: entry.name,
+          slug: slug,
           state: 'legacy',
           group: 'legacy',
           paused: false,
@@ -155,7 +154,7 @@ export function listTasks(cwd: string): TaskSummary[] {
         })
     } catch {
       out.push({
-        slug: entry.name,
+        slug: slug,
         task: '状态损坏，请诊断',
         stage: '?',
         state: 'invalid',

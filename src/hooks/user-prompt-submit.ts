@@ -63,7 +63,9 @@ function processInput(sid: string, prompt: string, delivery: unknown) {
       return (
         '本次输入未匹配完整命令，没有生效。当前绑定 ' +
         w.slug +
-        '。请先核实目标任务和最新编号，再单独回复“批准 编号”或“开工 编号”，或在独立终端确认。'
+        '。消息已送达，未据此批准或开工。请先核实目标任务，执行 task status 目标任务 --session ' +
+        sid +
+        ' --read-only，按可执行操作和最新编号确认。'
       )
     }
     return ''
@@ -255,7 +257,7 @@ function processInput(sid: string, prompt: string, delivery: unknown) {
     const view = inspect(cwd, result)
     const status =
       intent.action === 'answer'
-        ? '已记录选择。'
+        ? '已记录选择。答题不代表批准或开工。'
         : intent.action === 'approve'
           ? '已批准，未开工。'
           : ['approve-start', 'start'].includes(intent.action)

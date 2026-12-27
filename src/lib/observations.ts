@@ -1,6 +1,6 @@
 import { projectPath, overlaps, tree } from './design.ts'
 import { randomUUID } from 'node:crypto'
-import { hash, json, names, put, read, taskRoot, projectLock, load } from './workflow-store.ts'
+import { hash, json, workflowDirectories, names, put, read, taskRoot, projectLock, load } from './workflow-store.ts'
 import { done, record, requireFlow, type Workflow } from './workflow.ts'
 import type { Operation, ToolInput } from './guard.ts'
 
@@ -119,7 +119,7 @@ export function locate(cwd: string, sid: string, id: string) {
   // 旧记录和已迁移任务没有可用的活动目录。只接收唯一可验证的匹配。
   const matches: { root: string; owner: Owner }[] = []
   for (const area of ['tasks', 'history']) {
-    for (const slug of names(cwd, '.flow-neo/' + area)) {
+    for (const slug of workflowDirectories(cwd, '.flow-neo/' + area)) {
       const root = '.flow-neo/' + area + '/' + slug
       try {
         const pre = item(cwd, root + '/observations/' + id + '.pre.json')
@@ -541,7 +541,7 @@ export function resultPreview(cwd: string, id: string) {
   requireFlow(entry, 'INVALID_ARGUMENT 记录不存在或已经核对')
   const paths = entry.paths.filter((p) => !/^\.flow-neo(?:\/|$)/i.test(p))
   const current = tree(cwd, paths)
-  const affected = names(cwd, '.flow-neo/tasks').flatMap((slug) => {
+  const affected = workflowDirectories(cwd, '.flow-neo/tasks').flatMap((slug) => {
     let w: Workflow
     try {
       w = load(cwd, slug)

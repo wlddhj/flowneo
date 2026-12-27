@@ -1,6 +1,17 @@
 import { realpathSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
-import { hash, inputLock, json, names, projectId, projectLock, put, read, load } from './workflow-store.ts'
+import {
+  hash,
+  inputLock,
+  json,
+  workflowDirectories,
+  names,
+  projectId,
+  projectLock,
+  put,
+  read,
+  load,
+} from './workflow-store.ts'
 import { requireFlow, type Workflow } from './workflow.ts'
 
 // 尚无可归属任务时，限制仅属于当前工作区的这一个会话。不能用工作区副本领取。
@@ -9,6 +20,22 @@ const workspace = (cwd: string) => hash(realpathSync(cwd))
 const pending = (sid: string, ref: string) => root(sid) + '/pending/' + ref + '.json'
 const receipt = (sid: string, ref: string) => root(sid) + '/receipts/' + ref + '.json'
 export const constraintLock = <T>(cwd: string, sid: string, fn: () => T) => inputLock(cwd, 'constraints:' + sid, fn)
+// 早期入口在尚无任务时仅写入 { design: true }。异常原件不得被一次新建消费。
+export const designMarkerPath = (sid: string) => '.flow-neo/runtime/input-' + hash(sid) + '.json'
+export function designMarker(cwd: string, sid: string) {
+  const path = designMarkerPath(sid)
+  const raw = read(cwd, path)
+  if (raw === undefined) return
+  const error = 'INVALID_STATE 先审标记损坏，请核对 ' + path
+  let value
+  try {
+    value = JSON.parse(raw)
+  } catch {
+    throw Error(error)
+  }
+  requireFlow(value?.design === true, error)
+  return { path, raw }
+}
 export function managedProject(cwd: string) {
   return ['runtime/project-id', 'config/plugin.config.json', 'install/runtime.json'].some(
     (path) => read(cwd, '.flow-neo/' + path) !== undefined,
@@ -135,7 +162,7 @@ type Preview = NonNullable<ReturnType<typeof constraints>>
 export function claimedTask(cwd: string, sid: string, view: Preview) {
   let found: Workflow | undefined
   const refs = new Set(view.events.map((e) => e.ref))
-  for (const slug of names(cwd, '.flow-neo/tasks')) {
+  for (const slug of workflowDirectories(cwd, '.flow-neo/tasks')) {
     let w
     try {
       w = load(cwd, slug)

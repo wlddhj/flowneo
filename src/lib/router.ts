@@ -151,9 +151,12 @@ export function buildTurnReminder(cwd: string, sessionId: string | null): string
         (view.channels.hostInput &&
         !view.refreshRequired &&
         !view.blockers.some((b) => b.startsWith('INVALID_CONFIG')) &&
-        view.userRequired.length
+        view.userRequired.some((a) =>
+          ['approve', 'answer', 'approve-start', 'start', 'cancel', 'revoke', 'resume', 'keep', 'move'].includes(a),
+        )
           ? ' · 请求 ' + view.requestId
           : '') +
+        (view.state === 'pending' ? ' · 已答 ' + Object.keys(w.design?.answers ?? {}).length + '，未批准' : '') +
         ' · 待答 ' +
         view.openQuestions.join(',') +
         ' · ' +

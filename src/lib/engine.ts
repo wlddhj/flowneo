@@ -1,5 +1,5 @@
 import { answerable, questionGuidance, requiresConfig, configIssue, terminalChoice } from './action-guidance.ts'
-import { awaitingCreation, creationPreview, creating, pendingUnbound } from './creation-recovery.ts'
+import { creationReader, awaitingCreation, creationPreview, creating, pendingUnbound } from './creation-recovery.ts'
 import { constraints, constraintLock } from './session-constraints.ts'
 import { recoveryOptions, stopContext, pauseObservation, updatePause } from './recovery-options.ts'
 import { acceptanceIds } from './schema.ts'
@@ -61,6 +61,7 @@ import {
   verifyProofs,
 } from './design.ts'
 import {
+  bindingFile,
   bindIndex,
   bindingStatus,
   canSwitch,
@@ -192,15 +193,15 @@ function rememberRun(cwd: string, w: Workflow) {
   }
 }
 
-function bindingReadiness(cwd: string, w: Workflow, viewer: string | null) {
+function bindingReadiness(cwd: string, w: Workflow, viewer: string | null, restricted: boolean) {
   const target = w.slug
   let current: string | null = null
-  const deny = (reason: string) => ({ target, current, canBind: false, reason })
+  const deny = (reason: string) => ({ target, current, canBind: false, reason, requiresConfirmation: false })
   if (!viewer) return deny('SESSION_REQUIRED')
   try {
     current = readBinding(cwd, viewer)
     if (done(w)) return deny('CLOSED')
-    if (sessionPending(cwd, viewer) || constraints(cwd, viewer) || creating(cwd, viewer)) return deny('STOP_PENDING')
+    if (sessionPending(cwd, viewer) || restricted) return deny('STOP_PENDING')
     if (current && current !== target) {
       const old = load(cwd, current)
       if (old.state === 'archive_pending') return deny('ARCHIVE_PENDING')
@@ -212,6 +213,7 @@ function bindingReadiness(cwd: string, w: Workflow, viewer: string | null) {
       target,
       current,
       canBind: true,
+      requiresConfirmation: !!w.ownerSession && !matches(cwd, w, viewer),
       reason: current === target && matches(cwd, w, viewer) ? 'MATCHED' : 'READY',
     }
   } catch (error) {
@@ -219,15 +221,18 @@ function bindingReadiness(cwd: string, w: Workflow, viewer: string | null) {
   }
 }
 
-export function inspect(cwd: string, w: Workflow, viewer: string | null = w.ownerSession) {
+export function inspect(
+  cwd: string,
+  w: Workflow,
+  viewer: string | null = w.ownerSession,
+  reader = creationReader(cwd),
+) {
   const blockers = [...w.holds]
   const invalidConfig = configIssue(cwd)
   if (invalidConfig) blockers.push(invalidConfig)
   const sessionConstraints = constraints(cwd, viewer)
-  const creationRecovery =
-    viewer && (sessionConstraints || creating(cwd, viewer))
-      ? creationPreview(cwd, viewer, sessionConstraints)
-      : undefined
+  const restricted = !!(sessionConstraints || (viewer && creating(cwd, viewer, reader)))
+  const creationRecovery = viewer && restricted ? creationPreview(cwd, viewer, sessionConstraints, reader) : undefined
   const incomplete = pendingUnbound(cwd, w)
   if (incomplete) blockers.push('RECOVERY_REQUIRED')
   const constrained = !!(sessionConstraints || creationRecovery) && viewer === w.ownerSession && !done(w)
@@ -336,7 +341,7 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
     !!owner,
     guarded,
   )
-  const readiness = bindingReadiness(cwd, w, viewer)
+  const readiness = bindingReadiness(cwd, w, viewer, restricted)
   const executable = available.filter((action) => {
     if (incomplete) return false
     if (action === 'bind' && !readiness.canBind) return false
@@ -416,7 +421,13 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
     if (!done(w) && binding === 'matched' && !bound)
       return role === 'observer'
         ? '当前为旁观查询，请带原会话 --session SID 查看可执行操作。'
-        : '任务属于其他会话，请由原会话操作。确需接管时再核对交接。'
+        : executable.includes('bind')
+          ? '任务属于其他会话。确需接管时请用户在独立终端执行 task bind ' + w.slug + ' --session SID，交接后重新取号。'
+          : '任务属于其他会话。当前会话' +
+            (readiness.current ? '绑定 ' + readiness.current : '') +
+            ' 暂不可切换（' +
+            (readiness.canBind ? 'TARGET_BLOCKED' : readiness.reason) +
+            '）。请先核对 doctor --session SID 和原任务。'
     if (pendingRejection)
       return '旧操作号已被拒绝，请先核对绑定并执行 task status ' + w.slug + ' 取新号，原操作不会补执行'
     if (damaged || w.pause?.unavailable) return '现场无法核验，请检查目录和文件类型，运行 doctor --task ' + w.slug
@@ -484,6 +495,16 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
       return '展示完整设计。当前会话缺少同版输入观测，请用户在独立终端执行 flowneo design approve ' + w.slug
     if (evidence.status !== 'observed' && executable.includes('start'))
       return '当前会话缺少同版输入观测，请用户在独立终端执行 flowneo task start ' + w.slug
+    if (evidence.status === 'observed' && role === 'owner' && bound) {
+      if (executable.includes('approve'))
+        return (
+          '展示完整方案，单独回复“' +
+          (openQuestions(w.design).length ? '按推荐批准 ' : '批准 ') +
+          code(w) +
+          '”仅批准，不开工。'
+        )
+      if (executable.includes('start')) return '已批准，未开工。单独回复“开工 ' + code(w) + '”。'
+    }
     return nextSteps[w.state]
   }
   return {
@@ -570,7 +591,7 @@ export function inspect(cwd: string, w: Workflow, viewer: string | null = w.owne
     bindingReadiness:
       executable.includes('bind') || !readiness.canBind
         ? readiness
-        : { ...readiness, canBind: false, reason: 'TARGET_BLOCKED' },
+        : { ...readiness, canBind: false, requiresConfirmation: false, reason: 'TARGET_BLOCKED' },
     refreshRequired:
       !!stops?.pending ||
       pendingRejection ||
@@ -681,7 +702,26 @@ function requestReview(cwd: string, w: Workflow, ref: string, allowReturn = true
   return false
 }
 
-export function execute(cwd: string, slug: string, c: Command): Workflow {
+// 仅用于本次终端交接。等待用户时不占锁，也不把这份快照用作授权凭据。
+export function handoffDigest(cwd: string, w: Workflow, sid: string) {
+  const current = readBinding(cwd, sid)
+  const old = current && current !== w.slug ? load(cwd, current) : undefined
+  return hash([
+    w,
+    read(cwd, bindingFile(sid)),
+    w.ownerSession && read(cwd, bindingFile(w.ownerSession)),
+    old,
+    old && stopStatus(cwd, old),
+    old && pendingEvidence(cwd, old),
+    pendingEvidence(cwd, w),
+    stopStatus(cwd, w),
+    sessionPending(cwd, sid),
+    constraints(cwd, sid),
+    creating(cwd, sid),
+  ])
+}
+
+export function execute(cwd: string, slug: string, c: Command, expectedHandoff?: string): Workflow {
   if (c.action === 'move') return archive(cwd, slug, c)
   if (c.action === 'recover') return archive(cwd, slug)
   const locked = (fn: () => Workflow) =>
@@ -727,6 +767,14 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
         )
         return w
       }
+      function verifyHandoff() {
+        if (expectedHandoff !== undefined)
+          requireFlow(
+            session && action === 'bind' && handoffDigest(cwd, load(cwd, slug), session) === expectedHandoff,
+            'STALE_REQUEST 交接现场已变化，请重新核对任务和会话',
+          )
+      }
+      verifyHandoff()
       const previous = action === 'bind' ? structuredClone(w) : null
       const op = {
         actionId,
@@ -1021,6 +1069,7 @@ export function execute(cwd: string, slug: string, c: Command): Workflow {
       )
         requireFree(cwd, w, false)
       checkRejected()
+      verifyHandoff()
       updatePause(cwd, w)
       if (done(w))
         closingLock(cwd, w, () => {

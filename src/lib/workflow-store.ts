@@ -13,7 +13,7 @@ import {
   uniqueCreation,
   reservedCreations,
 } from './creation-recovery.ts'
-import { constraints, constraintLock, requireUnclaimed } from './session-constraints.ts'
+import { designMarker, constraints, constraintLock, requireUnclaimed } from './session-constraints.ts'
 import { updatePause } from './recovery-options.ts'
 import { sessionPending, stopping, mergeStop } from './claims.ts'
 import { requireSettled } from './observations.ts'
@@ -232,7 +232,7 @@ export function parseWorkflow(cwd: string, slug: string, raw: string): Workflow 
 
 // 归档后仍能按操作号引用首次结果，绝不借用同名新任务的状态。
 export function* pastTasks(cwd: string, slug?: string) {
-  for (const entry of names(cwd, '.flow-neo/history')) {
+  for (const entry of workflowDirectories(cwd, '.flow-neo/history')) {
     const root = '.flow-neo/history/' + entry
     try {
       const w = JSON.parse(read(cwd, root + '/workflow.json') ?? 'null')
@@ -286,7 +286,7 @@ export function bindingStatus(cwd: string, w: Workflow) {
   try {
     const raw = read(cwd, bindingFile(sid))
     if (raw === undefined) {
-      const multiple = names(cwd, '.flow-neo/tasks').some((slug) => {
+      const multiple = workflowDirectories(cwd, '.flow-neo/tasks').some((slug) => {
         if (slug === w.slug) return false
         try {
           const other = load(cwd, slug)
@@ -387,6 +387,7 @@ export function create(
         .filter((f) => /^archive-.+\.json$/.test(f))
         .map((f) => f.slice(8, -5))
       const slug = safeName(makeSlug(name, [...existing, ...moving, ...reservedCreations(cwd).map((e) => e.w.slug)]))
+      const marker = sid ? designMarker(cwd, sid) : undefined
       const view = constraints(cwd, sid)
       if (view && sid) requireUnclaimed(cwd, sid, view)
       const w = initial(
@@ -395,7 +396,7 @@ export function create(
         projectId(cwd, true),
         sid,
         config,
-        requireDesign || !!view?.requireDesign,
+        requireDesign || !!marker || !!view?.requireDesign,
         isSimulation(cwd),
       )
       record(w, op, 'create', 'exploring')
@@ -417,6 +418,7 @@ export function create(
       }
       read(cwd, taskRoot(slug) + '/workflow.json')
       publishCreation(cwd, w, view, () => save(cwd, w))
+      if (marker && read(cwd, marker.path) === marker.raw) rmSync(join(cwd, marker.path), { force: true })
       return w
     }
     return sid ? constraintLock(cwd, sid, publish) : publish()

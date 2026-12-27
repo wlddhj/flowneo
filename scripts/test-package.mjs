@@ -47,12 +47,12 @@ function oldWorkflows(dir, old, version) {
       assert.equal(read(file(base + state.legacy.backup + '/03-task-record.md')), 'legacy')
     }
   }
-  if (!['0.9.0', '0.9.1', '0.9.2', '0.9.3', '0.9.4', '0.9.5', '0.9.6', '0.9.7', '0.9.8'].includes(version)) return () => {}
+  if (!['0.9.0', '0.9.1', '0.9.2', '0.9.3', '0.9.4', '0.9.5', '0.9.6', '0.9.7', '0.9.8', '0.9.9'].includes(version)) return () => {}
   const sections = (titles) => titles.map((s) => '## ' + s + '\nA1 文件变更检查\n').join('\n')
   const data = (value) => '\n~~~flowneo\n' + JSON.stringify(value) + '\n~~~\n'
   const samples = []
   const tasks = ['running', 'sealed', 'paused', 'approved', 'retained']
-  const recent = ['0.9.5', '0.9.6', '0.9.7', '0.9.8'].includes(version)
+  const recent = ['0.9.5', '0.9.6', '0.9.7', '0.9.8', '0.9.9'].includes(version)
   if (version === '0.9.4' || recent) tasks.push('queued', 'review-again')
   for (const name of tasks) {
     const base = '.flow-neo/tasks/' + name + '/'

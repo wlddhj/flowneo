@@ -52,3 +52,5 @@ tasks 逐项覆盖当前设计，每个编号仅一次。changed 使用 changes.
 测试全部通过后才允许将 passed 改为 true。返工必须重新测试并更新 runId。
 
 stopLevel=all-files 时禁止修改 03 和产品文件。核对 resultHolds 中的 origin，来自已归档调用的新目标由用户通过独立终端核对，不重新激活旧任务。
+
+任务交接按请求方 bindingReadiness 核实当前任务和停写。需要确认时请用户在独立终端操作，交接后重新取号。消息送达或已答题不等于已批准，单独批准后仍需开工。

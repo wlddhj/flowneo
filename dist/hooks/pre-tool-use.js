@@ -3,7 +3,7 @@ import { readFileSync as readFileSync3 } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 // package.json
-var version = "0.9.9";
+var version = "0.9.10";
 
 // src/lib/guard.ts
 import { join as join6 } from "node:path";
@@ -357,7 +357,7 @@ function claims(cwd, w) {
 function occupation(cwd, w, ranges = w.design?.scope ?? [], acquiring = true) {
   if (!ranges.length) return;
   let unknown;
-  for (const slug of names(cwd, ".flow-neo/tasks")) {
+  for (const slug of workflowDirectories(cwd, ".flow-neo/tasks")) {
     if (slug === w.slug) continue;
     try {
       const other = load(cwd, slug);
@@ -423,6 +423,57 @@ function parseSessionId(input) {
 
 // src/lib/creation-recovery.ts
 import { mkdirSync as mkdirSync3, realpathSync as realpathSync3, rmSync as rmSync5 } from "node:fs";
+
+// src/lib/config.ts
+var DEFAULT_CONFIG = {
+  reminders: { perTurn: true },
+  archive: { strategy: "prompt" },
+  lint: { routerLimit: 1500 },
+  schema: { strictness: "loose" },
+  stages: { skipDesign: false, skipReview: false, multiAgentDiscussion: false },
+  workflow: { guard: "auto" }
+};
+var enums = {
+  "archive.strategy": ["auto", "manual", "prompt"],
+  "schema.strictness": ["strict", "loose"],
+  "workflow.guard": ["auto", "required"]
+};
+var record2 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+function inspectConfig(cwd) {
+  const config = structuredClone(DEFAULT_CONFIG);
+  const errors = [];
+  try {
+    const file = readProjectFile(cwd, ".flow-neo/config/plugin.config.json");
+    const raw = file ? JSON.parse(file.toString()) : {};
+    if (!record2(raw)) throw Error("\u914D\u7F6E\u5FC5\u987B\u4E3A\u5BF9\u8C61");
+    for (const [group, fields] of Object.entries(config)) {
+      const section = raw[group];
+      if (section === void 0) continue;
+      if (!record2(section)) {
+        errors.push(group);
+        continue;
+      }
+      for (const [key, fallback] of Object.entries(fields)) {
+        const name = group + "." + key;
+        const v = section[key];
+        if (v === void 0) continue;
+        if (typeof v !== typeof fallback || typeof v === "string" && !enums[name]?.includes(v) || typeof v === "number" && (!Number.isSafeInteger(v) || v <= 0))
+          errors.push(name);
+        else Object.assign(fields, { [key]: v });
+      }
+    }
+  } catch (e) {
+    errors.push(String(e));
+  }
+  return { config, errors };
+}
+function checkedConfig(cwd) {
+  const { config, errors } = inspectConfig(cwd);
+  if (errors.length) throw Error("INVALID_CONFIG " + errors.join(", "));
+  return config;
+}
+
+// src/lib/creation-recovery.ts
 var path = (sid) => ".flow-neo/runtime/creating/" + hash(sid) + ".json";
 var location = (cwd) => hash(realpathSync3(cwd));
 var reservations = ".flow-neo/runtime/creation-actions";
@@ -430,10 +481,16 @@ var actionPath = (id) => reservations + "/" + hash(id) + ".json";
 function reservation(cwd, file) {
   const raw = read(cwd, file);
   if (raw === void 0) return;
-  const { data, record: record3 } = JSON.parse(raw);
+  let payload;
+  try {
+    payload = JSON.parse(raw);
+  } catch {
+    throw Error("INVALID_STATE \u521B\u5EFA\u52A8\u4F5C\u51ED\u636E\u4E0D\u53EF\u8BFB\uFF0C\u8BF7\u6267\u884C doctor --check-create");
+  }
+  const { data, record: record3 } = payload ?? {};
   requireFlow(
     record3?.workspace === location(cwd) && typeof data === "string" && hash(data) === record3.initial,
-    "INVALID_STATE \u521B\u5EFA\u52A8\u4F5C\u51ED\u636E\u635F\u574F"
+    "INVALID_STATE \u521B\u5EFA\u52A8\u4F5C\u51ED\u636E\u635F\u574F\uFF0C\u8BF7\u6267\u884C doctor --check-create"
   );
   const w = parseWorkflow(cwd, record3.slug, data);
   const action = w.log[0];
@@ -443,10 +500,24 @@ function reservation(cwd, file) {
   );
   return { w, record: record3, data };
 }
-function reservedCreations(cwd) {
-  return names(cwd, reservations).filter((n) => n.endsWith(".json")).flatMap((n) => {
-    const entry = reservation(cwd, reservations + "/" + n);
-    if (!entry) return [];
+function creationReader(cwd) {
+  let files2;
+  const entries = /* @__PURE__ */ new Map();
+  return {
+    names: () => files2 ??= names(cwd, reservations),
+    get(file) {
+      const prior = entries.get(file);
+      if (prior) return prior;
+      const entry = reservation(cwd, file);
+      requireFlow(entry, "STALE_REQUEST \u521B\u5EFA\u9884\u7559\u5DF2\u53D8\u5316\uFF0C\u8BF7\u6267\u884C doctor --check-create");
+      entries.set(file, entry);
+      return entry;
+    }
+  };
+}
+function reservedCreations(cwd, reader = creationReader(cwd)) {
+  return reader.names().filter((n) => n.endsWith(".json")).flatMap((n) => {
+    const entry = reader.get(reservations + "/" + n);
     const { w } = entry;
     if (read(cwd, taskRoot(w.slug) + "/workflow.json") !== void 0) {
       const current = load(cwd, w.slug);
@@ -459,15 +530,15 @@ function reservedCreations(cwd) {
 function pendingUnbound(cwd, w) {
   return !w.ownerSession && w.state === "exploring" && read(cwd, actionPath(w.log[0].actionId)) !== void 0;
 }
-function bySession(cwd, sid) {
-  const matches2 = reservedCreations(cwd).filter((e) => e.w.ownerSession === sid);
+function bySession(cwd, sid, reader) {
+  const matches2 = reservedCreations(cwd, reader).filter((e) => e.w.ownerSession === sid);
   requireFlow(matches2.length <= 1, "ACTION_CONFLICT \u540C\u4F1A\u8BDD\u6709\u591A\u6B21\u672A\u5B8C\u6210\u521B\u5EFA");
   return matches2[0];
 }
-function journal(cwd, sid) {
+function journal(cwd, sid, reader = creationReader(cwd)) {
   const raw = read(cwd, path(sid));
   if (raw === void 0) {
-    const entry = bySession(cwd, sid);
+    const entry = bySession(cwd, sid, reader);
     return entry && json(entry.record);
   }
   try {
@@ -479,7 +550,7 @@ function journal(cwd, sid) {
   }
   return raw;
 }
-var creating = (cwd, sid) => journal(cwd, sid) !== void 0;
+var creating = (cwd, sid, reader = creationReader(cwd)) => journal(cwd, sid, reader) !== void 0;
 function awaitingCreation(cwd, w) {
   if (!w.ownerSession || w.state !== "exploring") return false;
   const raw = journal(cwd, w.ownerSession);
@@ -554,55 +625,6 @@ function updatePause(cwd, w, external = false) {
   };
 }
 
-// src/lib/config.ts
-var DEFAULT_CONFIG = {
-  reminders: { perTurn: true },
-  archive: { strategy: "prompt" },
-  lint: { routerLimit: 1500 },
-  schema: { strictness: "loose" },
-  stages: { skipDesign: false, skipReview: false, multiAgentDiscussion: false },
-  workflow: { guard: "auto" }
-};
-var enums = {
-  "archive.strategy": ["auto", "manual", "prompt"],
-  "schema.strictness": ["strict", "loose"],
-  "workflow.guard": ["auto", "required"]
-};
-var record2 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
-function inspectConfig(cwd) {
-  const config = structuredClone(DEFAULT_CONFIG);
-  const errors = [];
-  try {
-    const file = readProjectFile(cwd, ".flow-neo/config/plugin.config.json");
-    const raw = file ? JSON.parse(file.toString()) : {};
-    if (!record2(raw)) throw Error("\u914D\u7F6E\u5FC5\u987B\u4E3A\u5BF9\u8C61");
-    for (const [group, fields] of Object.entries(config)) {
-      const section = raw[group];
-      if (section === void 0) continue;
-      if (!record2(section)) {
-        errors.push(group);
-        continue;
-      }
-      for (const [key, fallback] of Object.entries(fields)) {
-        const name = group + "." + key;
-        const v = section[key];
-        if (v === void 0) continue;
-        if (typeof v !== typeof fallback || typeof v === "string" && !enums[name]?.includes(v) || typeof v === "number" && (!Number.isSafeInteger(v) || v <= 0))
-          errors.push(name);
-        else Object.assign(fields, { [key]: v });
-      }
-    }
-  } catch (e) {
-    errors.push(String(e));
-  }
-  return { config, errors };
-}
-function checkedConfig(cwd) {
-  const { config, errors } = inspectConfig(cwd);
-  if (errors.length) throw Error("INVALID_CONFIG " + errors.join(", "));
-  return config;
-}
-
 // src/lib/workflow-store.ts
 var taskRoot = (slug) => ".flow-neo/tasks/" + safeName(slug);
 var json = (x) => JSON.stringify(x, null, 2) + "\n";
@@ -618,6 +640,11 @@ function names(cwd, relative2) {
   read(cwd, relative2 + "/.flowneo-check");
   const path2 = join4(cwd, relative2);
   return existsSync2(path2) ? readdirSync2(path2).sort() : [];
+}
+function workflowDirectories(cwd, relative2) {
+  read(cwd, relative2 + "/.flowneo-check");
+  const path2 = join4(cwd, relative2);
+  return existsSync2(path2) ? readdirSync2(path2, { withFileTypes: true }).filter((e) => !e.isFile()).map((e) => e.name).sort() : [];
 }
 function lock(cwd, name, run) {
   const rel = ".flow-neo/runtime/" + name + ".lock";
@@ -978,7 +1005,7 @@ function locate(cwd, sid, id) {
   }
   const matches2 = [];
   for (const area of ["tasks", "history"]) {
-    for (const slug of names(cwd, ".flow-neo/" + area)) {
+    for (const slug of workflowDirectories(cwd, ".flow-neo/" + area)) {
       const root2 = ".flow-neo/" + area + "/" + slug;
       try {
         const pre = item(cwd, root2 + "/observations/" + id + ".pre.json");
@@ -1101,9 +1128,6 @@ function requireResultFree(cwd, ranges, opaque = false) {
   if (item2) throw Error("UNASSIGNED_RESULT \u8BF7\u7531\u7528\u6237\u5728\u72EC\u7ACB\u7EC8\u7AEF\u6267\u884C task reconcile-result --record " + item2.record);
 }
 
-// src/lib/engine.ts
-import { randomUUID as randomUUID7 } from "node:crypto";
-
 // src/lib/input-receipts.ts
 import { randomUUID as randomUUID6 } from "node:crypto";
 var deniedPath = (project, sid, request) => ".flow-neo/runtime/rejected/" + hash([project, sid, request]) + ".json";
@@ -1125,6 +1149,9 @@ function refreshRejected(cwd, w) {
     w.attempt = attempt;
   });
 }
+
+// src/lib/engine.ts
+import { randomUUID as randomUUID7 } from "node:crypto";
 
 // src/lib/approval.ts
 var code = operationCode;
@@ -1384,7 +1411,7 @@ function check(cwd, w, sid, op, tool) {
 function unbound(cwd, sid, op) {
   requireFlow(!sessionPending(cwd, sid), "STOP_PENDING \u6838\u5BF9\u4F1A\u8BDD\u505C\u5199");
   requireResultFree(cwd, op.paths, op.kind !== "write");
-  for (const slug of names(cwd, ".flow-neo/tasks")) {
+  for (const slug of workflowDirectories(cwd, ".flow-neo/tasks")) {
     let w;
     try {
       w = load(cwd, slug);
@@ -1415,7 +1442,7 @@ function preTool(cwd, sid, input, entry = "library") {
     try {
       op = classify(cwd, input);
     } catch (err) {
-      if (slug || sid && creating(cwd, sid) || constraints(cwd, sid) || sessionPending(cwd, sid) || names(cwd, ".flow-neo/tasks").length)
+      if (slug || sid && creating(cwd, sid) || constraints(cwd, sid) || sessionPending(cwd, sid) || workflowDirectories(cwd, ".flow-neo/tasks").length)
         throw err;
       return;
     }

@@ -10,6 +10,7 @@ import {
   inputLock,
   json,
   load,
+  workflowDirectories,
   names,
   operationCode,
   bindingFile,
@@ -155,7 +156,7 @@ function recover(cwd: string, r: Receipt, result?: Workflow) {
 
 // 旧包只有任务日志。仅对没有回执的限权输入查旧任务，避免把旧停写交给新绑定。
 function* legacyTasks(cwd: string) {
-  for (const slug of names(cwd, '.flow-neo/tasks')) {
+  for (const slug of workflowDirectories(cwd, '.flow-neo/tasks')) {
     try {
       yield load(cwd, slug)
     } catch {
